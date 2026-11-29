@@ -97,13 +97,14 @@ static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE reference_lock = portMUX_INITIALIZER_UNLOCKED;
 static audio_status_t telemetry;
 static atomic_int volume;
-static uint32_t turn_id;
+static uint32_t turn_id, rendered_turn_id;
 static uint32_t next_id;
 static bool dialog_active;
 static dialog_window_t dialog_window;
 static bool response_pending;
 static unsigned reset_capture;
 static struct {
+    const uint8_t *clip;
     size_t read, length, start_samples;
     uint32_t id, wake_dialog_id, paused_id;
     int64_t last_rx, drain_after;
@@ -165,6 +166,7 @@ static void clear_play(playback_result_t result)
         telemetry.playback_result = result;
     }
     play.active = false;
+    play.clip = NULL;
     play.length = 0;
     play.wake_dialog_id = 0;
     play.paused_id = 0;
@@ -214,6 +216,7 @@ bool audio_listen_once(bool asr_only, bool compare_asr)
 static uint32_t next_turn_locked(void)
 {
     if (++next_id > INT32_MAX) next_id = 1;
+    rendered_turn_id = 0;
     return next_id;
 }
 
@@ -287,6 +290,16 @@ void audio_recover_playback(uint32_t id)
         if (dialog_active && !play.active) open_dialog_window(esp_timer_get_time(), ECHO_TAIL_US, false);
     }
     taskEXIT_CRITICAL(&state_lock);
+}
+
+bool audio_discard_unheard_play(uint32_t id)
+{
+    taskENTER_CRITICAL(&state_lock);
+    bool retry = id && turn_id == id && !telemetry.listening && rendered_turn_id != id &&
+                 (!play.active || play.id == id);
+    if (retry && play.active) clear_play(PLAYBACK_CLOUD_ERROR);
+    taskEXIT_CRITICAL(&state_lock);
+    return retry;
 }
 
 bool audio_turn_is_current(uint32_t id)
@@ -394,7 +407,7 @@ static bool wake_feedback_locked(void)
     size_t bytes = clips[clip].end - clips[clip].start;
     bool accepted = initialized && !play.active && !telemetry.listening && bytes <= PLAY_CAPACITY * sizeof(*play_pcm);
     if (accepted) {
-        memcpy(play_pcm, clips[clip].start, bytes);
+        play.clip = clips[clip].start;
         play.id = WAKE_CUE_ID;
         play.wake_dialog_id = 0;
         play.read = 0;
@@ -507,12 +520,13 @@ static uint32_t fill_output(int64_t now)
             size_t count = play.length < frame ? play.length : frame;
             size_t first = PLAY_CAPACITY - play.read;
             if (first > count) first = count;
-            memcpy(outgoing, play_pcm + play.read, first * 2);
-            if (count > first) memcpy(outgoing + first, play_pcm, (count - first) * 2);
+            const uint8_t *pcm = play.clip ? play.clip : (const uint8_t *)play_pcm;
+            memcpy(outgoing, pcm + play.read * sizeof(int16_t), first * sizeof(int16_t));
+            if (count > first) memcpy(outgoing + first, pcm, (count - first) * sizeof(int16_t));
             play.length -= count;
             play.read = (play.read + count) % PLAY_CAPACITY;
             play.drain_after = now + PLAY_DRAIN_US;
-            if (!play.started && play.id != WAKE_CUE_ID) first_pcm = play.id;
+            if (!play.started && play.id != WAKE_CUE_ID) first_pcm = rendered_turn_id = play.id;
             play.started = true;
         } else if ((play.ended && !play.length && now >= play.drain_after) ||
                    now - play.last_rx > PLAY_IDLE_US) {
@@ -1058,7 +1072,8 @@ static void audio_task(void *unused)
                 voiced_after_match_ms = 0;
             } else if (capture_local) {
                 if (voiced && voice_commands_result() != VOICE_CMD_NONE) voiced_after_match_ms += block_ms;
-                const int16_t *command_audio = capture_followup ? unseparated : voice;
+                bool short_control = capture_followup || (capture_only_stop && !heard_wake);
+                const int16_t *command_audio = short_control ? unseparated : voice;
                 voice_commands_feed(rejected ? wake_silence : command_audio, frame, quiet_focus);
             }
             if (capture_can_rewake && keyword && !heard_wake) {
@@ -1171,7 +1186,7 @@ static void audio_task(void *unused)
             (!echo_path || (speaking && aec && !isolated));
         bool probe_voice = stop_probe && speech_like && (echo_path ?
             pcm_rms(clean, frame) >= robot_config.barge_rms :
-            level >= voice_capture_gate(&voice_noise, robot_config.vad_rms, 0));
+            focus_level >= voice_capture_gate(&voice_noise, robot_config.vad_rms, 0));
         if (!stop_probe) probe_ms = 0;
         else if (probe_ms || probe_voice) {
             if (!probe_ms) {
@@ -1179,12 +1194,13 @@ static void audio_task(void *unused)
                 probe_quiet_ms = 0;
                 if (!echo_path && ring_size > 1) {
                     unsigned previous = (ring + preroll_capacity - 2) % preroll_capacity;
-                    voice_commands_feed(preroll + previous * frame, frame, false);
+                    const int16_t *raw_ring = unseparated_preroll ? unseparated_preroll : preroll;
+                    voice_commands_feed(raw_ring + previous * frame, frame, false);
                 }
             }
             probe_ms += block_ms;
             probe_quiet_ms = probe_voice ? 0 : probe_quiet_ms + block_ms;
-            voice_commands_feed(echo_path ? clean : voice, frame, false);
+            voice_commands_feed(echo_path ? clean : unseparated, frame, false);
             if (probe_quiet_ms >= 288 || probe_ms >= 3600) {
                 bool stop = probe_quiet_ms >= 288 && voice_commands_result() == VOICE_CMD_STOP;
                 probe_ms = 0;
@@ -1306,7 +1322,7 @@ static void audio_task(void *unused)
                         const int16_t *raw = unseparated_preroll ? unseparated_preroll + index * frame : pcm;
                         if (capture_uploaded) capture_uploaded = send_pcm(active, pcm, raw);
                         if (capture_local && retained - i <= local_preroll) {
-                            voice_commands_feed(capture_followup ? raw : pcm, frame, quiet_focus);
+                            voice_commands_feed(capture_followup || capture_only_stop ? raw : pcm, frame, quiet_focus);
                         }
                     }
                 }

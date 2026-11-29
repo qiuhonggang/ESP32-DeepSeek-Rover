@@ -20,6 +20,16 @@ static inline int sonar_approach_clearance(int stop_cm)
     return clearance < 25 ? 25 : clearance;
 }
 
+static inline int sonar_roam_clearance(int stop_cm)
+{
+    return stop_cm < 25 ? 25 : stop_cm;
+}
+
+static inline bool sonar_roam_can_turn(sonar_state_t state, int cm)
+{
+    return !sonar_obstacle(state, cm, 6);
+}
+
 static inline const char *sonar_state_name(sonar_state_t state)
 {
     const char *const names[] = {"pending", "distance", "open", "fault", "stale"};

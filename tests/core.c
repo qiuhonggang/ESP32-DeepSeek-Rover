@@ -311,27 +311,17 @@ static void test_audio(void)
 
     const uint8_t pcm[] = {0, 0, 0xb8, 0x0b, 0x70, 0x17, 0x20, 0xd1, 0, 0, 0, 0};
     int16_t continuous[8] = {0}, fragmented[8] = {0};
-    pcm_resampler_t all = {0}, stream = {0};
-    assert(pcm_resample_24_to_16(&all, pcm, sizeof(pcm), continuous, 8) == 4);
-    assert(continuous[0] == 1000 && continuous[1] == 5000 && continuous[2] == -8000);
-    size_t count = 0;
-    count += pcm_resample_24_to_16(&stream, pcm, 1, fragmented + count, 8 - count);
-    count += pcm_resample_24_to_16(&stream, pcm + 1, 5, fragmented + count, 8 - count);
-    count += pcm_resample_24_to_16(&stream, pcm + 6, 6, fragmented + count, 8 - count);
-    assert(count == 4 && !memcmp(continuous, fragmented, count * 2));
-    assert(pcm_resampler_finish(&stream, fragmented) == 0);
     assert(pcm_wake_trim(64000, 768, 16000) == 512u * 32);
     assert(pcm_wake_trim(24000, 768, 16000) == 0);
     assert(pcm_wake_trim(64000, 0, 16000) == 0);
-    puts("PASS mono WAV layout and 24 to 16 kHz resampling across odd network reads");
+    puts("PASS mono WAV, anti-aliasing downsample and wake trim");
 
-    all = (pcm_resampler_t){0};
-    stream = (pcm_resampler_t){0};
+    pcm_resampler_t all = {0}, stream = {0};
     size_t slow_count = pcm_resample_24_to_18(&all, pcm, sizeof(pcm), continuous, 8);
     assert(slow_count == 3);
     assert(continuous[0] == 750 && continuous[1] == 4500 && continuous[2] == -7500);
     slow_count += pcm_resampler_finish_18(&all, continuous + slow_count);
-    count = 0;
+    size_t count = 0;
     for (size_t offset = 0; offset < sizeof(pcm); ++offset) {
         count += pcm_resample_24_to_18(&stream, pcm + offset, 1, fragmented + count, 8 - count);
     }
@@ -545,6 +535,12 @@ static void test_tts_segments(void)
     assert(tts_text_segment(distance, strlen("前面还有12."), false) == 0);
     assert(tts_text_segment(distance, strlen(distance), false) == strlen(distance));
 
+    const char *split_number = "一二三四五六七八九十一二三四五六七八九十121.5厘米。";
+    size_t number_start = (size_t)(strstr(split_number, "121.5") - split_number);
+    assert(tts_text_segment(split_number, number_start + 3, false) == 0);
+    assert(tts_text_segment(split_number, number_start + 4, false) == number_start);
+    assert(tts_text_segment(split_number, strlen(split_number), false) == number_start);
+
     const char *long_line = "一二三四五六七八九十一二三四五六七八九十一二三四五";
     size_t hard = strlen(long_line) - strlen("五");
     assert(tts_text_segment(long_line, hard - 1, false) == 0);
@@ -566,6 +562,10 @@ static void test_sonar_clearance(void)
     assert(sonar_obstacle(SONAR_DISTANCE, 20, 25));
     assert(!sonar_obstacle(SONAR_PENDING, -1, 10));
     assert(!sonar_obstacle(SONAR_FAULT, -1, 10));
+    assert(sonar_roam_clearance(10) == 25 && sonar_roam_clearance(38) == 38);
+    assert(!sonar_roam_can_turn(SONAR_DISTANCE, 5));
+    assert(sonar_roam_can_turn(SONAR_DISTANCE, 6));
+    assert(sonar_roam_can_turn(SONAR_OPEN, -1));
     assert(!sonar_obstacle(SONAR_STALE, 5, 10));
     assert(sonar_approach_clearance(10) == 25);
     assert(sonar_approach_clearance(40) == 48);

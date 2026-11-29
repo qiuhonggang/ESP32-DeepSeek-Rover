@@ -329,6 +329,7 @@ let key = '', online = false, pending = false, currentMap = null, selected = {x:
 let sonarHistory = [], lastMeasurement = null;
 let lastVolume = null, volumePending = false;
 let remoteHold = null;
+let remoteStarts = Promise.resolve();
 try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
 const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐',stopped:'已停车',exploring:'正在探索',planning:'正在规划',
@@ -341,7 +342,7 @@ const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐
   approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
   approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
   roam_moving:'自由探索中',roam_turning:'遇到障碍，原地转向',roam_measuring:'正在重新测距',
-  roam_blocked:'没有足够空间转向，已停',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
+  roam_wait_clear:'前方太近或没有通道，等待空间',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
   drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
   asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_done:'语音意图测试完成',tts_done:'播报测试完成',rewake:'已重新唤醒',
@@ -364,7 +365,11 @@ function notice(message, error = false) {
   byId('notice').textContent = message;
   byId('notice').classList.toggle('error', error);
 }
-function show(id, value) { byId(id).textContent = value; }
+function show(id, value) {
+  const element = byId(id);
+  const text = String(value ?? '');
+  if (element.textContent !== text) element.textContent = text;
+}
 function wifiField(row, name) { return row.querySelector('[data-wifi="' + name + '"]'); }
 function showWifiError(message, input) {
   show('wifi_error', message);
@@ -454,6 +459,12 @@ async function request(path, body, keepalive = false) {
     if (result.status === 401) throw new Error('控制台口令不正确。');
     if (!result.ok) {
       if (path === '/api/config') throw new Error('保存失败，请检查各项参数。');
+      if (body?.cmd === 'remote_start') {
+        const reason = await result.text();
+        throw new Error(({remote_locked:'电机已锁定，请先启用。',
+          remote_blocked:'前方触发近障保护，可以后退。',
+          remote_unavailable:'遥控暂不可用，请检查当前模式和 PWM。'})[reason] || '遥控请求未执行。');
+      }
       if (voiceCommands.has(body?.cmd)) throw new Error('语音测试未启动，请检查音频和云端状态。');
       throw new Error('请求被拒绝，请检查电机锁定、测距和导航状态。');
     }
@@ -491,7 +502,10 @@ function renderSonar(s) {
 function renderMotor(s) {
   const motor = s.motor;
   show('motion', s.armed ? (s.moving ? '运行中 · ' + (actions[s.action] || s.action) : '已启用') : '已锁定');
-  show('remote_state', navLabels[s.nav.message] || s.nav.message);
+  show('remote_state', motor.output_fault ? '电机输出异常' : !s.armed ? '电机已锁定' :
+    remoteHold ? (actions[remoteHold.button.dataset.remote] || '遥控中') :
+    s.nav.mode === 'idle' && motor.braking ? '正在刹车，可以换向' :
+    navLabels[s.nav.message] || s.nav.message);
   if (motor.output_fault) {
     show('motor_last', 'PWM 输出失败，电机已锁定。重启后可重新启用');
   } else if (motor.ticket) {
@@ -509,12 +523,14 @@ function renderMotor(s) {
   updateWheelButtons();
   buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.blocked);
   buttons('[data-drive],[data-cal]', !available);
+  const remoteAvailable = s.armed && !motor.output_fault &&
+    (s.nav.mode === 'remote' || (s.nav.mode === 'idle' && motor.result !== 'running'));
   document.querySelectorAll('[data-remote]').forEach(button => {
     const reverse = button.dataset.remote === 'move_backward';
     button.disabled = remoteHold?.button !== button &&
-      (!available || (!reverse && s.blocked));
+      (!remoteAvailable || (!reverse && s.blocked));
   });
-  buttons('[data-command=roam]', !available || s.blocked);
+  buttons('[data-command=roam]', !available);
   if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward]),[data-cal]', true);
   if (!s.valid) buttons('[data-cal=move_forward]', true);
 }
@@ -561,7 +577,7 @@ function draw() {
 function render(s) {
   show('ip', s.wifi ? s.ip : '配置热点');
   const wifiStatus = s.wifi_ssid ? '当前连接 ' + s.wifi_ssid : '当前未连接外部 Wi-Fi';
-  if (byId('wifi_current').textContent !== wifiStatus) show('wifi_current', wifiStatus);
+  show('wifi_current', wifiStatus);
   show('debug_link', '设备在线');
   const cloud = s.cloud;
   const hardware = cloud.hardware;
@@ -627,9 +643,16 @@ function render(s) {
     cloud.intent_local ? ' · 固件直接识别' : ' · Flash 转译') :
     cloud.intent === 'none' ? '无行驶指令' : '—');
   show('reply', cloud.reply || '—');
+  const previousMap = currentMap;
   currentMap = s.nav;
+  if (!previousMap || previousMap.pose !== currentMap.pose ||
+      (currentMap.pose && (previousMap.x !== currentMap.x || previousMap.y !== currentMap.y ||
+                           previousMap.heading !== currentMap.heading)) ||
+      previousMap.cells.length !== currentMap.cells.length ||
+      currentMap.cells.some((row, index) => row !== previousMap.cells[index])) draw();
   show('nav_state', (navLabels[s.nav.message] || s.nav.message) + ' · 每格 ' + s.nav.cell_cm + ' cm' +
-    (s.nav.pose ? ' · 车头朝' + headings[s.nav.heading] : ''));
+    (s.nav.pose ? ' · 车头朝' + headings[s.nav.heading] : '') +
+    (s.nav.mode === 'roam' ? (s.nav.pose ? ' · 正在补充地图' : ' · 位姿未知，暂不更新地图') : ''));
   const places = JSON.stringify(s.nav.points);
   if (placesCache !== places) {
     placesCache = places;
@@ -650,7 +673,6 @@ function render(s) {
   document.querySelectorAll('[data-command=explore],[data-command=home],[data-command=goto_name],#route')
     .forEach(b => b.disabled = !s.armed || !s.nav.pose || s.nav.mode !== 'idle');
   byId('mark').disabled = !s.nav.pose || s.nav.mode !== 'idle' || s.moving;
-  draw();
 }
 async function refresh() {
   if (!online || pending || document.hidden) return;
@@ -721,13 +743,14 @@ function endRemote() {
   remoteHold = null;
   clearTimeout(hold.timer);
   hold.button.setAttribute('aria-pressed', 'false');
-  void stopRemoteSession(hold.session);
+  if (hold.sent) void stopRemoteSession(hold.session);
+  show('remote_state', '已松手，正在停车');
 }
 async function renewRemote(hold) {
   if (remoteHold !== hold) return;
   try {
     await request('/api/control', {cmd:'remote_keep',session:hold.session});
-    if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 120);
+    if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
   } catch {
     if (remoteHold === hold) {
       endRemote();
@@ -735,30 +758,37 @@ async function renewRemote(hold) {
     }
   }
 }
-async function beginRemote(button, input) {
+function beginRemote(button, input) {
   const pwm = byId('remote_pwm');
-  if (!remoteDialog.open || !online || document.hidden || remoteHold || button.disabled || !pwm.reportValidity()) return;
+  if (!remoteDialog.open || !online || document.hidden || button.disabled ||
+      (remoteHold?.input === input && remoteHold.button === button) || !pwm.reportValidity()) return;
+  endRemote();
   byId('remote_error').hidden = true;
   const session = (crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1;
-  const hold = {button,input,session,timer:0};
+  const hold = {button,input,session,timer:0,sent:false};
+  const speed = Number(pwm.value);
   remoteHold = hold;
   button.setAttribute('aria-pressed', 'true');
-  try {
-    await request('/api/control', {cmd:'remote_start',action:button.dataset.remote,speed:Number(pwm.value),session});
-    if (remoteHold !== hold) {
-      await stopRemoteSession(session);
-      return;
+  show('remote_state', actions[button.dataset.remote] || '遥控中');
+  // Keep START requests ordered. STOP is independent, so a released control
+  // can cancel even when its START is still in flight.
+  remoteStarts = remoteStarts.then(async () => {
+    if (remoteHold !== hold) return;
+    hold.sent = true;
+    try {
+      await request('/api/control', {cmd:'remote_start',action:button.dataset.remote,speed,session});
+      if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
+      else void stopRemoteSession(session);
+    } catch (error) {
+      if (remoteHold === hold) {
+        endRemote();
+        const remoteError = byId('remote_error');
+        remoteError.textContent = error.message;
+        remoteError.hidden = false;
+        refresh();
+      }
     }
-    hold.timer = setTimeout(() => renewRemote(hold), 120);
-  } catch (error) {
-    if (remoteHold === hold) {
-      endRemote();
-      const remoteError = byId('remote_error');
-      remoteError.textContent = error.message;
-      remoteError.hidden = false;
-      refresh();
-    }
-  }
+  });
 }
 const remoteDialog = byId('remote');
 const openRemote = byId('open_remote');
@@ -799,14 +829,14 @@ document.querySelectorAll('[data-remote]').forEach(button => {
   button.setAttribute('aria-pressed', 'false');
   button.addEventListener('contextmenu', e => e.preventDefault());
   button.addEventListener('pointerdown', e => {
-    if (e.button !== 0 || remoteHold) return;
+    if (e.button !== 0 || button.disabled) return;
     e.preventDefault();
     button.focus({preventScroll:true});
     button.setPointerCapture(e.pointerId);
     beginRemote(button, e.pointerId);
   });
   for (const event of ['pointerup','pointercancel','lostpointercapture']) {
-    button.addEventListener(event, e => { if (remoteHold?.input === e.pointerId) endRemote(); });
+    button.addEventListener(event, e => { if (remoteHold?.input === e.pointerId && remoteHold.button === button) endRemote(); });
   }
 });
 window.addEventListener('blur', endRemote);

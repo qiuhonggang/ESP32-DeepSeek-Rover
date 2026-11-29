@@ -476,14 +476,14 @@ static bool transcribe(utterance_t *job, char *text, size_t size)
     size_t wake_trim = job->type == JOB_VOICE && job->wake_detected ?
         pcm_wake_trim(job->bytes, job->wake_at_ms, SAMPLE_RATE) : 0;
     size_t samples = job->bytes / sizeof(int16_t);
-    bool short_followup = job->followup && !job->wake_detected && samples <= SAMPLE_RATE * 2;
+    bool short_control = (job->followup || job->stop_only) && !job->wake_detected &&
+                         samples <= SAMPLE_RATE * 2;
     bool short_wake = job->wake_detected && samples <= SAMPLE_RATE * 3;
-    // A brief command after the wake cue is already isolated in time.
-    // Preserve its consonants by using the original mic mix first.
-    bool raw_first = short_followup && job->used_separation;
+    // Preserve consonants in short controls, including stop while roaming.
+    bool raw_first = short_control && job->used_separation;
     uint8_t *primary = job->data + (raw_first ? MAX_RECORD_BYTES : 0);
     normalize_asr_pcm((int16_t *)primary, samples, wake_trim / sizeof(int16_t));
-    ns_handle_t denoiser = short_wake || short_followup ? NULL : ns_pro_create(10, 0, SAMPLE_RATE);
+    ns_handle_t denoiser = short_wake || short_control ? NULL : ns_pro_create(10, 0, SAMPLE_RATE);
     if (denoiser) {
         int16_t input[160], output[160];
         for (size_t i = 0; i + sizeof(input) <= job->bytes && current(job->id); i += sizeof(input)) {
@@ -927,6 +927,7 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         esp_http_client_set_timeout_ms(post.client, FLASH_STREAM_READ_MS);
         char line[2048], input[192];
         size_t used = 0;
+        int64_t last_preview = 0;
         int64_t deadline = esp_timer_get_time() + 14000000;
         while (valid && !done && current(id) && esp_timer_get_time() < deadline) {
             int bytes = esp_http_client_read(post.client, input, sizeof(input));
@@ -945,8 +946,12 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
                 }
             }
             if (length != before) {
-                if (!before) atomic_store(&flash_first_ms, (int)((esp_timer_get_time() - start) / 1000));
-                status(started ? "speaking" : "flash", local && started ? 0 : 200, NULL, reply);
+                int64_t now = esp_timer_get_time();
+                if (!before) atomic_store(&flash_first_ms, (int)((now - start) / 1000));
+                if (!last_preview || now - last_preview >= 100000) {
+                    status(started ? "speaking" : "flash", local && started ? 0 : 200, NULL, reply);
+                    last_preview = now;
+                }
             }
             if (local) {
                 if (valid && length != before && !local_failed) {
@@ -1013,7 +1018,7 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
     }
     if (spoken && finish_playback(id)) return true;
     if (!current(id)) return false;
-    if (!started && valid) {
+    if (valid && audio_discard_unheard_play(id)) {
         ESP_LOGW(TAG, "Streaming TTS unavailable before playback, using HTTP TTS");
         status("tts", 0, NULL, reply);
         return speak_http(reply, id);
@@ -1198,13 +1203,10 @@ static const char *perform(intent_t intent, const char *text, direction_t direct
                 ? "我沿着车头方向往前走，有障碍就停。"
                 : "我现在还不能往前走，等我停稳再试吧。";
         }
-        case INTENT_ROAM: {
-            const char *blocked = drive_block_reason(FORWARD);
-            if (blocked) return blocked;
+        case INTENT_ROAM:
             return nav_roam_for_turn(voice_pwm(intent.pace), turn)
                 ? "我去附近转转。你说停，我就停。"
-                : "这里太近或者轮子还没停稳，等一下再试吧。";
-        }
+                : "轮子还没准备好，等我停稳再试吧。";
         case INTENT_APPROACH: {
             const char *blocked = drive_block_reason(FORWARD);
             if (blocked) return blocked;
@@ -1270,8 +1272,7 @@ static void reset_timing(uint32_t id, uint32_t origin_ms)
     atomic_store(&completion_tokens, -1);
     atomic_store(&cached_tokens, -1);
     atomic_store(&http_reused, false);
-    atomic_store(&timing_origin_ms,
-        origin_ms);
+    atomic_store(&timing_origin_ms, origin_ms);
     atomic_store(&timing_id, id);
     atomic_store(&flash_first_ms, 0);
     atomic_store(&flash_complete_ms, 0);
@@ -1320,7 +1321,7 @@ void cloud_local_voice_command(uint32_t id, voice_command_t command, direction_t
         [VOICE_CMD_RIGHT] = {RIGHT, "右转"},
         [VOICE_CMD_STOP] = {STOP, "停车"},
     };
-    if (!atomic_load(&initialized) || command < VOICE_CMD_FORWARD || command > VOICE_CMD_STOP) return;
+    if (command < VOICE_CMD_FORWARD || command > VOICE_CMD_STOP) return;
     // This capture may have a RAM buffer for cloud fallback. Release it without
     // handing it to HTTPS, and leave no timing values from the previous turn.
     if (recording && recording->id == id) {

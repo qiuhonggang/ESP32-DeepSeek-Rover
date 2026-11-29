@@ -39,12 +39,12 @@ size_t pcm_decimate_by_two(const int16_t *input, size_t samples, int16_t *output
     return samples / 2;
 }
 
-// A small 3-to-2 box resampler. It averages across each 1.5-sample output interval,
-// retaining partial input across TLS reads for continuous playback at the I2S rate.
-static size_t resample(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
-                       int16_t *out, size_t capacity, unsigned group)
+// Keep partial samples and intervals across network reads. The 4:3 ratio
+// gives 18 kHz worth of samples to a 16 kHz speaker for slower speech.
+size_t pcm_resample_24_to_18(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
+                             int16_t *out, size_t capacity)
 {
-    if (capacity < ((state->count + (bytes + state->has_partial) / 2) / group) * (group - 1)) return 0;
+    if (capacity < ((state->count + (bytes + state->has_partial) / 2) / 4) * 3) return 0;
     size_t written = 0;
     for (size_t i = 0; i < bytes; ++i) {
         if (!state->has_partial) {
@@ -54,37 +54,15 @@ static size_t resample(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
         }
         state->group[state->count++] = (int16_t)((uint16_t)state->partial | ((uint16_t)in[i] << 8));
         state->has_partial = 0;
-        if (state->count == group) {
-            for (unsigned j = 0; j + 1 < group; ++j) {
-                out[written++] = ((int32_t)(group - 1 - j) * state->group[j] +
-                                  (int32_t)(j + 1) * state->group[j + 1]) / (int32_t)group;
-            }
+        if (state->count == 4) {
+            const int16_t *sample = state->group;
+            out[written++] = (3 * (int32_t)sample[0] + sample[1]) / 4;
+            out[written++] = ((int32_t)sample[1] + sample[2]) / 2;
+            out[written++] = (sample[2] + 3 * (int32_t)sample[3]) / 4;
             state->count = 0;
         }
     }
     return written;
-}
-
-size_t pcm_resample_24_to_16(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
-                             int16_t *out, size_t capacity)
-{
-    return resample(state, in, bytes, out, capacity, 3);
-}
-
-size_t pcm_resample_24_to_18(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
-                             int16_t *out, size_t capacity)
-{
-    return resample(state, in, bytes, out, capacity, 4);
-}
-
-size_t pcm_resampler_finish(pcm_resampler_t *state, int16_t out[2])
-{
-    if (!state->count) return 0;
-    out[0] = state->group[0];
-    if (state->count == 2) out[0] = (int16_t)((2 * (int32_t)state->group[0] + state->group[1]) / 3);
-    state->count = 0;
-    state->has_partial = 0;
-    return 1;
 }
 
 size_t pcm_resampler_finish_18(pcm_resampler_t *state, int16_t out[2])

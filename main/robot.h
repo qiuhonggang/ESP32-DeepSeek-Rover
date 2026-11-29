@@ -120,6 +120,7 @@ void audio_interrupt(void);
 void audio_network_lost(void);
 void audio_cancel_turn(uint32_t id);
 bool audio_turn_is_current(uint32_t id);
+bool audio_discard_unheard_play(uint32_t id);
 void audio_offer_followup(uint32_t id);
 void audio_recover_playback(uint32_t id);
 void audio_end_dialog(uint32_t id);

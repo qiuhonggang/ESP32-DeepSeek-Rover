@@ -26,6 +26,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "lwip/sockets.h"
 
 static const char *TAG = "network";
 robot_config_t robot_config = {
@@ -94,8 +95,8 @@ void network_load_config(void)
     }
     if (!loaded && nvs_open(STORE, NVS_READONLY, &nvs) == ESP_OK) {
         const struct { const char *key; size_t bytes; } versions[] = {
-            {"config-v7", offsetof(robot_config_t, require_wake)},
             {CONFIG_BLOB, sizeof(robot_config_t)},
+            {"config-v7", offsetof(robot_config_t, require_wake)},
             {"config-v6", offsetof(robot_config_t, quiet_pwm)},
             {"config-v5", offsetof(robot_config_t, swap_rear)},
             {"config-v4", offsetof(robot_config_t, tts_local)},
@@ -689,8 +690,16 @@ static esp_err_t post_control(httpd_req_t *req)
     if (!authorize(req)) return ESP_OK;
     cJSON *json = read_json(req);
     bool accepted = control(json);
+    const char *cmd = get_text(json, "cmd");
+    const char *reason = "Action refused";
+    if (!accepted && cmd && !strcmp(cmd, "remote_start")) {
+        motion_status_t chassis = motion_status();
+        action_t action = action_from_name(get_text(json, "action"));
+        reason = !chassis.armed ? "remote_locked" :
+                 chassis.blocked && action != BACK ? "remote_blocked" : "remote_unavailable";
+    }
     cJSON_Delete(json);
-    if (!accepted) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Action refused");
+    if (!accepted) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);
     return httpd_resp_sendstr(req, "ok");
 }
 
@@ -698,6 +707,16 @@ static esp_err_t get_memory(httpd_req_t *req)
 {
     if (!authorize(req)) return ESP_OK;
     return send_json(req, harness_json());
+}
+
+static esp_err_t console_socket_open(httpd_handle_t server, int socket)
+{
+    (void)server;
+    int enabled = 1;
+    if (setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) < 0) {
+        ESP_LOGW(TAG, "Could not set TCP_NODELAY on console socket");
+    }
+    return ESP_OK;
 }
 
 void network_start(void)
@@ -711,7 +730,8 @@ void network_start(void)
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     station = esp_netif_create_default_wifi_sta();
-    assert(station && esp_netif_create_default_wifi_ap());
+    esp_netif_t *access_point = esp_netif_create_default_wifi_ap();
+    ESP_ERROR_CHECK(station && access_point ? ESP_OK : ESP_ERR_NO_MEM);
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&init));
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
@@ -738,6 +758,8 @@ void network_start(void)
 
     httpd_handle_t server;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    // Control replies are small and latency-sensitive on persistent sockets.
+    config.open_fn = console_socket_open;
     config.stack_size = 6400;
     config.lru_purge_enable = true;
     config.recv_wait_timeout = 3;
@@ -754,5 +776,6 @@ void network_start(void)
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &routes[i]));
     }
-    assert(xTaskCreate(connection_task, "wifi-watch", 3072, NULL, 3, NULL) == pdPASS);
+    BaseType_t watcher = xTaskCreate(connection_task, "wifi-watch", 3072, NULL, 3, NULL);
+    ESP_ERROR_CHECK(watcher == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }

@@ -29,6 +29,8 @@ static const struct {
     {VOICE_CMD_STOP, "ting zhi"},
     {VOICE_CMD_STOP, "ting xia"},
     {VOICE_CMD_STOP, "ting xia lai"},
+    {VOICE_CMD_STOP, "ting zhi tan suo"},
+    {VOICE_CMD_STOP, "jie shu tan suo"},
     {VOICE_CMD_STOP, "bie zou le"},
     // Let common questions and negations compete with short motor phrases.
     // These hits go through ordinary speech recognition, without moving.

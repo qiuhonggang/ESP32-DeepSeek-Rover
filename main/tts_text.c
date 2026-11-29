@@ -27,7 +27,18 @@ size_t tts_text_segment(const char *text, size_t bytes, bool final)
         if (chars == TTS_SEGMENT_CHARS) {
             if (pause) return pause;
             if (space) return space;
-            return decimal ? offset - 2 : offset;
+            bool more_digits = offset < bytes ?
+                isdigit((unsigned char)text[offset]) ||
+                (text[offset] == '.' && (offset + 1 < bytes ?
+                 isdigit((unsigned char)text[offset + 1]) : !final)) :
+                !final;
+            if (decimal || (isdigit(c) && more_digits)) {
+                // Keep an in-progress number together across text chunks.
+                const char *number = p;
+                while (number > text && (isdigit((unsigned char)number[-1]) || number[-1] == '.')) --number;
+                if (number > text) return (size_t)(number - text);
+            }
+            return offset;
         }
     }
     return final ? offset : pause;
