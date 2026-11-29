@@ -1,6 +1,17 @@
 #include "robot.h"
 #include <math.h>
 
+int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input)
+{
+    // A first-order high-pass at about 110 Hz at 16 kHz. Reject DC and low rumble.
+    filter->filtered_q8 += ((int32_t)input - filter->previous) * 256 - filter->filtered_q8 / 24;
+    filter->previous = input;
+    int32_t sample = filter->filtered_q8 / 256;
+    if (sample > INT16_MAX) return INT16_MAX;
+    if (sample < INT16_MIN) return INT16_MIN;
+    return (int16_t)sample;
+}
+
 int pcm_rms(const int16_t *pcm, size_t count)
 {
     if (!count) return 0;
@@ -9,11 +20,28 @@ int pcm_rms(const int16_t *pcm, size_t count)
     return (int)sqrtf((float)power / count);
 }
 
-direction_t estimate_direction(const int16_t *left, const int16_t *right, int count, int spacing_mm)
+void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)
+{
+    if (!count) return;
+    int level = pcm_rms(pcm, count);
+    if (level < floor_rms || level >= 1400) return;
+    int gain = 1400 * 256 / level;
+    if (gain > max_gain_q8) gain = max_gain_q8;
+    int peak = 0;
+    for (size_t i = 0; i < count; ++i) {
+        int magnitude = pcm[i] < 0 ? -(int)pcm[i] : pcm[i];
+        if (magnitude > peak) peak = magnitude;
+    }
+    if (peak && peak * gain > INT16_MAX * 256) gain = INT16_MAX * 256 / peak;
+    if (gain <= 256) return;
+    for (size_t i = 0; i < count; ++i) pcm[i] = (int32_t)pcm[i] * gain / 256;
+}
+
+bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm, int *lag_samples)
 {
     // Positive lag means the sound reached the left microphone first.
     int max_lag = (spacing_mm * SAMPLE_RATE + 342999) / 343000;
-    if (max_lag < 1 || count <= 2 * max_lag + 2) return DIR_UNKNOWN;
+    if (max_lag < 1 || count <= 2 * max_lag + 2) return false;
     float peak = -1.0f;
     int peak_lag = 0;
     for (int lag = -max_lag; lag <= max_lag; ++lag) {
@@ -32,9 +60,17 @@ direction_t estimate_direction(const int16_t *left, const int16_t *right, int co
             peak_lag = lag;
         }
     }
-    if (peak < 0.42f) return DIR_UNKNOWN;
-    if (peak_lag > 0) return DIR_LEFT;
-    if (peak_lag < 0) return DIR_RIGHT;
+    if (peak < 0.42f) return false;
+    *lag_samples = peak_lag;
+    return true;
+}
+
+direction_t estimate_direction(const int16_t *left, const int16_t *right, int count, int spacing_mm)
+{
+    int lag;
+    if (!estimate_speech_lag(left, right, count, spacing_mm, &lag)) return DIR_UNKNOWN;
+    if (lag > 0) return DIR_LEFT;
+    if (lag < 0) return DIR_RIGHT;
     return DIR_CENTER;
 }
 

@@ -23,41 +23,36 @@ static struct {
     int speed, duration_ms, wheel;
     int64_t started, until;
 } command;
-static int64_t brake_until, armed_until, last_measurement, last_valid_measurement;
+static int64_t brake_until, armed_until, last_measurement;
 static int64_t echo_rise, echo_width;
 static bool echo_open, initialized;
+static bool startup_arm_pending = true;
 static TaskHandle_t sonar_handle;
 
 static const int MAX_SAMPLE_AGE_US = 170000;
 
-int motion_approach_clearance_cm(action_t action)
+static int motion_lease_ms(action_t action, motion_source_t source)
 {
-    int cm = robot_config.stop_cm > 25 ? robot_config.stop_cm : 25;
-    return action == FORWARD ? cm : cm + 5;
+    if (source == SRC_REMOTE) return 400;
+    if (action == FORWARD && (source == SRC_CONTINUOUS || source == SRC_ROAM)) return 400;
+    return 0;
+}
+
+static sonar_state_t current_sonar(int64_t now)
+{
+    if (!status.measurement) return SONAR_PENDING;
+    return now - last_measurement >= MAX_SAMPLE_AGE_US ? SONAR_STALE : status.sonar;
 }
 
 static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
 {
-    bool fresh = status.valid && now - last_measurement < MAX_SAMPLE_AGE_US;
-    if (source == SRC_APPROACH) return fresh && !status.blocked && status.cm > motion_approach_clearance_cm(action);
-    if (action == FORWARD) return fresh && !status.blocked;
-    if (action == LEFT || action == RIGHT || action == WIGGLE) {
-        return !fresh || status.cm > 10;
-    }
-    return true;
-}
-
-static bool single_wheel_forward_running(void)
-{
-    return command.action == FORWARD && command.wheel >= 0 && command.started != 0;
-}
-
-static bool waiting_for_single_wheel_echo(int64_t now)
-{
-    // A missing echo can retain a clear gate for one ping during a running dot.
-    // Only the motor loop can use that gate without a valid latest sample.
-    return single_wheel_forward_running() && !status.valid && !status.blocked &&
-           status.echo_us == 0 && now - last_valid_measurement < MAX_SAMPLE_AGE_US;
+    if (action == BACK) return true;
+    sonar_state_t sonar = current_sonar(now);
+    if (action == FORWARD && source == SRC_NAV && sonar != SONAR_DISTANCE) return false;
+    int minimum = robot_config.stop_cm;
+    if (action == FORWARD && source == SRC_ROAM && minimum < 25) minimum = 25;
+    if (action == FORWARD && source == SRC_APPROACH) minimum = sonar_approach_clearance(minimum);
+    return !sonar_obstacle(sonar, status.cm, minimum);
 }
 
 action_t action_from_name(const char *name)
@@ -84,11 +79,10 @@ motion_status_t motion_status(void)
     if (command.started && command.action != STOP) copy.elapsed_ms = (now - command.started) / 1000;
     int64_t age_us = now - last_measurement;
     if (last_measurement) copy.sample_age_ms = (int)(age_us / 1000);
-    if (age_us >= MAX_SAMPLE_AGE_US) {
-        copy.valid = false;
-        copy.cm = -1;
-    }
-    if (!copy.valid) copy.blocked = true;
+    copy.sonar = current_sonar(now);
+    copy.valid = copy.sonar == SONAR_DISTANCE;
+    if (!copy.valid) copy.cm = -1;
+    copy.blocked = sonar_obstacle(copy.sonar, copy.cm, robot_config.stop_cm);
     taskEXIT_CRITICAL(&guard);
     return copy;
 }
@@ -117,22 +111,33 @@ void motion_stop(bool disarm)
     taskENTER_CRITICAL(&guard);
     abort_locked(disarm ? "lock" : "stop", esp_timer_get_time());
     if (disarm) {
+        startup_arm_pending = false;
         status.armed = false;
         armed_until = 0;
     }
     taskEXIT_CRITICAL(&guard);
 }
 
+static bool arm_allowed_locked(int64_t now)
+{
+    return initialized && !status.output_fault && !status.moving &&
+           status.result != MOTION_RUNNING && now >= brake_until &&
+           shift_allowed(FORWARD, SRC_WEB, now);
+}
+
+static void arm_locked(int64_t until)
+{
+    startup_arm_pending = false;
+    status.armed = true;
+    armed_until = until;
+}
+
 bool motion_arm(void)
 {
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
-    bool allowed = initialized && !status.output_fault && status.result != MOTION_RUNNING &&
-                   now >= brake_until && shift_allowed(FORWARD, SRC_WEB, now);
-    if (allowed) {
-        status.armed = true;
-        armed_until = now + 30LL * 60 * 1000000;
-    }
+    bool allowed = arm_allowed_locked(now);
+    if (allowed) arm_locked(now + 30LL * 60 * 1000000);
     taskEXIT_CRITICAL(&guard);
     return allowed;
 }
@@ -143,11 +148,13 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
         (wheel >= 0 && source != SRC_WEB)) return 0;
     int maximum = action == FORWARD ? 700 : 390;
     if (source == SRC_NAV) maximum = action == FORWARD ? 1800 : 1700;
-    if (source == SRC_APPROACH) {
+    if (source == SRC_APPROACH || source == SRC_CONTINUOUS || source == SRC_ROAM) {
         if (action != FORWARD && action != LEFT && action != RIGHT) return 0;
         maximum = action == FORWARD ? APPROACH_LIMIT_MS : 650;
-        if (speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
+        if (source != SRC_CONTINUOUS && speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
     }
+    if (source == SRC_CONTINUOUS && action != FORWARD) return 0;
+    if (source == SRC_REMOTE && action == WIGGLE) return 0;
     if (wheel >= 0) maximum = 240;
     if (action == BACK && maximum > 250) maximum = 250;
     if (speed < 65) speed = 65;
@@ -155,11 +162,13 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     if (action == BACK && speed > 115) speed = 115;
     if (duration_ms < 80) duration_ms = 80;
     if (duration_ms > maximum) duration_ms = maximum;
+    int lease = motion_lease_ms(action, source);
+    if (lease) duration_ms = lease;
     int64_t now = esp_timer_get_time();
     uint32_t ticket = 0;
 
     taskENTER_CRITICAL(&guard);
-    if (status.armed && now < armed_until && status.result != MOTION_RUNNING &&
+    if (status.armed && (!armed_until || now < armed_until) && status.result != MOTION_RUNNING &&
         !status.moving && now >= brake_until && shift_allowed(action, source, now)) {
         command.action = action;
         command.source = source;
@@ -174,13 +183,27 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
         status.last_action = action;
         status.wheel = wheel;
         status.pwm = speed;
-        status.duration_ms = duration_ms;
+        status.duration_ms = lease ? 0 : duration_ms;
         status.elapsed_ms = 0;
         status.stop_reason = NULL;
         ticket = status.ticket;
     }
     taskEXIT_CRITICAL(&guard);
     return ticket;
+}
+
+bool motion_renew(uint32_t ticket)
+{
+    taskENTER_CRITICAL(&guard);
+    int64_t now = esp_timer_get_time();
+    int lease = motion_lease_ms(command.action, command.source);
+    bool active = lease && ticket && status.ticket == ticket && status.result == MOTION_RUNNING &&
+                  status.armed && command.action != STOP && (!command.started || now < command.until);
+    if (active && command.started) {
+        command.until = now + lease * 1000;
+    }
+    taskEXIT_CRITICAL(&guard);
+    return active;
 }
 
 static void echo_isr(void *unused)
@@ -204,52 +227,41 @@ static void echo_isr(void *unused)
     }
 }
 
-static void record_sonar_locked(int width_us, int64_t now, int *clear_samples)
+static void record_sonar_locked(int width_us, sonar_state_t sonar, int64_t now)
 {
-    int stop_cm = robot_config.stop_cm;
-    bool retry = width_us == 0 && single_wheel_forward_running() && status.valid &&
-                 !status.blocked && status.cm >= stop_cm + 5 &&
-                 now - last_valid_measurement < MAX_SAMPLE_AGE_US;
     status.echo_us = width_us;
-    status.valid = width_us >= 100 && width_us <= 23500;
-    status.cm = status.valid ? (width_us + 29) / 58 : -1;
+    status.sonar = sonar;
+    status.cm = sonar == SONAR_DISTANCE ? (width_us + 29) / 58 : -1;
     ++status.measurement;
     last_measurement = now;
-    if (status.valid) last_valid_measurement = now;
-
-    if ((!status.valid && !retry) || (status.valid && status.cm <= stop_cm)) {
-        status.blocked = true;
-        *clear_samples = 0;
-    } else if (status.cm >= stop_cm + 5) {
-        if (*clear_samples < 2) ++*clear_samples;
-        if (*clear_samples >= 2) status.blocked = false;
-    } else {
-        *clear_samples = 0;
-    }
 }
 
 static void sonar_task(void *unused)
 {
     (void)unused;
-    int clear_samples = 0;
     sonar_handle = xTaskGetCurrentTaskHandle();
     TickType_t next = xTaskGetTickCount();
     while (true) {
         ulTaskNotifyTake(pdTRUE, 0);
+        bool idle_high = gpio_get_level(PIN_ECHO);
         taskENTER_CRITICAL(&guard);
         echo_rise = echo_width = 0;
-        echo_open = true;
+        echo_open = !idle_high;
         taskEXIT_CRITICAL(&guard);
-        gpio_set_level(PIN_TRIG, 1);
-        esp_rom_delay_us(12);
-        gpio_set_level(PIN_TRIG, 0);
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30));
+        if (!idle_high) {
+            gpio_set_level(PIN_TRIG, 1);
+            esp_rom_delay_us(12);
+            gpio_set_level(PIN_TRIG, 0);
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+        }
 
         taskENTER_CRITICAL(&guard);
         echo_open = false;
-        record_sonar_locked((int)echo_width, esp_timer_get_time(), &clear_samples);
+        int width_us = (int)echo_width;
+        sonar_state_t sonar = sonar_classify(idle_high, width_us, gpio_get_level(PIN_ECHO));
+        record_sonar_locked(width_us, sonar, esp_timer_get_time());
         taskEXIT_CRITICAL(&guard);
-        vTaskDelayUntil(&next, pdMS_TO_TICKS(65));
+        vTaskDelayUntil(&next, pdMS_TO_TICKS(70));
     }
 }
 
@@ -312,15 +324,16 @@ static void motor_task(void *unused)
         int64_t now = esp_timer_get_time();
         int output[4] = {0};
         uint32_t finished_ticket = 0;
+        bool ready_to_arm = network_wifi_up() || audio_local_commands_ready();
         taskENTER_CRITICAL(&guard);
-        if (status.armed && now >= armed_until) status.armed = false;
+        // Consume startup readiness only once. Explicit lock, disconnect,
+        // provisioning and manual arming also consume it through their APIs.
+        if (startup_arm_pending && ready_to_arm && arm_allowed_locked(now)) arm_locked(0);
+        if (status.armed && armed_until && now >= armed_until) status.armed = false;
         if (command.action != STOP) {
-            if (!status.armed || (!shift_allowed(command.action, command.source, now) &&
-                                  !waiting_for_single_wheel_echo(now))) {
-                const char *reason = "obstacle";
-                if (!status.armed) reason = "lock";
-                else if (!last_measurement || now - last_measurement >= MAX_SAMPLE_AGE_US) reason = "stale";
-                else if (!status.valid) reason = status.echo_us ? "echo_range" : "echo";
+            if (!status.armed || !shift_allowed(command.action, command.source, now)) {
+                sonar_state_t sonar = current_sonar(now);
+                const char *reason = !status.armed ? "lock" : sonar == SONAR_DISTANCE ? "obstacle" : "echo";
                 abort_locked(reason, now);
             } else {
                 if (!command.started) {
@@ -328,8 +341,12 @@ static void motor_task(void *unused)
                     command.until = now + (int64_t)command.duration_ms * 1000;
                 }
                 if (now >= command.until) {
-                    finished_ticket = status.ticket;
-                    stop_locked(now);
+                    if (motion_lease_ms(command.action, command.source)) {
+                        abort_locked("lease", now);
+                    } else {
+                        finished_ticket = status.ticket;
+                        stop_locked(now);
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "wifi_order.h"
+#include "sonar.h"
 
 enum {
     PIN_BOOT = 0,
@@ -16,11 +17,11 @@ enum {
     SAMPLE_RATE = 16000, MAX_FRAME = 512, MAX_WIRE_BYTES = 2048,
 };
 
-typedef enum { SRC_NAV = 1, SRC_CLOUD, SRC_WEB, SRC_APPROACH } motion_source_t;
+typedef enum { SRC_NAV = 1, SRC_VOICE, SRC_WEB, SRC_APPROACH, SRC_CONTINUOUS, SRC_ROAM, SRC_REMOTE } motion_source_t;
 typedef enum { STOP, FORWARD, BACK, LEFT, RIGHT, WIGGLE } action_t;
 typedef enum { DIR_UNKNOWN, DIR_LEFT, DIR_CENTER, DIR_RIGHT } direction_t;
 typedef enum { MOTION_IDLE, MOTION_RUNNING, MOTION_DONE, MOTION_ABORTED } motion_result_t;
-enum { APPROACH_LIMIT_MS = 6000, APPROACH_MAX_PWM = 145 };
+enum { APPROACH_LIMIT_MS = 6000, APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 200 };
 typedef enum {
     PLAYBACK_NONE, PLAYBACK_COMPLETE, PLAYBACK_WAKE_WORD, PLAYBACK_MANUAL,
     PLAYBACK_I2S_ERROR, PLAYBACK_TIMEOUT, PLAYBACK_NETWORK_LOST, PLAYBACK_CLOUD_ERROR, PLAYBACK_VOICE,
@@ -39,11 +40,13 @@ typedef struct {
     uint32_t tts_local;  // Appended to preserve the NVS v4 prefix.
     uint32_t swap_rear;  // Appended after the NVS v5 prefix.
     uint32_t quiet_pwm;  // Appended after the NVS v6 prefix.
+    uint32_t require_wake;  // Appended after the NVS v7 prefix.
 } robot_config_t;
 
 typedef struct {
     int cm;
     bool valid, blocked, armed, moving, braking, output_fault;
+    sonar_state_t sonar;
     uint32_t measurement, ticket;
     int echo_us, sample_age_ms, wheel, pwm, duration_ms, elapsed_ms;
     const char *stop_reason;
@@ -52,33 +55,46 @@ typedef struct {
 } motion_status_t;
 
 typedef struct {
-    int left_rms, right_rms, speech_rms;
-    uint32_t i2s_rx_errors, i2s_tx_errors, playback_underruns, barge_checks, wake_cue;
+    int left_rms, right_rms, speech_rms, focus_rms;
+    uint32_t i2s_rx_errors, i2s_tx_errors, i2s_tx_queue_overruns;
+    uint32_t playback_underruns, barge_checks, wake_cue, focus_rejected;
+    uint32_t array_frames, array_eligible_frames, quiet_tail_frames, unseparated_wakes, separated_wakes;
+    uint32_t capture_id;
     int followup_ms;
-    direction_t direction;
+    int capture_ms, voiced_ms, capture_peak_rms, noise_rms, voice_gate_rms;
+    const char *capture_result;
+    int command_candidate, command_score, command_body_ms, command_tail_ms, command_span_ms;
+    int command_graph_candidate, command_graph_score;
+    direction_t direction, focus_direction;
     playback_result_t playback_result;
-    bool listening, speaking, aec, wake_ready;
+    bool listening, speaking, aec, wake_ready, local_commands_ready;
 } audio_status_t;
 
-typedef enum { UP_WAKE, UP_AUDIO, UP_END, UP_ABORT, UP_INTERRUPT, UP_PLAY_BEGIN, UP_PLAY_DONE, UP_PLAY_ABORT } uplink_type_t;
+typedef enum {
+    UP_WAKE, UP_AUDIO, UP_END, UP_ABORT, UP_INTERRUPT, UP_LOCAL_REWAKE,
+    UP_PLAY_BEGIN, UP_PLAY_DONE, UP_PLAY_ABORT,
+} uplink_type_t;
 typedef struct {
     uplink_type_t type;
     uint32_t id;
     uint32_t at_ms;
     uint16_t bytes;
+    uint16_t tail_ms, wake_at_ms;
     direction_t direction;
-    bool asr_only;
-    int16_t pcm[MAX_FRAME];
+    bool asr_only, compare_asr, wake_detected, keep_unseparated, stop_only, acoustic_forward;
+    bool followup;
+    // UP_AUDIO is consumed synchronously by the recording owner.
+    const int16_t *pcm, *unseparated_pcm;
 } uplink_t;
 
 extern robot_config_t robot_config;
 
 void motion_start(void);
 uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
+bool motion_renew(uint32_t ticket);
 bool motion_arm(void);
 void motion_stop(bool disarm);
 motion_status_t motion_status(void);
-int motion_approach_clearance_cm(action_t action);
 action_t action_from_name(const char *name);
 const char *action_name(action_t action);
 
@@ -91,10 +107,12 @@ extern const wake_option_t wake_options[];
 extern const unsigned wake_option_count;
 const wake_option_t *audio_selected_wake(void);
 bool audio_start(void);
+bool audio_local_commands_ready(void);
 audio_status_t audio_status(void);
 void audio_set_volume(int volume);
 int audio_volume(void);
 bool audio_begin_play(uint32_t id, bool isolated);
+bool audio_begin_stream_play(uint32_t id);
 bool audio_begin_local_play(uint32_t id);
 bool audio_push_play(uint32_t id, const void *data, size_t size);
 void audio_end_play(uint32_t id);
@@ -103,14 +121,21 @@ void audio_network_lost(void);
 void audio_cancel_turn(uint32_t id);
 bool audio_turn_is_current(uint32_t id);
 void audio_offer_followup(uint32_t id);
+void audio_recover_playback(uint32_t id);
 void audio_end_dialog(uint32_t id);
 bool audio_test_tone(void);
 bool audio_wake_feedback(void);
-bool audio_listen_once(bool asr_only);
+bool audio_rewake_for_turn(uint32_t id);
+bool audio_listen_once(bool asr_only, bool compare_asr);
 uint32_t audio_begin_debug_turn(void);
 const char *direction_name(direction_t direction);
 const char *playback_result_name(playback_result_t result);
+typedef struct { int32_t previous, filtered_q8; } pcm_highpass_t;
+int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input);
 int pcm_rms(const int16_t *pcm, size_t count);
+enum { PCM_GAIN_DEFAULT_Q8 = 416 };
+void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8);
+bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm, int *lag);
 direction_t estimate_direction(const int16_t *left, const int16_t *right, int count, int spacing_mm);
 direction_t speech_direction(const unsigned votes[DIR_RIGHT + 1]);
 

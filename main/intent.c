@@ -88,7 +88,7 @@ static bool short_suffix(const char *suffix)
     return in(suffix, allowed);
 }
 
-static bool drive_suffix(const char *suffix)
+static bool drive_suffix(const char *suffix, bool amount_required)
 {
     static const char *const amounts[] = {
         "一小步", "一点儿", "一点点", "一下子", "一点", "一下", "一步", NULL,
@@ -98,7 +98,7 @@ static bool drive_suffix(const char *suffix)
         const char *after = consume(suffix, amounts[i]);
         if (after) return in(after, endings);
     }
-    return in(suffix, endings);
+    return !amount_required && in(suffix, endings);
 }
 
 static const struct { const char *phrase; voice_pace_t pace; } pace_words[] = {
@@ -136,17 +136,33 @@ static void drive_intent(const char *text, intent_t *intent)
     }
     const char *drive;
     voice_pace_t prefix_pace = pace_word(text, &drive);
+    const char *heading = consume(drive, "沿着车头");
+    if (!heading) heading = consume(drive, "顺着车头");
+    if (heading) {
+        const char *direction = consume(heading, "的方向");
+        if (!direction) direction = consume(heading, "那边");
+        const char *const verbs[] = {"走", "开", "挪", "移", "过", NULL};
+        for (size_t i = 0; verbs[i]; ++i) {
+            const char *amount = consume(direction ? direction : heading, verbs[i]);
+            if (amount && drive_suffix(amount, true)) {
+                *intent = (intent_t){.type = INTENT_DRIVE, .action = FORWARD, .pace = prefix_pace, .direct = true};
+                return;
+            }
+        }
+    }
     static const struct { const char *phrase; action_t action; } moves[] = {
         {"前进", FORWARD}, {"往前", FORWARD}, {"向前", FORWARD}, {"朝前", FORWARD},
         {"往前走", FORWARD}, {"向前走", FORWARD}, {"往前开", FORWARD}, {"向前开", FORWARD},
         {"往前挪", FORWARD}, {"向前挪", FORWARD}, {"朝前走", FORWARD}, {"朝前开", FORWARD},
-        {"后退", BACK}, {"退后", BACK}, {"往后", BACK}, {"向后", BACK}, {"倒车", BACK},
+        {"后退", BACK}, {"退后", BACK}, {"往后", BACK}, {"向后", BACK}, {"朝后", BACK}, {"倒车", BACK},
         {"往后走", BACK}, {"向后走", BACK}, {"往后退", BACK}, {"向后退", BACK},
         {"往后倒", BACK}, {"往后挪", BACK}, {"退", BACK},
         {"左转", LEFT}, {"向左转", LEFT}, {"往左转", LEFT}, {"左拐", LEFT},
         {"朝左转", LEFT}, {"朝左边转", LEFT}, {"往左边转", LEFT},
+        {"向左", LEFT}, {"往左", LEFT}, {"朝左", LEFT},
         {"右转", RIGHT}, {"向右转", RIGHT}, {"往右转", RIGHT}, {"右拐", RIGHT},
         {"朝右转", RIGHT}, {"朝右边转", RIGHT}, {"往右边转", RIGHT},
+        {"向右", RIGHT}, {"往右", RIGHT}, {"朝右", RIGHT},
         {"扭一扭", WIGGLE}, {"扭一下", WIGGLE}, {"摆一摆", WIGGLE},
     };
     for (size_t i = 0; i < sizeof(moves) / sizeof(moves[0]); ++i) {
@@ -154,13 +170,52 @@ static void drive_intent(const char *text, intent_t *intent)
         if (!rest) continue;
         const char *suffix;
         voice_pace_t suffix_pace = pace_word(rest, &suffix);
-        if ((!prefix_pace || !suffix_pace) && drive_suffix(suffix)) {
+        if ((!prefix_pace || !suffix_pace) && drive_suffix(suffix, false)) {
             intent->type = INTENT_DRIVE;
             intent->action = moves[i].action;
             intent->pace = prefix_pace ? prefix_pace : suffix_pace;
             return;
         }
     }
+}
+
+static intent_t direct_drive(const char *text)
+{
+    static const char *const forward[] = {"前进", "前进吧", "前，进", "前,进", "钱进", "往前", "向前", "向前进", "网前", NULL};
+    static const char *const backward[] = {"后退", "往后", "向后", "网后", NULL};
+    static const char *const sustain[] = {
+        "一直前进", "一直往前", "一直往前走", "一直向前走", "一直往前开",
+        "持续前进", "继续直走", "直走别停", "一直走", "一直走吧", "一直直走", "继续往前走", NULL,
+    };
+    if (in(text, sustain)) return (intent_t){.type = INTENT_SUSTAIN_FORWARD, .action = FORWARD, .direct = true};
+    if (in(text, forward)) return (intent_t){.type = INTENT_DRIVE, .action = FORWARD, .direct = true,
+                                           .needs_acoustic_forward = true};
+    if (in(text, backward)) return (intent_t){.type = INTENT_DRIVE, .action = BACK, .direct = true};
+    if (!strcmp(text, "左转")) return (intent_t){.type = INTENT_DRIVE, .action = LEFT, .direct = true};
+    if (!strcmp(text, "右转")) return (intent_t){.type = INTENT_DRIVE, .action = RIGHT, .direct = true};
+    return (intent_t){.type = INTENT_CHAT};
+}
+
+static intent_t repeated_wake_drive(const char *text, const wake_option_t *wake)
+{
+    char first[40];
+    for (size_t i = 0; text[i] && i < sizeof(first) - 1; ++i) {
+        const char *p = text + i;
+        size_t sep = (*p == '.' || *p == '!' || *p == '?') ? 1 :
+            (!strncmp(p, "。", 3) || !strncmp(p, "！", 3) || !strncmp(p, "？", 3)) ? 3 : 0;
+        if (!sep) continue;
+        const char *second = drop_wake_prefix(p + sep, wake);
+        if (second == p + sep) continue;
+        memcpy(first, text, i);
+        first[i] = 0;
+        intent_t a = direct_drive(first);
+        intent_t b = direct_drive(second);
+        if (a.direct && b.direct) {
+            if (a.type == b.type && a.action == b.action) return a;
+            return (intent_t){.type = INTENT_CHAT, .conflicting = true};
+        }
+    }
+    return (intent_t){.type = INTENT_CHAT};
 }
 
 static int chinese_digit(const char **text)
@@ -271,6 +326,11 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
     }
 
     const char *text = drop_wake_prefix(normalized, wake_word);
+    if (text != normalized && !*text) return (intent_t){.type = INTENT_REPEAT_WAKE};
+    if (text != normalized) {
+        intent_t repeated = repeated_wake_drive(text, wake_word);
+        if (repeated.direct || repeated.conflicting) return repeated;
+    }
     for (int i = 0; i < 4; ++i) {
         const char *next = consume(text, "请");
         if (!next) next = consume(text, "小车");
@@ -284,7 +344,8 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
     const char *const end_dialog[] = {"不聊了", "先不聊了", "退出对话", "结束对话", NULL};
     if (in(text, end_dialog)) { result.type = INTENT_END_DIALOG; return result; }
     const char *const stop[] = {"停", "停下", "停下来", "停止", "停止巡游", "停止导航",
-                                "别动", "不要动", "停车", "停下吧", "停一下", "先停一下", "快停下", NULL};
+                                "别动", "不要动", "停车", "停下吧", "停一下", "先停一下", "快停下",
+                                "停止探索", "结束探索", "停止自由探索", "别走了", "不要走了", NULL};
     if (in(text, stop)) { result.type = INTENT_STOP; return result; }
     const char *const lock[] = {"急停", "锁定电机", "关闭电机", "关掉电机", "停止电机", "关闭马达", NULL};
     if (in(text, lock)) { result.type = INTENT_MOTOR_LOCK; return result; }
@@ -292,6 +353,9 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
     if (in(text, enable)) { result.type = INTENT_MOTOR_ENABLE; return result; }
     volume_intent(text, &result);
     if (result.type != INTENT_CHAT) return result;
+
+    const char *const roam[] = {"自由探索", "开始自由探索", "自动避障", "自由巡游", "自己走走", "自己去转转", NULL};
+    if (in(text, roam)) return (intent_t){.type = INTENT_ROAM, .direct = true};
 
     const char *const explore[] = {"开始巡游", "自动巡游", "开始建图", "开始探索", "建图", NULL};
     if (in(text, explore)) { result.type = INTENT_EXPLORE; return result; }
@@ -319,6 +383,8 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
         result.pace = chosen;
         return result;
     }
+    intent_t direct = direct_drive(text);
+    if (direct.direct) return direct;
     drive_intent(text, &result);
     if (result.type == INTENT_DRIVE) return result;
 
@@ -355,31 +421,155 @@ static const char *const approach_words[] = {
     "过来", "过來", "过莱", "到我", "来我", "来这", "到这", "靠近", "靠过来", "向我开", "朝我开", NULL,
 };
 
+static intent_t intent_after_heard_wake(const char *text)
+{
+    intent_t result = intent_from_transcript(text, NULL);
+    if (result.type != INTENT_CHAT || result.conflicting) return result;
+    // A completed parking command can be followed by unrelated room speech
+    // in the same ASR result. Never apply this shortcut to motion commands.
+    const char *end = strstr(text, "。");
+    const char *ascii_end = strchr(text, '.');
+    if (ascii_end && (!end || ascii_end < end)) end = ascii_end;
+    char first[32];
+    if (end && (size_t)(end - text) < sizeof(first)) {
+        size_t length = (size_t)(end - text);
+        memcpy(first, text, length);
+        first[length] = 0;
+        intent_t stop = intent_from_transcript(first, NULL);
+        if (stop.type == INTENT_STOP) return stop;
+    }
+    return result;
+}
+
+intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wake_word)
+{
+    intent_t result = intent_from_transcript(transcript, wake_word);
+    if (result.type != INTENT_CHAT || result.conflicting || !transcript) return result;
+    const char *after_wake = drop_wake_prefix(transcript, wake_word);
+    if (after_wake != transcript) {
+        const char *repeated = drop_wake_prefix(after_wake, wake_word);
+        if (wake_word == &wake_options[2]) {
+            const char *short_name = match_phrase(repeated, "小智");
+            if (!short_name) short_name = match_phrase(repeated, "小志");
+            if (short_name) repeated = short_name;
+        }
+        bool second_wake = repeated != after_wake;
+        size_t punctuation_bytes;
+        while ((punctuation_bytes = punctuation(repeated)) != 0) repeated += punctuation_bytes;
+        if (!*repeated) return (intent_t){.type = INTENT_REPEAT_WAKE};
+        if (second_wake) {
+            intent_t command = intent_after_heard_wake(repeated);
+            if (command.direct || command.type == INTENT_STOP) return command;
+        }
+        intent_t stop = intent_after_heard_wake(after_wake);
+        if (stop.type == INTENT_STOP) return stop;
+    }
+    if (wake_word != &wake_options[2]) return result;
+    // WakeNet already confirmed 小智 in the audio. Handle the observed
+    // correction only for an exact local command after a brief greeting.
+    static const char *const names[] = {
+        "好，小智", "好，小志", "好，小姐", "你好，小姐", "你好，小纸", "您好，小智",
+        "小智", "小志", "小子", "晓智", "角质", NULL,
+    };
+    for (size_t i = 0; names[i]; ++i) {
+        const char *after = match_phrase(transcript, names[i]);
+        if (!after) continue;
+        size_t skip;
+        while ((skip = punctuation(after)) != 0) after += skip;
+        if (!*after) return (intent_t){.type = INTENT_REPEAT_WAKE};
+        intent_t command = intent_after_heard_wake(after);
+        if (command.direct || command.type == INTENT_STOP) return command;
+    }
+    // A trailing wake or stop syllable can survive in the ASR text. Accept
+    // only a complete stop command after that fragment.
+    const char *clipped_stop = consume(transcript, "智");
+    if (!clipped_stop) {
+        const char *tail = consume(transcript, "止");
+        if (tail && punctuation(tail)) clipped_stop = tail;
+    }
+    if (clipped_stop) {
+        size_t skip;
+        while ((skip = punctuation(clipped_stop)) != 0) clipped_stop += skip;
+        intent_t command = intent_from_transcript(clipped_stop, NULL);
+        if (command.type == INTENT_STOP) return command;
+    }
+    return result;
+}
+
+static const char *const continuous_words[] = {
+    "一直", "持续", "不停", "继续直走", "继续往前", "继续向前", "直到", "障碍再停", "东西再停", "挡住再停", NULL,
+};
+static const char *const forward_words[] = {"前进", "往前", "向前", "朝前", "直走", "直行", "一直走", "往正前方", "顺着车头", "往正前", NULL};
+static const char *const roam_words[] = {"自由探索", "自己走", "自己去转", "自己转", "自己逛", "到处转", "到处逛",
+                                        "自由巡游", "自动避障", "遇到障碍就转向", "碰到障碍就绕", "兜一圈", "溜达", "溜一圈", "逛一圈", "散散步", NULL};
+
+static bool definitely_not_action(const char *text)
+{
+    static const char *const reported_or_composite[] = {
+        "说过", "说了", "刚才说", "他说", "她说", "我没说", "说一遍", "命令是", "比如", "例如",
+        "然后", "接着再", "之后再", "同时", "还是", "先前进再", "先往前再", "先右转再", "先左转再",
+        "怎么", "为什么", "什么", "是不是", "会不会", "多远", "多近", "多快", "有没有",
+        "“", "”", "‘", "’", "\"", NULL,
+    };
+    return contains_any(text, reported_or_composite);
+}
+
 bool intent_model_candidate(const char *transcript, intent_t parsed)
 {
-    if (parsed.type != INTENT_CHAT) return true;
-    static const char *const cues[] = {
-        "前", "后", "左", "右", "转", "停车", "停下", "停住", "不动", "别动", "别走", "别开",
-        "走", "倒", "退", "开车", "挪", "这边", "绕", "扭", "摆", "网钱", "往钱", "往厚",
-        "动一", "巡游", "建图", "面向我", NULL,
+    // A valid action request can describe a maneuver without naming its
+    // direction. Flash can classify that expression when local parsing cannot.
+    return transcript && *transcript && !parsed.conflicting && !definitely_not_action(transcript);
+}
+
+static bool supports_model_motion(const char *text, action_t action)
+{
+    static const char *const motion[] = {
+        "挪", "移动", "走", "行驶", "开一", "开过", "开到", "蹭", "滑", "缩", "倒车", "倒一", "退一", NULL,
     };
-    return contains_any(transcript, cues) || contains_any(transcript, approach_words);
+    static const char *const turn[] = {"拐", "偏", "摆", "扭", "掉头", "调头", "挪", NULL};
+    static const char *const turn_context[] = {"车头", "转一点", "转一下", "转向", "转到", "边转", NULL};
+    static const char *const front[] = {"车头", "前面", "前方", "直走", "直行", "向前", "往前", "朝前", NULL};
+    static const char *const back[] = {
+        "车尾", "车后", "向后", "往后", "后退", "倒车", "往回", "退回", "退一", "倒一", NULL,
+    };
+    static const char *const direct_front[] = {"前进", "向前", "往前", "朝前", "网前", NULL};
+    static const char *const direct_back[] = {"后退", "向后", "往后", "朝后", "网后", "倒一下", NULL};
+    static const char *const direct_left[] = {"左转", "朝左", "向左", "往左", NULL};
+    static const char *const direct_right[] = {"右转", "朝右", "向右", "往右", NULL};
+    static const char *const wiggle[] = {"扭", "摇", "晃", NULL};
+
+    bool moving = contains_any(text, motion);
+    bool turning = contains_any(text, turn) || (strstr(text, "转") && contains_any(text, turn_context));
+    bool left = strstr(text, "左") != NULL;
+    bool right = strstr(text, "右") != NULL;
+    switch (action) {
+        case FORWARD:
+            if (left || right || contains_any(text, back)) return false;
+            // A bare command word only counts if the parser recognized the
+            // utterance or the whole transcript is a command. A substring
+            // after an unrecognized wake or other speech can be an ASR error.
+            return in(text, direct_front) || (moving &&
+                (contains_any(text, front) || (strstr(text, "往") && strstr(text, "那头"))));
+        case BACK:
+            return !left && !right && (in(text, direct_back) ||
+                (moving && contains_any(text, back)));
+        case LEFT:
+            return left && !right && (turning || in(text, direct_left));
+        case RIGHT:
+            return right && !left && (turning || in(text, direct_right));
+        case WIGGLE:
+            return contains_any(text, wiggle);
+        default:
+            return false;
+    }
 }
 
 intent_t intent_from_model(const char *transcript, intent_t parsed, const char *action, const char *pace)
 {
     const intent_t no_action = {.type = INTENT_CHAT, .action = STOP};
     if (!action || !intent_model_candidate(transcript, parsed)) return no_action;
-    static const char *const reported_or_composite[] = {
-        "说过", "他说", "她说", "我说过", "我没说", "说一遍", "命令是", "比如", "例如",
-        "然后", "接着再", "之后再", "同时", "还是", "先前进再", "先往前再", "先右转再", "先左转再",
-        "怎么", "为什么", "什么", "是不是", "会不会", "多远", "多快", "有没有",
-        "“", "”", "‘", "’", "\"", NULL,
-    };
-    if (contains_any(transcript, reported_or_composite)) return no_action;
-    if (!strcmp(action, "stop")) return (intent_t){.type = INTENT_STOP};
     static const char *const negative[] = {
-        "不要", "别", "不用", "不许", "没让", "并非", "不准", NULL,
+        "不要", "别", "不用", "不许", "没让", "并非", "不准", "不想", NULL,
     };
     if (contains_any(transcript, negative)) return no_action;
     const char *unable = transcript;
@@ -387,6 +577,27 @@ intent_t intent_from_model(const char *transcript, intent_t parsed, const char *
         if (unable - transcript < 3 || memcmp(unable - 3, "能", 3)) return no_action;
         unable += strlen("不能");
     }
+    if (!strcmp(action, "stop")) {
+        static const char *const stopping[] = {"停", "刹", "原地待", "原地等", NULL};
+        return parsed.type == INTENT_STOP || contains_any(transcript, stopping) ?
+            (intent_t){.type = INTENT_STOP} : no_action;
+    }
+
+    voice_pace_t speed = parsed.pace;
+    if (!speed && pace) {
+        if (!strcmp(pace, "slow")) speed = PACE_SLOW;
+        if (!strcmp(pace, "fast")) speed = PACE_FAST;
+        if (!strcmp(pace, "normal")) speed = PACE_NORMAL;
+    }
+    bool continuous = parsed.type == INTENT_SUSTAIN_FORWARD ||
+                      (contains_any(transcript, continuous_words) && contains_any(transcript, forward_words));
+    if (continuous && (!strcmp(action, "forward_until_blocked") || !strcmp(action, "move_forward")) &&
+        (parsed.type == INTENT_CHAT || parsed.type == INTENT_SUSTAIN_FORWARD)) {
+        // An explicit continuous request must never be reduced to a dot by the model.
+        return (intent_t){.type = INTENT_SUSTAIN_FORWARD, .action = FORWARD, .pace = speed};
+    }
+    if (!strcmp(action, "roam") && (parsed.type == INTENT_CHAT || parsed.type == INTENT_ROAM) &&
+        contains_any(transcript, roam_words)) return (intent_t){.type = INTENT_ROAM, .pace = speed};
 
     static const struct { const char *name; action_t motion; } motions[] = {
         {"move_forward", FORWARD}, {"move_backward", BACK}, {"turn_left", LEFT},
@@ -394,22 +605,18 @@ intent_t intent_from_model(const char *transcript, intent_t parsed, const char *
     };
     for (size_t i = 0; i < sizeof(motions) / sizeof(motions[0]); ++i) {
         if (strcmp(action, motions[i].name)) continue;
-        if (parsed.type != INTENT_CHAT && (parsed.type != INTENT_DRIVE || parsed.action != motions[i].motion)) {
-            return no_action;
-        }
-        voice_pace_t speed = parsed.pace;
-        if (!speed && pace) {
-            if (!strcmp(pace, "slow")) speed = PACE_SLOW;
-            if (!strcmp(pace, "fast")) speed = PACE_FAST;
-            if (!strcmp(pace, "normal")) speed = PACE_NORMAL;
-        }
-        return (intent_t){.type = INTENT_DRIVE, .action = motions[i].motion, .pace = speed};
+        action_t motion = motions[i].motion;
+        bool recognized = parsed.type == INTENT_DRIVE && parsed.action == motion;
+        if (!recognized && (parsed.type != INTENT_CHAT || !supports_model_motion(transcript, motion))) return no_action;
+        return (intent_t){.type = INTENT_DRIVE, .action = motion, .pace = speed};
     }
     if (!strcmp(action, "approach") && (parsed.type == INTENT_CHAT || parsed.type == INTENT_GOTO) &&
         contains_any(transcript, approach_words)) {
         return (intent_t){.type = INTENT_APPROACH};
     }
-    if (!strcmp(action, "face_sound") && (parsed.type == INTENT_CHAT || parsed.type == INTENT_FACE_SOUND)) {
+    static const char *const face_words[] = {"朝我转", "向我转", "对着我", "面向我", "看向我", NULL};
+    if (!strcmp(action, "face_sound") && (parsed.type == INTENT_FACE_SOUND ||
+        (parsed.type == INTENT_CHAT && contains_any(transcript, face_words)))) {
         return (intent_t){.type = INTENT_FACE_SOUND};
     }
     if ((!strcmp(action, "explore") && parsed.type == INTENT_EXPLORE) ||
@@ -425,6 +632,6 @@ direction_t intent_approach_direction(const char *transcript, direction_t direct
         "我在你前面", "我在你正前方", "我在你前方", "我在车头前面", "我在车头前方",
         "我在车头的前面", "我就在你前面", NULL,
     };
-    if (direction == DIR_CENTER && !contains_any(transcript, in_front)) return DIR_UNKNOWN;
-    return direction;
+    if (direction == DIR_LEFT || direction == DIR_RIGHT) return direction;
+    return contains_any(transcript, in_front) ? DIR_CENTER : DIR_UNKNOWN;
 }

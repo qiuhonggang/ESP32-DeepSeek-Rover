@@ -24,14 +24,13 @@ static SemaphoreHandle_t lock;
 
 static const char *PROMPT =
     "你是孩子身边的一辆智能小车，用第一人称说自然的普通话。可以一起玩、聊天、观察车头前方。"
-    "听懂后直接回答，按内容用一两句，故事可以多讲几句。跟着她刚说的话聊，少用固定开场，不每次反问。"
     "她只有四岁。用简单词，尊重她的想法。没听清就只问最需要确认的一点。"
-    "车况只按传感器和固件给出的结果说。别把距离说成人的位置，也别说自己看见了什么或已经做了动作。"
+    "车况只按传感器和固件给出的结果说。聊天只能回答或澄清，不能承诺开始行驶、转向、跟随或停车。别把距离说成人的位置。"
     "处理不了的动作就用一句话解释并给个能做的近似选择。遇到危险请她找身边的大人。只返回可以直接念出来的话。";
 
 static const char *HARDWARE_PROMPT =
-    "speech_direction 是本轮话音相对小车的左右方位；center 分不清前后，unknown 表示没听清。"
-    "只问方向就只答方向。front_cm 是车头前方反射物的厘米数；null 是没量到。"
+    "speech_direction 是当前声源的左右估计。center 只能回答“在中线附近，分不清前后”；unknown 回答“没听清方向”。"
+    "只问方向就只答方向。front_cm 是车头前方反射物的厘米数；null 是没量到。front_sonar=open 表示量程内没收到回波。"
     "声源在侧边时测不到人；仅在对方明确位于车头正前方时可说可能是人的大约距离。"
     "motors_armed 为电机启用，front_blocked 为前进保护，voice_pace 为语音速度档。";
 
@@ -39,10 +38,14 @@ static const char *ACTION_PROMPT =
     "你是智能小车的语音意图翻译器。输入是可能有同音错字的普通话转写。"
     "只把明确要求这辆小车现在做的一件事转为动作。把客气问法当请求，如你能朝右边转一点吗→turn_right。"
     "往前、向前挪、明显误写的网前→move_forward。往后、倒一下、退一小步、网后→move_backward。"
+    "一直走、一直前进、持续往前、向前开直到遇到障碍→forward_until_blocked。单说前进、往前一点仍是 move_forward。"
     "朝左、朝右、拐向左/右→turn_left或turn_right。停一下、别再开了→stop。"
+    "理解意思，不要求出现固定命令词。例如把车头朝右边摆一点→turn_right，把车往回倒一点→move_backward。"
     "到我这边、开过来、靠近我→approach。只朝我转→face_sound。扭一扭→happy_wiggle。"
-    "开始建图或巡游→explore，去已命名地点→navigate，标记地点→mark，记住偏好→remember。"
+    "自由探索、自己去转转、遇到障碍就转向→roam。明确要求扫描建图→explore。"
+    "去已命名地点→navigate，标记地点→mark，记住偏好→remember。"
     "否定动作、转述、引用、讨论能否做到、询问车况、连续动作、跟随移动的人和不确定时→none。"
+    "只有物品名称、位置或方向描述时返回 none，例如前景、后腿、左边、右边。"
     "只返回 JSON {\"action\":\"none\"}。需要时加 pace，值仅 slow、normal、fast。"
     "不得输出 GPIO、距离、PWM、动作序列或自行发明动作名。";
 
@@ -85,6 +88,22 @@ static bool mentions(const char *text, const char *const words[])
 {
     for (; *words; ++words) if (strstr(text, *words)) return true;
     return false;
+}
+
+static bool requests_detail(const char *text)
+{
+    const char *const concise[] = {
+        "不用详细", "不必详细", "不要详细", "别详细", "不用展开", "不必展开", "别展开", "不要展开",
+        "一句话", "简单说", "简单讲", "简短回答", "只说重点", "说短一点", "讲短一点",
+        "不要讲太长", "不用讲太长", "不要讲长", "别讲长", "别说太长", NULL,
+    };
+    const char *const detailed[] = {
+        "详细讲", "详细说", "详细回答", "详细解释", "详细介绍", "详细一点", "详细点", "详细些", "仔细讲",
+        "展开讲", "展开说", "展开解释", "展开一点", "讲长一点", "说长一点", "讲长点", "说长点",
+        "多讲一点", "多说一点", "多讲点", "多说点", "多讲几句", "多说几句", "讲完整", "完整地讲",
+        "讲个长故事", "讲一个长故事", "长一点的故事", "讲完这个故事", NULL,
+    };
+    return mentions(text, detailed) && !mentions(text, concise);
 }
 
 static bool hardware_question(const char *text)
@@ -147,6 +166,7 @@ cJSON *harness_hardware_json(const hardware_context_t *hardware)
         cJSON_AddNullToObject(json, "front_cm");
     }
     cJSON_AddBoolToObject(json, "front_blocked", hardware->chassis.blocked);
+    cJSON_AddStringToObject(json, "front_sonar", sonar_state_name(hardware->chassis.sonar));
     cJSON_AddBoolToObject(json, "motors_armed", hardware->chassis.armed);
     cJSON_AddBoolToObject(json, "moving", hardware->chassis.moving);
     cJSON_AddNumberToObject(json, "volume_percent", hardware->volume);
@@ -161,8 +181,8 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
     cJSON *body = cJSON_CreateObject();
     if (!body) return NULL;
     cJSON_AddStringToObject(body, "model", "deepseek-flash");
-    const char *const long_request[] = {"故事", "后来", "接着讲", "详细", "继续讲", NULL};
-    cJSON_AddNumberToObject(body, "max_tokens", action_only ? 48 : mentions(text, long_request) ? 200 : 112);
+    bool detailed = !action_only && requests_detail(text);
+    cJSON_AddNumberToObject(body, "max_tokens", action_only ? 48 : detailed ? 200 : 56);
     cJSON_AddBoolToObject(body, "stream", streamed);
     cJSON_AddStringToObject(cJSON_AddObjectToObject(body, "thinking"), "type", "disabled");
     if (streamed) {
@@ -187,6 +207,10 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
             cJSON_free(reading);
             cJSON_Delete(snapshot);
         }
+        message(messages, "system", detailed ?
+            "这轮明确要求展开。多讲几句，把要点说明白，省去客套开场和无关反问。" :
+            "只回答这轮的问题。通常一句，约8到25字，确有必要才用两句。故事也先讲一个简短情节。省去客套、复述和结束反问。"
+            "这轮只有明确要求详细讲或展开时，才可以多说。");
     }
     message(messages, "user", text);
     char *rendered = cJSON_PrintUnformatted(body);

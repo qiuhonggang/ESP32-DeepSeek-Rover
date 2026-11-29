@@ -4,7 +4,7 @@ const wake_option_t wake_options[] = {
     // Indices are saved in NVS. Append new entries and keep all existing indices stable.
     {"wn9_hai1xiao3xiang4_tts3", "嗨小象", {"hi小象"}},
     {"wn9_himiaomiao_tts", "嗨喵喵", {"hi喵喵"}},
-    {"wn9_nihaoxiaozhi_tts", "你好小智", {"你好小志"}},
+    {"wn9_nihaoxiaozhi_tts", "你好小智", {"你好小志", "你好小子", "你好小知"}},
     {"wn9_hilexin", "嗨，乐鑫", {"hi乐鑫", "嗨乐欣"}},
     {"wn9_xiaoyaxiaoya_tts2", "小鸭小鸭", {NULL}},
     {"wn9_xiaoluxiaolu_tts2", "小鹿小鹿", {"小路小路", "小露小露"}},

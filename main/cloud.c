@@ -6,6 +6,7 @@
 #include "nav.h"
 #include "robot.h"
 #include "tts_text.h"
+#include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
+#include "esp_ns.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
@@ -28,6 +30,11 @@
 #define MAX_RECORD_BYTES (SAMPLE_RATE * 2 * 12)
 #define JSON_CAPACITY 8192
 #define TTS_MAX_BYTES (24000 * 2 * 25)
+#define HTTP_POST_TIMEOUT_MS 7000
+#define ASR_WRITE_TIMEOUT_MS 3000
+#define HTTP_BODY_POLL_MS 250
+#define HTTP_WRITE_CHUNK 1400
+#define HTTP_AUDIO_WRITE_CHUNK 4096
 #define FLASH_STREAM_READ_MS 50
 #define BOUNDARY "ESP32Rover-a77b2f2d16b64050"
 static const char *TAG = "cloud";
@@ -39,31 +46,39 @@ typedef struct {
     size_t bytes;
     int64_t captured_at;
     uint32_t speech_end_ms;
+    uint16_t wake_at_ms;
     direction_t direction;
     job_type_t type;
-    uint8_t data[];
+    bool wake_detected, has_unseparated, used_separation, stop_only, compare_asr, acoustic_forward, followup;
+    _Alignas(int16_t) uint8_t data[];
 } utterance_t;
 
 typedef struct { const void *data; size_t length; } part_t;
-typedef struct { esp_http_client_handle_t client; int http_status; } post_t;
+typedef struct { esp_http_client_handle_t client; int http_status; bool upload_failed; } post_t;
 
 static utterance_t *recording;
-static QueueHandle_t jobs;
+static QueueHandle_t jobs, retired_tts;
+static atomic_bool tts_reaper_ready, tts_ws_busy;
 static SemaphoreHandle_t status_lock;
 static char phase[32] = "idle", last_text[243], last_reply[301];
+static char last_intent[32];
+static bool last_intent_local;
 static int last_http;
 static hardware_context_t last_hardware;
 static bool has_hardware;
 static atomic_int voice_pace = PACE_NORMAL;
 static atomic_uint playback_done, playback_failed;
+static atomic_uint asr_failures;
+static atomic_int asr_audio_bytes, asr_audio_hz;
+static atomic_int asr_requests, asr_connect_ms, asr_upload_ms, asr_headers_ms;
 static atomic_bool initialized, text_debug_busy;
 static atomic_int flash_first_ms, flash_complete_ms, tts_first_ms;
 static atomic_int tts_path;
-static atomic_int asr_ms, first_play_ms, tts_ws_ms;
+static atomic_int asr_ms, asr_preprocess_ms, first_play_ms, tts_ws_ms;
 static atomic_int prompt_tokens = -1, completion_tokens = -1, cached_tokens = -1;
 static atomic_uint timing_id, timing_origin_ms;
 static atomic_bool http_reused;
-// Owned by the cloud task and kept only between ASR and the following Flash request.
+// Owned by the cloud task and reused within the same utterance on api.deepseek.com.
 static esp_http_client_handle_t asr_connection;
 
 static int elapsed_ms(uint32_t start)
@@ -115,6 +130,8 @@ cJSON *cloud_json(void)
     cJSON_AddNumberToObject(json, "http", last_http);
     cJSON_AddStringToObject(json, "transcript", last_text);
     cJSON_AddStringToObject(json, "reply", last_reply);
+    cJSON_AddStringToObject(json, "intent", last_intent);
+    cJSON_AddBoolToObject(json, "intent_local", last_intent_local);
     cJSON_AddBoolToObject(json, "ready", network_ready() && atomic_load(&initialized));
     cJSON_AddBoolToObject(json, "debug_busy", atomic_load(&text_debug_busy));
     cJSON_AddNumberToObject(json, "flash_first_ms", atomic_load(&flash_first_ms));
@@ -124,6 +141,13 @@ cJSON *cloud_json(void)
     cJSON_AddStringToObject(json, "tts_path", paths[atomic_load(&tts_path)]);
     cJSON_AddBoolToObject(json, "tts_local", robot_config.tts_local);
     cJSON_AddNumberToObject(json, "asr_ms", atomic_load(&asr_ms));
+    cJSON_AddNumberToObject(json, "asr_preprocess_ms", atomic_load(&asr_preprocess_ms));
+    cJSON_AddNumberToObject(json, "asr_audio_bytes", atomic_load(&asr_audio_bytes));
+    cJSON_AddNumberToObject(json, "asr_audio_hz", atomic_load(&asr_audio_hz));
+    cJSON_AddNumberToObject(json, "asr_requests", atomic_load(&asr_requests));
+    cJSON_AddNumberToObject(json, "asr_connect_ms", atomic_load(&asr_connect_ms));
+    cJSON_AddNumberToObject(json, "asr_upload_ms", atomic_load(&asr_upload_ms));
+    cJSON_AddNumberToObject(json, "asr_headers_ms", atomic_load(&asr_headers_ms));
     cJSON_AddNumberToObject(json, "first_play_ms", atomic_load(&first_play_ms));
     cJSON_AddNumberToObject(json, "tts_ws_ms", atomic_load(&tts_ws_ms));
     cJSON_AddBoolToObject(json, "http_reused", atomic_load(&http_reused));
@@ -190,29 +214,45 @@ bool cloud_uplink(const uplink_t *packet)
         free(recording);
         recording = NULL;
         if (!network_ready()) return false;
-        recording = heap_caps_malloc(sizeof(*recording) + MAX_RECORD_BYTES, MALLOC_CAP_SPIRAM);
+        size_t capacity = packet->keep_unseparated ? 2 * MAX_RECORD_BYTES : MAX_RECORD_BYTES;
+        recording = heap_caps_malloc(sizeof(*recording) + capacity, MALLOC_CAP_SPIRAM);
+        if (!recording && capacity > MAX_RECORD_BYTES) {
+            capacity = MAX_RECORD_BYTES;
+            recording = heap_caps_malloc(sizeof(*recording) + capacity, MALLOC_CAP_SPIRAM);
+        }
         if (!recording) return false;
-        recording->id = packet->id;
-        recording->type = packet->asr_only ? JOB_ASR_ONLY : JOB_VOICE;
-        recording->bytes = 0;
+        *recording = (utterance_t){.id = packet->id, .type = packet->asr_only ? JOB_ASR_ONLY : JOB_VOICE,
+                                   .compare_asr = packet->asr_only && packet->compare_asr,
+                                   .has_unseparated = capacity > MAX_RECORD_BYTES};
         xSemaphoreTake(status_lock, portMAX_DELAY);
         has_hardware = false;
         xSemaphoreGive(status_lock);
         status("listening", 0, "", "");
         return true;
     }
-    if (packet->type == UP_INTERRUPT || packet->type == UP_ABORT) {
+    if (packet->type == UP_INTERRUPT || packet->type == UP_ABORT || packet->type == UP_LOCAL_REWAKE) {
         if (recording && (packet->id == 0 || packet->id == recording->id)) {
             free(recording);
             recording = NULL;
         }
-        status(packet->type == UP_INTERRUPT ? "interrupted" : "audio_abort", 0, NULL, NULL);
+        if (packet->type == UP_LOCAL_REWAKE) {
+            atomic_store(&asr_failures, 0);
+            status("rewake", 0, "", "");
+        }
+        else status(packet->type == UP_INTERRUPT ? "interrupted" : "audio_abort", 0, NULL, NULL);
         return true;
     }
     if (!recording || packet->id != recording->id) return false;
     if (packet->type == UP_AUDIO) {
-        if (packet->bytes == 0 || recording->bytes + packet->bytes > MAX_RECORD_BYTES) return false;
+        if (!packet->pcm || !packet->bytes || recording->bytes + packet->bytes > MAX_RECORD_BYTES) return false;
         memcpy(recording->data + recording->bytes, packet->pcm, packet->bytes);
+        if (recording->has_unseparated) {
+            const int16_t *raw = packet->unseparated_pcm ? packet->unseparated_pcm : packet->pcm;
+            memcpy(recording->data + MAX_RECORD_BYTES + recording->bytes, raw, packet->bytes);
+            if (!recording->used_separation) {
+                recording->used_separation = memcmp(raw, packet->pcm, packet->bytes) != 0;
+            }
+        }
         recording->bytes += packet->bytes;
         return true;
     }
@@ -222,6 +262,13 @@ bool cloud_uplink(const uplink_t *packet)
         new_job->captured_at = esp_timer_get_time();
         new_job->speech_end_ms = packet->at_ms;
         new_job->direction = packet->direction;
+        new_job->wake_detected = packet->wake_detected;
+        new_job->stop_only = packet->stop_only;
+        new_job->acoustic_forward = packet->acoustic_forward;
+        new_job->followup = packet->followup;
+        new_job->wake_at_ms = packet->wake_at_ms;
+        size_t tail = (size_t)packet->tail_ms * (SAMPLE_RATE / 1000) * sizeof(int16_t);
+        if (tail < new_job->bytes && new_job->bytes - tail >= 4800) new_job->bytes -= tail;
         if (new_job->bytes < 4800 || !network_ready()) {
             free(new_job);
             status("audio_abort", 0, NULL, NULL);
@@ -241,14 +288,16 @@ static bool current(uint32_t id)
     return network_ready() && audio_turn_is_current(id);
 }
 
-static bool write_parts(esp_http_client_handle_t client, const part_t *parts, size_t count, uint32_t id)
+static bool write_parts(esp_http_client_handle_t client, const part_t *parts, size_t count, uint32_t id,
+                        size_t max_chunk)
 {
     for (size_t i = 0; i < count; ++i) {
         const char *data = parts[i].data;
         size_t sent = 0;
         while (sent < parts[i].length && current(id)) {
             size_t left = parts[i].length - sent;
-            int chunk = left > 4096 ? 4096 : (int)left;
+            // Check for a canceled turn between bounded TLS writes.
+            int chunk = (int)(left > max_chunk ? max_chunk : left);
             int written = esp_http_client_write(client, data + sent, chunk);
             if (written <= 0) return false;
             sent += written;
@@ -266,29 +315,58 @@ static post_t open_post(const char *url, const char *type, const part_t *parts,
     size_t length = 0;
     for (size_t i = 0; i < count; ++i) length += parts[i].length;
     esp_http_client_config_t config = {
-        .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 7000,
+        .url = url, .method = HTTP_METHOD_POST, .timeout_ms = HTTP_POST_TIMEOUT_MS,
         .transport_type = HTTP_TRANSPORT_OVER_SSL, .crt_bundle_attach = esp_crt_bundle_attach,
         .disable_auto_redirect = true, .buffer_size = 4096, .buffer_size_tx = 4096,
     };
     char authorization[sizeof(robot_config.api_key) + 8];
     snprintf(authorization, sizeof(authorization), "Bearer %s", robot_config.api_key);
-    esp_http_client_handle_t client = !strcmp(url, FLASH_URL) ? asr_connection : NULL;
+    bool asr = !strcmp(url, ASR_URL);
+    esp_http_client_handle_t client = (asr || !strcmp(url, FLASH_URL)) ? asr_connection : NULL;
     bool reused = client != NULL;
     if (reused) asr_connection = NULL;
     for (;;) {
+        uint32_t started = esp_timer_get_time() / 1000;
         if (!client) client = esp_http_client_init(&config);
         if (!client) break;
-        bool sent = (!reused || esp_http_client_set_url(client, url) == ESP_OK) &&
-            esp_http_client_set_header(client, "Authorization", authorization) == ESP_OK &&
-            esp_http_client_set_header(client, "Content-Type", type) == ESP_OK &&
-            esp_http_client_open(client, (int)length) == ESP_OK && write_parts(client, parts, count, id);
-        if (sent && current(id) && esp_http_client_fetch_headers(client) >= 0) {
+        if (asr) atomic_fetch_add(&asr_requests, 1);
+        esp_err_t error = reused ? esp_http_client_set_url(client, url) : ESP_OK;
+        if (error == ESP_OK && reused) error = esp_http_client_set_timeout_ms(client, HTTP_POST_TIMEOUT_MS);
+        if (error == ESP_OK) error = esp_http_client_set_header(client, "Authorization", authorization);
+        if (error == ESP_OK) error = esp_http_client_set_header(client, "Content-Type", type);
+        if (error == ESP_OK) error = esp_http_client_open(client, (int)length);
+        uint32_t connected = esp_timer_get_time() / 1000;
+        if (asr) atomic_fetch_add(&asr_connect_ms, connected - started);
+        if (asr && error == ESP_OK) esp_http_client_set_timeout_ms(client, ASR_WRITE_TIMEOUT_MS);
+        // WAV bodies are large enough to use the full TLS output buffer and
+        // avoid a separate record for every small write.
+        bool sent = error == ESP_OK && write_parts(client, parts, count, id,
+                                                  asr ? HTTP_AUDIO_WRITE_CHUNK : HTTP_WRITE_CHUNK);
+        result.upload_failed = error == ESP_OK && !sent && current(id);
+        uint32_t uploaded = esp_timer_get_time() / 1000;
+        if (asr) atomic_fetch_add(&asr_upload_ms, uploaded - connected);
+        bool received = false;
+        if (sent && current(id)) {
+            if (asr) esp_http_client_set_timeout_ms(client, HTTP_POST_TIMEOUT_MS);
+            received = esp_http_client_fetch_headers(client) >= 0;
+            if (asr) atomic_fetch_add(&asr_headers_ms, elapsed_ms(uploaded));
+        }
+        if (received) {
             result.http_status = esp_http_client_get_status_code(client);
             if (result.http_status == 200) {
+                // Keep long provider gaps within the overall response deadline,
+                // while letting a cancellation release this worker promptly.
+                esp_http_client_set_timeout_ms(client, HTTP_BODY_POLL_MS);
                 result.client = client;
                 if (reused) atomic_store(&http_reused, true);
                 break;
             }
+        }
+        if (current(id) && !result.http_status) {
+            ESP_LOGW(TAG, "%s request %s failed after %d ms (%s, socket %d, reused %d)",
+                     asr ? "ASR" : !strcmp(url, FLASH_URL) ? "Flash" : "TTS",
+                     error != ESP_OK ? "open" : sent ? "headers" : "write",
+                     elapsed_ms(started), esp_err_to_name(error), esp_http_client_get_errno(client), reused);
         }
         esp_http_client_cleanup(client);
         client = NULL;
@@ -310,15 +388,13 @@ static cJSON *read_json(post_t post, uint32_t id, bool keep_connection)
         int64_t deadline = esp_timer_get_time() + 12000000;
         while (current(id) && offset < JSON_CAPACITY - 1 && esp_timer_get_time() < deadline) {
             int size = esp_http_client_read(post.client, response + offset, JSON_CAPACITY - 1 - offset);
-            if (size < 0) break;
-            if (size == 0) {
-                if (esp_http_client_is_complete_data_received(post.client)) {
-                    response[offset] = 0;
-                    answer = cJSON_ParseWithOpts(response, NULL, true);
-                }
+            if (size > 0) offset += size;
+            if (offset && esp_http_client_is_complete_data_received(post.client)) {
+                response[offset] = 0;
+                answer = cJSON_ParseWithOpts(response, NULL, true);
                 break;
             }
-            offset += size;
+            if (size <= 0 && size != -ESP_ERR_HTTP_EAGAIN) break;
         }
         free(response);
     }
@@ -330,25 +406,127 @@ static cJSON *read_json(post_t post, uint32_t id, bool keep_connection)
     return answer;
 }
 
-static bool transcribe(const utterance_t *job, char *text, size_t size)
+static int request_transcript(const utterance_t *job, const uint8_t *pcm, size_t length, char *text, size_t size,
+                              bool transport_retry, bool *has_text_field)
 {
     static const char preamble[] =
         "--" BOUNDARY "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
         "Content-Type: audio/wav\r\n\r\n";
     static const char closing[] = "\r\n--" BOUNDARY "--\r\n";
     uint8_t header[44];
-    pcm_wav_header(header, (uint32_t)job->bytes, SAMPLE_RATE);
+    pcm_wav_header(header, (uint32_t)length, SAMPLE_RATE);
     part_t parts[] = {
         {preamble, sizeof(preamble) - 1}, {header, sizeof(header)},
-        {job->data, job->bytes}, {closing, sizeof(closing) - 1},
+        {pcm, length}, {closing, sizeof(closing) - 1},
     };
+    atomic_store(&asr_audio_bytes, length + sizeof(header));
+    atomic_store(&asr_audio_hz, SAMPLE_RATE);
     post_t post = open_post(ASR_URL, "multipart/form-data; boundary=" BOUNDARY,
                             parts, sizeof(parts) / sizeof(parts[0]), job->id);
+    if (!post.client && transport_retry && current(job->id) &&
+        (post.http_status == 0 || post.http_status == 429 || post.http_status == 503 || post.http_status == 504)) {
+        int16_t *retry_pcm = post.upload_failed ? heap_caps_malloc(length / 2, MALLOC_CAP_SPIRAM) : NULL;
+        if (retry_pcm) {
+            size_t bytes = pcm_decimate_by_two((const int16_t *)pcm, length / sizeof(int16_t), retry_pcm) * sizeof(int16_t);
+            pcm_wav_header(header, (uint32_t)bytes, SAMPLE_RATE / 2);
+            parts[2] = (part_t){retry_pcm, bytes};
+            atomic_store(&asr_audio_bytes, bytes + sizeof(header));
+            atomic_store(&asr_audio_hz, SAMPLE_RATE / 2);
+            ESP_LOGI(TAG, "Retrying stalled ASR upload at %u Hz (%u bytes)", SAMPLE_RATE / 2, (unsigned)bytes);
+        }
+        vTaskDelay(pdMS_TO_TICKS(160));
+        post = open_post(ASR_URL, "multipart/form-data; boundary=" BOUNDARY,
+                         parts, sizeof(parts) / sizeof(parts[0]), job->id);
+        free(retry_pcm);
+    }
     cJSON *body = read_json(post, job->id, job->type == JOB_VOICE);
     const char *message = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(body, "text"));
+    *has_text_field = message != NULL;
+    while (message && isspace((unsigned char)*message)) ++message;
     text_copy(text, size, message);
     cJSON_Delete(body);
-    if (!text[0] && current(job->id)) status("asr_error", post.http_status, NULL, NULL);
+    return post.http_status;
+}
+
+static void normalize_asr_pcm(int16_t *pcm, size_t samples, size_t speech_start)
+{
+    int loudest = 0, peak = 0;
+    for (size_t i = speech_start; i < samples; i += 320) {
+        size_t count = samples - i < 320 ? samples - i : 320;
+        int rms = pcm_rms(pcm + i, count);
+        if (rms > loudest) loudest = rms;
+    }
+    if (loudest > 0 && loudest < 3000) {
+        for (size_t i = 0; i < samples; ++i) {
+            int magnitude = abs((int)pcm[i]);
+            if (magnitude > peak) peak = magnitude;
+        }
+        int gain = 3000 * 256 / loudest;
+        // Quiet wake commands can arrive at only a few hundred PCM counts.
+        // Scale the recording uniformly and keep its largest sample in range.
+        if (gain > 8 * 256) gain = 8 * 256;
+        if (peak && gain > INT16_MAX * 256 / peak) gain = INT16_MAX * 256 / peak;
+        for (size_t i = 0; i < samples; ++i) pcm[i] = (int32_t)pcm[i] * gain / 256;
+    }
+}
+
+static bool transcribe(utterance_t *job, char *text, size_t size)
+{
+    uint32_t clean_started = esp_timer_get_time() / 1000;
+    size_t wake_trim = job->type == JOB_VOICE && job->wake_detected ?
+        pcm_wake_trim(job->bytes, job->wake_at_ms, SAMPLE_RATE) : 0;
+    size_t samples = job->bytes / sizeof(int16_t);
+    bool short_followup = job->followup && !job->wake_detected && samples <= SAMPLE_RATE * 2;
+    bool short_wake = job->wake_detected && samples <= SAMPLE_RATE * 3;
+    // A brief command after the wake cue is already isolated in time.
+    // Preserve its consonants by using the original mic mix first.
+    bool raw_first = short_followup && job->used_separation;
+    uint8_t *primary = job->data + (raw_first ? MAX_RECORD_BYTES : 0);
+    normalize_asr_pcm((int16_t *)primary, samples, wake_trim / sizeof(int16_t));
+    ns_handle_t denoiser = short_wake || short_followup ? NULL : ns_pro_create(10, 0, SAMPLE_RATE);
+    if (denoiser) {
+        int16_t input[160], output[160];
+        for (size_t i = 0; i + sizeof(input) <= job->bytes && current(job->id); i += sizeof(input)) {
+            memcpy(input, primary + i, sizeof(input));
+            ns_process(denoiser, input, output);
+            memcpy(primary + i, output, sizeof(output));
+        }
+        ns_destroy(denoiser);
+    }
+    atomic_store(&asr_preprocess_ms, elapsed_ms(clean_started));
+
+    bool has_text_field;
+    int http = request_transcript(job, primary, job->bytes, text, size, true, &has_text_field);
+    bool only_wake = *text && wake_trim &&
+        intent_from_heard_wake(text, audio_selected_wake()).type == INTENT_REPEAT_WAKE;
+    if (!job->compare_asr && http == 200 && (job->used_separation || wake_trim) &&
+        (!*text || only_wake) && current(job->id)) {
+        // The first request retains the complete utterance. If it only
+        // recognized the wake word, emphasize the remaining speech in the
+        // retry, keeping the overlap before WakeNet's hit in pcm_wake_trim.
+        uint8_t *data = job->data + (job->used_separation && !raw_first ? MAX_RECORD_BYTES : 0);
+        if (job->used_separation) normalize_asr_pcm((int16_t *)data, samples, wake_trim / sizeof(int16_t));
+        char alternate[243] = {0};
+        bool alternate_has_text;
+        int alternate_http = request_transcript(job, data + wake_trim, job->bytes - wake_trim,
+                                                alternate, sizeof(alternate), false, &alternate_has_text);
+        ESP_LOGI(TAG, "ASR fallback %s, skipped %u ms, returned HTTP %d, %s",
+                 raw_first ? "separated" : job->used_separation ? "unseparated" : "original channel",
+                 (unsigned)(wake_trim * 1000 / (SAMPLE_RATE * sizeof(int16_t))),
+                 alternate_http, *alternate ? "text" : "no text");
+        if (*alternate && (!only_wake ||
+            intent_from_heard_wake(alternate, audio_selected_wake()).type != INTENT_REPEAT_WAKE)) {
+            text_copy(text, size, alternate);
+            http = alternate_http;
+            has_text_field = alternate_has_text;
+        }
+    }
+    if (!text[0] && !job->compare_asr && current(job->id)) {
+        ESP_LOGW(TAG, "ASR returned no text (HTTP %d, %u bytes, internal heap %u)",
+                 http, (unsigned)job->bytes, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        const char *result = http != 200 ? "asr_error" : has_text_field ? "asr_empty" : "asr_response";
+        status(result, http, "", "");
+    }
     return text[0] != 0;
 }
 
@@ -452,6 +630,7 @@ static bool speak_http(const char *reply, uint32_t id)
             int bytes = esp_http_client_read(post.client, (char *)input, sizeof(input));
             read_result = bytes;
             if (bytes == 0) break;
+            if (bytes == -ESP_ERR_HTTP_EAGAIN) continue;
             if (bytes < 0 || total + (size_t)bytes > TTS_MAX_BYTES) {
                 ok = false;
                 break;
@@ -476,7 +655,7 @@ static bool speak_http(const char *reply, uint32_t id)
                  failure, post.http_status, (unsigned)total, read_result, complete);
         status("tts_error", post.http_status, NULL, NULL);
     }
-    audio_cancel_turn(id);
+    audio_recover_playback(id);
     return false;
 }
 
@@ -516,7 +695,7 @@ static bool speak(const char *reply, uint32_t id)
     if (begin_local_tts(&stream, id, reply) && drain_local_tts(&stream, strlen(reply), true)) return true;
     if (audio_turn_is_current(id)) {
         status("tts_error", 0, NULL, NULL);
-        audio_cancel_turn(id);
+        audio_recover_playback(id);
     }
     return false;
 }
@@ -583,8 +762,14 @@ static void tts_stream_event(void *context, esp_event_base_t base, int32_t event
     }
 }
 
-static void tts_stream_open(tts_stream_t *stream)
+static tts_stream_t *tts_stream_open(void)
 {
+    if (!atomic_load(&tts_reaper_ready) || atomic_exchange(&tts_ws_busy, true)) return NULL;
+    tts_stream_t *stream = calloc(1, sizeof(*stream));
+    if (!stream) {
+        atomic_store(&tts_ws_busy, false);
+        return NULL;
+    }
     stream->open_at = esp_timer_get_time() / 1000;
     char uri[112];
     snprintf(uri, sizeof(uri), TTS_WS_URL "?voice_id=%s&format=pcm", robot_config.voice);
@@ -601,6 +786,22 @@ static void tts_stream_open(tts_stream_t *stream)
     if (!stream->client ||
         esp_websocket_register_events(stream->client, WEBSOCKET_EVENT_ANY, tts_stream_event, stream) != ESP_OK ||
         esp_websocket_client_start(stream->client) != ESP_OK) atomic_store(&stream->failed, true);
+    return stream;
+}
+
+static void tts_reap(void *unused)
+{
+    (void)unused;
+    while (true) {
+        tts_stream_t *stream;
+        if (xQueueReceive(retired_tts, &stream, portMAX_DELAY) != pdTRUE) continue;
+        // esp_websocket_client_destroy waits for the socket task to exit.
+        // A stalled socket must not block ASR and Flash for the next turn.
+        if (stream->client) esp_websocket_client_destroy(stream->client);
+        free(stream->pcm);
+        free(stream);
+        atomic_store(&tts_ws_busy, false);
+    }
 }
 
 static bool tts_stream_send(tts_stream_t *stream, const char *text)
@@ -625,7 +826,7 @@ static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started,
     if (atomic_load(&stream->failed) || atomic_load(&playback_failed) == id || !current(id)) return false;
     size_t available = atomic_load(&stream->pcm_bytes);
     if (available > 0 && !*started) {
-        if (!audio_begin_play(id, false)) return false;
+        if (!audio_begin_stream_play(id)) return false;
         *started = true;
         if (stream->first_text_at) {
             atomic_store(&tts_first_ms, (int)(atomic_load(&stream->first_pcm_at) - stream->first_text_at));
@@ -711,11 +912,8 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
     bool local = robot_config.tts_local;
     local_tts_t local_stream = {0};
     bool local_open = false, local_failed = false;
-    tts_stream_t stream = {0};
-    if (!local) {
-        atomic_store(&tts_path, TTS_DEEPSEEK_WS);
-        tts_stream_open(&stream);
-    }
+    tts_stream_t *stream = local ? NULL : tts_stream_open();
+    if (stream) atomic_store(&tts_path, TTS_DEEPSEEK_WS);
     part_t part = {request, strlen(request)};
     post_t post = open_post(FLASH_URL, "application/json", &part, 1, id);
     cJSON_free(request);
@@ -763,12 +961,12 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
                     started = atomic_load(&local_stream.started);
                     if (atomic_load(&local_stream.done)) local_failed = true;
                 }
-            } else {
-                if (valid && atomic_load(&stream.connected) && !atomic_load(&stream.failed) &&
-                    !flush_stream_text(&stream, reply, &sent, length, false)) atomic_store(&stream.failed, true);
-                if (!atomic_load(&stream.failed) &&
-                    !tts_stream_pump(&stream, id, &started, &consumed, &resampler)) {
-                    atomic_store(&stream.failed, true);
+            } else if (stream) {
+                if (valid && atomic_load(&stream->connected) && !atomic_load(&stream->failed) &&
+                    !flush_stream_text(stream, reply, &sent, length, false)) atomic_store(&stream->failed, true);
+                if (!atomic_load(&stream->failed) &&
+                    !tts_stream_pump(stream, id, &started, &consumed, &resampler)) {
+                    atomic_store(&stream->failed, true);
                 }
             }
         }
@@ -781,23 +979,23 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         bool played = local_open && drain_local_tts(&local_stream, length, valid && !local_failed);
         if (!played && current(id)) {
             status(valid ? "tts_error" : "flash_error", post.http_status, NULL, NULL);
-            if (local_open && atomic_load(&local_stream.started)) audio_cancel_turn(id);
+            audio_recover_playback(id);
         }
         return played;
     }
     bool spoken = false;
-    if (valid) {
+    if (stream && valid) {
         // Flash can finish a short reply while the parallel TLS upgrade is still in flight.
         int64_t connect_deadline = esp_timer_get_time() + 750000;
-        while (!atomic_load(&stream.connected) && !atomic_load(&stream.failed) &&
+        while (!atomic_load(&stream->connected) && !atomic_load(&stream->failed) &&
                current(id) && esp_timer_get_time() < connect_deadline) vTaskDelay(pdMS_TO_TICKS(15));
         valid = current(id);
     }
-    if (valid && flush_stream_text(&stream, reply, &sent, length, true)) {
+    if (stream && valid && flush_stream_text(stream, reply, &sent, length, true)) {
         int64_t deadline = esp_timer_get_time() + 35000000;
         while (esp_timer_get_time() < deadline &&
-               tts_stream_pump(&stream, id, &started, &consumed, &resampler)) {
-            if (atomic_load(&stream.finished) && consumed == atomic_load(&stream.pcm_bytes)) {
+               tts_stream_pump(stream, id, &started, &consumed, &resampler)) {
+            if (atomic_load(&stream->finished) && consumed == atomic_load(&stream->pcm_bytes)) {
                 int16_t tail[2];
                 spoken = consumed >= 6 && !resampler.has_partial &&
                          enqueue_pcm(id, tail, pcm_resampler_finish_18(&resampler, tail));
@@ -807,8 +1005,12 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         }
     }
     if (spoken) audio_end_play(id);
-    if (stream.client) esp_websocket_client_destroy(stream.client);
-    free(stream.pcm);
+    if (stream) {
+        // Only one allocated WebSocket exists until the reaper relinquishes
+        // its slot. No other producer can fill this one-entry queue.
+        BaseType_t queued = xQueueSend(retired_tts, &stream, 0);
+        assert(queued == pdTRUE);
+    }
     if (spoken && finish_playback(id)) return true;
     if (!current(id)) return false;
     if (!started && valid) {
@@ -817,7 +1019,7 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         return speak_http(reply, id);
     }
     status(valid ? "tts_error" : "flash_error", post.http_status, NULL, NULL);
-    if (started) audio_cancel_turn(id);
+    audio_recover_playback(id);
     return false;
 }
 
@@ -832,6 +1034,9 @@ static const char *intent_name(intent_t intent)
         case INTENT_REMEMBER: return "remember";
         case INTENT_FACE_SOUND: return "face_sound";
         case INTENT_APPROACH: return "approach";
+        case INTENT_SUSTAIN_FORWARD: return "forward_until_blocked";
+        case INTENT_ROAM: return "roam";
+        case INTENT_REPEAT_WAKE: return "wake";
         case INTENT_VOLUME_SET:
         case INTENT_VOLUME_CHANGE:
         case INTENT_VOICE_PACE:
@@ -847,17 +1052,20 @@ static int voice_pwm(voice_pace_t pace)
 {
     if (pace == PACE_CURRENT) pace = atomic_load(&voice_pace);
     if (pace == PACE_SLOW) return 130;
-    if (pace == PACE_FAST) return 160;
-    return 145;
+    if (pace == PACE_FAST) return 185;
+    return 160;
 }
 
 static const char *drive_block_reason(action_t action)
 {
     motion_status_t chassis = motion_status();
     if (chassis.output_fault) return "轮子的驱动出了点问题，请大人帮我看看。";
-    if (!chassis.armed) return "我的轮子还锁着呢，请大人先帮我开启电机。";
-    if (action == FORWARD && chassis.blocked) {
-        return chassis.valid ? "前面有东西挡着，我先停在这儿。" : "我还没量清前面有多远，先停一下。";
+    if (!chassis.armed) {
+        return chassis.blocked ? "前面有东西挡着，轮子还锁着呢。" :
+            "我的轮子还锁着呢，请大人在网页上启用。";
+    }
+    if (action != BACK && chassis.blocked) {
+        return "前面有东西挡着，我先停在这儿。";
     }
     return NULL;
 }
@@ -866,12 +1074,13 @@ static const char *try_drive(intent_t intent, uint32_t turn)
 {
     const char *blocked = drive_block_reason(intent.action);
     if (blocked) return blocked;
-    uint32_t ticket = nav_cloud_motion(intent.action, voice_pwm(intent.pace), 240, turn);
+    int duration = intent.action == FORWARD && intent.direct ? 500 : 240;
+    uint32_t ticket = nav_voice_motion(intent.action, voice_pwm(intent.pace), duration, turn);
     if (!ticket) {
         blocked = drive_block_reason(intent.action);
         return blocked ? blocked : "我先等等，等准备好了我们再试一次。";
     }
-    const int64_t deadline = esp_timer_get_time() + 600000;
+    const int64_t deadline = esp_timer_get_time() + (duration + 360) * 1000;
     while (current(turn) && esp_timer_get_time() < deadline) {
         motion_status_t chassis = motion_status();
         if (chassis.ticket != ticket) break;
@@ -905,7 +1114,6 @@ typedef struct { const char *text; const uint8_t *start, *end; } local_clip_t;
     extern const uint8_t reply_##name##_start[] asm("_binary_reply_" #name "_pcm_start"); \
     extern const uint8_t reply_##name##_end[] asm("_binary_reply_" #name "_pcm_end"); \
     static const local_clip_t name##_clip = {phrase, reply_##name##_start, reply_##name##_end}
-LOCAL_CLIP(stop, "我停下啦。");
 LOCAL_CLIP(lock, "轮子锁好了。");
 LOCAL_CLIP(soft, "我小声一点。");
 LOCAL_CLIP(loud, "我大声一点。");
@@ -932,17 +1140,13 @@ static bool speak_clip(const local_clip_t *clip, uint32_t id)
         if (pcm == clip->end && finish_playback(id)) return true;
     }
     if (current(id)) status("tts_error", 0, NULL, NULL);
-    audio_cancel_turn(id);
+    audio_recover_playback(id);
     return false;
 }
 
 static const char *perform_local(intent_t intent, uint32_t id, const local_clip_t **clip)
 {
     switch (intent.type) {
-        case INTENT_STOP:
-            nav_stop(false);
-            *clip = &stop_clip;
-            break;
         case INTENT_MOTOR_LOCK:
             nav_stop(true);
             *clip = &lock_clip;
@@ -977,9 +1181,30 @@ static const char *perform_local(intent_t intent, uint32_t id, const local_clip_
 static const char *perform(intent_t intent, const char *text, direction_t direction, uint32_t turn)
 {
     bool accepted;
+    if (intent.type != INTENT_REMEMBER && intent.type != INTENT_MARK && nav_stop_continuous()) {
+        int64_t deadline = esp_timer_get_time() + 250000;
+        while (current(turn) && esp_timer_get_time() < deadline && motion_status().braking) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+    }
+    if (!current(turn)) return NULL;
     switch (intent.type) {
         case INTENT_DRIVE:
             return try_drive(intent, turn);
+        case INTENT_SUSTAIN_FORWARD: {
+            const char *blocked = drive_block_reason(FORWARD);
+            if (blocked) return blocked;
+            return nav_forward_for_turn(voice_pwm(intent.pace), turn)
+                ? "我沿着车头方向往前走，有障碍就停。"
+                : "我现在还不能往前走，等我停稳再试吧。";
+        }
+        case INTENT_ROAM: {
+            const char *blocked = drive_block_reason(FORWARD);
+            if (blocked) return blocked;
+            return nav_roam_for_turn(voice_pwm(intent.pace), turn)
+                ? "我去附近转转。你说停，我就停。"
+                : "这里太近或者轮子还没停稳，等一下再试吧。";
+        }
         case INTENT_APPROACH: {
             const char *blocked = drive_block_reason(FORWARD);
             if (blocked) return blocked;
@@ -987,14 +1212,8 @@ static const char *perform(intent_t intent, const char *text, direction_t direct
             if (direction == DIR_UNKNOWN) {
                 return "我还没听清你在哪边。站在车头前说：我在你前面，过来。";
             }
-            action_t initial = direction == DIR_LEFT ? LEFT : direction == DIR_RIGHT ? RIGHT : FORWARD;
-            motion_status_t chassis = motion_status();
-            if (!chassis.valid) return "我没量到前面有多远，先在这儿等你。";
-            if (chassis.cm <= motion_approach_clearance_cm(initial)) {
-                return "前面离东西太近啦，我先待在这里。";
-            }
             return nav_approach_for_turn(direction, voice_pwm(PACE_SLOW), turn)
-                ? "我朝你这边开一小段，前面有东西我会停。"
+                ? "我朝你这边来。再说几句话，我好继续找你的方向。"
                 : "我现在还不能过去，等我停稳再叫我吧。";
         }
         case INTENT_EXPLORE:
@@ -1009,7 +1228,7 @@ static const char *perform(intent_t intent, const char *text, direction_t direct
             return harness_remember(intent.argument) ? "好呀，我记住啦。" : "我现在没记下来。我们等会儿再试吧。";
         case INTENT_FACE_SOUND:
             if (direction != DIR_LEFT && direction != DIR_RIGHT) return "我还没听出你在哪边。可以再叫我一声吗？";
-            accepted = nav_cloud_motion(direction == DIR_LEFT ? LEFT : RIGHT, voice_pwm(PACE_CURRENT), 170, turn) != 0;
+            accepted = nav_voice_motion(direction == DIR_LEFT ? LEFT : RIGHT, voice_pwm(PACE_CURRENT), 170, turn) != 0;
             return accepted ? "好呀，我试着转过来。" : "我现在还不能转。我们等一等吧。";
         default: return NULL;
     }
@@ -1026,14 +1245,25 @@ static void finish_dialog(uint32_t id)
     if (current(id)) status("idle", 200, NULL, NULL);
 }
 
-static void handle(utterance_t *job)
+static void report_intent(intent_t intent, bool local)
 {
-    uint32_t id = job->id;
-    bool local_test = job->type == JOB_TEXT_TTS && robot_config.tts_local;
-    if (!(local_test ? audio_turn_is_current(id) : current(id))) return;
-    char text[243] = {0}, reply[301] = {0}, action[32] = {0}, pace[8] = {0};
+    xSemaphoreTake(status_lock, portMAX_DELAY);
+    text_copy(last_intent, sizeof(last_intent), intent_name(intent));
+    last_intent_local = local;
+    xSemaphoreGive(status_lock);
+}
+
+static void reset_timing(uint32_t id, uint32_t origin_ms)
+{
     atomic_store(&timing_id, 0);
     atomic_store(&asr_ms, 0);
+    atomic_store(&asr_preprocess_ms, 0);
+    atomic_store(&asr_audio_bytes, 0);
+    atomic_store(&asr_audio_hz, 0);
+    atomic_store(&asr_requests, 0);
+    atomic_store(&asr_connect_ms, 0);
+    atomic_store(&asr_upload_ms, 0);
+    atomic_store(&asr_headers_ms, 0);
     atomic_store(&first_play_ms, 0);
     atomic_store(&tts_ws_ms, 0);
     atomic_store(&prompt_tokens, -1);
@@ -1041,12 +1271,88 @@ static void handle(utterance_t *job)
     atomic_store(&cached_tokens, -1);
     atomic_store(&http_reused, false);
     atomic_store(&timing_origin_ms,
-        job->type <= JOB_ASR_ONLY ? job->speech_end_ms : esp_timer_get_time() / 1000);
+        origin_ms);
     atomic_store(&timing_id, id);
     atomic_store(&flash_first_ms, 0);
     atomic_store(&flash_complete_ms, 0);
     atomic_store(&tts_first_ms, 0);
     atomic_store(&tts_path, TTS_NONE);
+}
+
+static bool basic_motion(intent_t intent)
+{
+    return intent.type == INTENT_STOP || (intent.type == INTENT_DRIVE &&
+        intent.action >= FORWARD && intent.action <= RIGHT);
+}
+
+static void execute_silent_motion(intent_t intent, uint32_t id, const char *text, direction_t direction,
+                                  bool offline_recognized, bool parsed_locally)
+{
+    if (!audio_turn_is_current(id)) return;
+    const char *result;
+    if (intent.type == INTENT_STOP) {
+        nav_stop(false);
+        result = "已停车";
+    } else {
+        nav_stop_continuous();
+        result = drive_block_reason(intent.action);
+        if (!result) {
+            int duration = intent.action == FORWARD && intent.direct ? 500 : 240;
+            result = nav_voice_motion(intent.action, voice_pwm(intent.pace), duration, id)
+                ? "动作已下发" : "车轮未就绪，动作未启动";
+        }
+    }
+    if (audio_turn_is_current(id)) {
+        snapshot_hardware(direction);
+        report_intent(intent, parsed_locally);
+        status(offline_recognized ? "local_command" : "silent_command", offline_recognized ? 0 : 200, text, result);
+        if (offline_recognized) ESP_LOGI("voice_cmd", "%s: %s", intent_name(intent), result);
+        audio_offer_followup(id);
+    }
+}
+
+void cloud_local_voice_command(uint32_t id, voice_command_t command, direction_t direction)
+{
+    static const struct { action_t action; const char *text; } basic[] = {
+        [VOICE_CMD_FORWARD] = {FORWARD, "前进"},
+        [VOICE_CMD_BACK] = {BACK, "后退"},
+        [VOICE_CMD_LEFT] = {LEFT, "左转"},
+        [VOICE_CMD_RIGHT] = {RIGHT, "右转"},
+        [VOICE_CMD_STOP] = {STOP, "停车"},
+    };
+    if (!atomic_load(&initialized) || command < VOICE_CMD_FORWARD || command > VOICE_CMD_STOP) return;
+    // This capture may have a RAM buffer for cloud fallback. Release it without
+    // handing it to HTTPS, and leave no timing values from the previous turn.
+    if (recording && recording->id == id) {
+        free(recording);
+        recording = NULL;
+    }
+    reset_timing(id, esp_timer_get_time() / 1000);
+    atomic_store(&asr_failures, 0);
+    execute_silent_motion((intent_t){
+        .type = command == VOICE_CMD_STOP ? INTENT_STOP : INTENT_DRIVE,
+        .action = basic[command].action, .pace = PACE_CURRENT, .direct = true,
+    }, id, basic[command].text, direction, true, true);
+}
+
+static void finish_silent_motion(intent_t intent, utterance_t *job, const char *text, bool parsed_locally)
+{
+    if (intent.type == INTENT_STOP || esp_timer_get_time() - job->captured_at <= 12000000) {
+        execute_silent_motion(intent, job->id, text, job->direction, false, parsed_locally);
+    } else {
+        report_intent(intent, parsed_locally);
+        status("silent_command", 200, text, "动作指令已过期");
+        audio_offer_followup(job->id);
+    }
+}
+
+static void handle(utterance_t *job)
+{
+    uint32_t id = job->id;
+    bool local_test = job->type == JOB_TEXT_TTS && robot_config.tts_local;
+    if (!(local_test ? audio_turn_is_current(id) : current(id))) return;
+    char text[243] = {0}, reply[301] = {0}, action[32] = {0}, pace[8] = {0};
+    reset_timing(id, job->type <= JOB_ASR_ONLY ? job->speech_end_ms : esp_timer_get_time() / 1000);
     if (job->type == JOB_TEXT_STREAM) {
         const char *prompt = (const char *)job->data;
         hardware_context_t hardware = snapshot_hardware(DIR_UNKNOWN);
@@ -1067,9 +1373,14 @@ static void handle(utterance_t *job)
     }
     if (job->type == JOB_TEXT_INTENT) {
         const char *prompt = (const char *)job->data;
+        intent_t parsed = intent_from_transcript(prompt, audio_selected_wake());
+        if (parsed.direct || parsed.type == INTENT_REPEAT_WAKE) {
+            snprintf(reply, sizeof(reply), "固件直接识别 %s", intent_name(parsed));
+            status("intent_done", 200, prompt, reply);
+            return;
+        }
         status("flash", 0, prompt, "");
         if (chat(prompt, true, id, NULL, reply, sizeof(reply), action, sizeof(action), pace, sizeof(pace)) && current(id)) {
-            intent_t parsed = intent_from_transcript(prompt, audio_selected_wake());
             intent_t checked = intent_from_model(prompt, parsed, action, pace);
             snprintf(reply, sizeof(reply), "Flash 判定 %s · 固件校验 %s", action, intent_name(checked));
             status("intent_done", 200, NULL, reply);
@@ -1082,23 +1393,82 @@ static void handle(utterance_t *job)
         if (speak(prompt, id) && audio_turn_is_current(id)) status("tts_done", local_test ? 0 : 200, NULL, NULL);
         return;
     }
-    status("asr", 0, NULL, NULL);
+    status("asr", 0, "", "");
+    report_intent((intent_t){.type = INTENT_CHAT}, false);
     uint32_t asr_at = esp_timer_get_time() / 1000;
     bool transcribed = transcribe(job, text, sizeof(text));
     atomic_store(&asr_ms, elapsed_ms(asr_at));
-    if (!transcribed || !current(id)) {
-        audio_end_dialog(id);
+    if (!current(id)) return;
+    if (job->compare_asr) {
+        // This manual debug action compares the two buffers from the same
+        // recording. Neither transcript is passed to the motion controller.
+        int raw_http = 0;
+        if (job->used_separation) {
+            uint8_t *raw = job->data + MAX_RECORD_BYTES;
+            normalize_asr_pcm((int16_t *)raw, job->bytes / sizeof(int16_t), 0);
+            bool raw_has_text;
+            raw_http = request_transcript(job, raw, job->bytes, reply, sizeof(reply), false, &raw_has_text);
+        }
+        if (current(id)) {
+            atomic_store(&asr_ms, elapsed_ms(asr_at));
+            status("asr_compare_done", raw_http, text, reply);
+        }
         return;
     }
+    if (!transcribed) {
+        if (job->stop_only) {
+            audio_end_dialog(id);
+        } else if (job->type == JOB_VOICE) {
+            if (job->wake_detected && audio_rewake_for_turn(id)) {
+                atomic_store(&asr_failures, 0);
+            } else if (atomic_fetch_add(&asr_failures, 1) == 0) {
+                audio_offer_followup(id);
+            } else {
+                audio_end_dialog(id);
+            }
+        }
+        return;
+    }
+    atomic_store(&asr_failures, 0);
+    status("asr_done", 200, text, "");
     if (job->type == JOB_ASR_ONLY) {
         snapshot_hardware(job->direction);
         status("asr_done", 200, text, "");
         return;
     }
-    intent_t parsed = intent_from_transcript(text, audio_selected_wake());
+    intent_t parsed = job->wake_detected ? intent_from_heard_wake(text, audio_selected_wake()) :
+                                          intent_from_transcript(text, audio_selected_wake());
+    if (job->stop_only) {
+        if (parsed.type == INTENT_STOP) finish_silent_motion(parsed, job, text, true);
+        audio_end_dialog(id);
+        return;
+    }
+    if (parsed.type == INTENT_REPEAT_WAKE) {
+        report_intent(parsed, true);
+        status("rewake", 200, text, "");
+        if (!audio_rewake_for_turn(id)) audio_offer_followup(id);
+        return;
+    }
+    const char *local = NULL;
+    if (parsed.needs_acoustic_forward && !job->acoustic_forward) {
+        parsed = (intent_t){.type = INTENT_CHAT};
+        local = robot_config.require_wake ? "没听清，请唤醒我后说往前走。" : "没听清，请再说一次往前走。";
+    } else if (job->acoustic_forward && parsed.type == INTENT_DRIVE && parsed.action != FORWARD) {
+        parsed = (intent_t){.type = INTENT_CHAT};
+        local = "方向没听清，请再说一次。";
+    }
+    if (!local && basic_motion(parsed) && (parsed.direct || parsed.type == INTENT_STOP)) {
+        finish_silent_motion(parsed, job, text, true);
+        return;
+    }
     intent_t intent = parsed;
     const local_clip_t *clip = NULL;
-    const char *local = perform_local(parsed, id, &clip);
+    if (!local) local = perform_local(parsed, id, &clip);
+    if (local || parsed.direct) report_intent(parsed, true);
+    if (!local && parsed.direct) {
+        local = esp_timer_get_time() - job->captured_at > 12000000 ?
+            "等得有点久，你再叫我一次吧。" : perform(parsed, text, job->direction, id);
+    }
     if (!local && intent_model_candidate(text, parsed)) {
         status("flash", 0, text, "");
         bool classified = chat(text, true, id, NULL, reply, sizeof(reply), action, sizeof(action), pace, sizeof(pace));
@@ -1107,9 +1477,12 @@ static void handle(utterance_t *job)
             local = "刚才没听明白。你可以再说一次。";
         } else {
             intent = intent_from_model(text, parsed, action, pace);
-            if (intent.type == INTENT_STOP) {
-                local = perform_local(intent, id, &clip);
-            } else if (intent.type != INTENT_CHAT) {
+            report_intent(intent, false);
+            if (basic_motion(intent)) {
+                finish_silent_motion(intent, job, text, false);
+                return;
+            }
+            if (intent.type != INTENT_CHAT) {
                 local = esp_timer_get_time() - job->captured_at > 12000000 ?
                     "等得有点久，你再叫我一次吧。" : perform(intent, text, job->direction, id);
             }
@@ -1128,6 +1501,7 @@ static void handle(utterance_t *job)
         } else {
             status("tts", 0, text, local);
             if (speak(local, id)) finish_dialog(id);
+            else audio_recover_playback(id);
         }
         return;
     }
@@ -1136,7 +1510,7 @@ static void handle(utterance_t *job)
         harness_add_turn(text, reply);
         finish_dialog(id);
     } else {
-        audio_end_dialog(id);
+        audio_recover_playback(id);
     }
 }
 
@@ -1158,6 +1532,10 @@ void cloud_start(void)
     status_lock = xSemaphoreCreateMutex();
     jobs = xQueueCreate(1, sizeof(utterance_t *));
     assert(status_lock && jobs);
+    retired_tts = xQueueCreate(1, sizeof(tts_stream_t *));
+    if (retired_tts && xTaskCreate(tts_reap, "tts_close", 4096, NULL, 4, NULL) == pdPASS) {
+        atomic_store(&tts_reaper_ready, true);
+    }
     if (xTaskCreate(cloud_task, "deepseek", 11776, NULL, 4, NULL) == pdPASS) {
         atomic_store(&initialized, true);
     } else {

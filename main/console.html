@@ -13,6 +13,21 @@ summary{cursor:pointer;min-height:44px;padding:6px 0;font-weight:700} .columns,.
 .columns{grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr))} .row,.fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
 button,input,select,textarea{font:inherit;min-height:44px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);width:100%}
 button{cursor:pointer;font-weight:650} button:disabled{opacity:.5;cursor:default}
+.remote-dialog{width:min(100% - 24px,386px);max-height:calc(100dvh - 24px);padding:16px 18px 20px;overflow:auto;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:14px}
+.remote-dialog::backdrop{background:#071517d9}
+.remote-header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
+.remote-header h2{margin:0} .remote-header button{width:auto}
+.remote-pad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". forward ." "left stop right" ". backward .";gap:8px;margin:14px 0}
+.remote-pad button{padding:5px 3px;min-height:60px}
+.remote-pad [data-remote] span{display:block;font-size:21px;line-height:1}
+.remote-pad [data-remote=move_forward]{grid-area:forward}
+.remote-pad [data-remote=move_backward]{grid-area:backward}
+.remote-pad [data-remote=turn_left]{grid-area:left}
+.remote-pad [data-remote=turn_right]{grid-area:right}
+.remote-pad [data-command=stop]{grid-area:stop}
+.remote-error{color:var(--red)}
+[data-remote]{touch-action:none;user-select:none}
+[data-remote][aria-pressed=true]{outline:2px solid var(--mint)}
 .primary{background:var(--mint);border-color:var(--mint);color:#112b28}.danger{background:#773341;color:var(--red);border-color:#ac5360}
 :focus-visible{outline:2px solid var(--mint);outline-offset:3px}
 label{display:grid;gap:4px;color:var(--muted);font-size:14px}
@@ -74,6 +89,8 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <dt>音频诊断</dt><dd id="audio_io">—</dd>
         <dt>上次播报结束原因</dt><dd id="playback_result">—</dd>
         <dt>转写或输入</dt><dd id="transcript">—</dd>
+        <dt>最近一次录音</dt><dd id="capture">—</dd>
+        <dt>动作识别</dt><dd id="voice_intent">—</dd>
         <dt>本轮硬件读数</dt><dd id="turn_hardware">—</dd>
         <dt>回复或播报文本</dt><dd id="reply">—</dd>
         <dt>本轮耗时</dt><dd id="stream_timings">—</dd>
@@ -158,11 +175,19 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <button data-command="emergency" class="danger">急停并锁定</button>
       </div>
       <div class="test-group">
+        <h3>遥控与自由探索</h3>
+        <div class="row">
+          <button id="open_remote" type="button" aria-haspopup="dialog" aria-controls="remote">遥控器</button>
+          <button data-command="roam" disabled>开始自由探索</button>
+          <button data-command="stop" class="danger">停车</button>
+        </div>
+      </div>
+      <div class="test-group">
         <h3>点动参数</h3>
         <p class="small">先架空四轮。单轮和整车按钮共用 PWM 和时长。</p>
         <div class="fields">
           <label>单轮方向<select id="test_direction"><option value="move_forward">正向</option><option value="move_backward">反向</option></select></label>
-          <label>点动 PWM<input id="test_pwm" type="number" min="65" max="180" value="145" required></label>
+          <label>点动 PWM<input id="test_pwm" type="number" min="65" max="200" value="145" required></label>
           <label>时长（ms）<input id="test_ms" type="number" min="80" max="240" value="240" required></label>
         </div>
         <div class="row test-group">
@@ -236,18 +261,19 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <label class="check"><input type="checkbox" name="clear_key">清除 API 密钥</label>
         <label class="check"><input type="checkbox" name="history">保存近期对话</label>
         <label class="check"><input type="checkbox" name="barge">播报时可直接开口打断</label>
+        <label class="check"><input type="checkbox" name="require_wake">每句话都要唤醒（多人环境）</label>
       </div>
       <details>
         <summary>测距、电机和声音</summary>
         <div class="fields">
           <label>前向急停（cm）<input name="stop_cm" type="number" min="10" max="100" step="1" required></label>
-          <label>最大 PWM<input name="speed" type="number" min="80" max="180" required></label>
+          <label>最大 PWM<input name="speed" type="number" min="80" max="200" required></label>
           <label>巡游 PWM<input name="nav_speed" type="number" min="65" max="180" required></label>
           <label>前进一格（ms）<input name="step_ms" type="number" min="130" max="1800" required></label>
           <label>左转 90°（ms）<input name="turn_left_ms" type="number" min="120" max="1700" required></label>
           <label>右转 90°（ms）<input name="turn_right_ms" type="number" min="120" max="1700" required></label>
           <label>格边长（cm）<input name="cell_cm" type="number" min="20" max="45" required></label>
-          <label>麦克风间距（mm）<input name="mic_spacing_mm" type="number" min="40" max="220" required></label>
+          <label>双麦拾音孔中心距（mm）<input name="mic_spacing_mm" type="number" min="40" max="220" required></label>
           <label>收音门限（RMS）<input name="vad_rms" type="number" min="50" max="3500" required></label>
           <label>播报中插话门限（RMS）<input name="barge_rms" type="number" min="80" max="4500" required></label>
           <label>播报音量（%）<input name="volume" type="number" min="0" max="75" required></label>
@@ -272,6 +298,23 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
   </details>
 </div>
 </main>
+<dialog id="remote" class="remote-dialog" aria-labelledby="remote_heading" aria-describedby="remote_hint">
+  <div class="remote-header">
+    <h2 id="remote_heading">遥控器</h2>
+    <button id="close_remote" type="button" autofocus>关闭</button>
+  </div>
+  <p id="remote_hint" class="small">按住屏幕按钮或键盘方向键，松开停车。</p>
+  <p id="remote_state" role="status">等待设备</p>
+  <p id="remote_error" class="remote-error" role="alert" hidden></p>
+  <div class="remote-pad" role="group" aria-label="行驶方向">
+    <button type="button" data-remote="move_forward" disabled><span aria-hidden="true">↑</span>前进</button>
+    <button type="button" data-remote="turn_left" disabled><span aria-hidden="true">←</span>左转</button>
+    <button type="button" data-command="stop" class="danger">停车</button>
+    <button type="button" data-remote="turn_right" disabled><span aria-hidden="true">→</span>右转</button>
+    <button type="button" data-remote="move_backward" disabled><span aria-hidden="true">↓</span>后退</button>
+  </div>
+  <label>遥控 PWM<input id="remote_pwm" type="number" min="65" max="200" value="160" required></label>
+</dialog>
 <script>
 const byId = id => document.getElementById(id);
 const form = byId('config');
@@ -285,6 +328,7 @@ let wifiLimit = 0;
 let key = '', online = false, pending = false, currentMap = null, selected = {x:10,y:10}, placesCache = '';
 let sonarHistory = [], lastMeasurement = null;
 let lastVolume = null, volumePending = false;
+let remoteHold = null;
 try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
 const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐',stopped:'已停车',exploring:'正在探索',planning:'正在规划',
@@ -293,18 +337,25 @@ const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐
   locked:'电机已锁定',motion_timeout:'动作超时',motion_aborted:'动作中断',turn_blocked:'转向被拦截',
   motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限',
   approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向靠近',
-  approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距无效，已停',approach_timeout:'已到靠近时限',
-  approach_cancelled:'已取消靠近',approach_refused:'靠近未启动'};
+  forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距无效，已停',
+  approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
+  approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
+  roam_moving:'自由探索中',roam_turning:'遇到障碍，原地转向',roam_measuring:'正在重新测距',
+  roam_blocked:'没有足够空间转向，已停',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
+  drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
-  asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_done:'语音意图测试完成',tts_done:'播报测试完成',
-  interrupted:'已打断',audio_abort:'录音已取消',asr_error:'识别失败',flash_error:'Flash 失败',tts_error:'合成失败'};
+  asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_done:'语音意图测试完成',tts_done:'播报测试完成',rewake:'已重新唤醒',
+  interrupted:'已打断',audio_abort:'录音未提交',asr_error:'识别请求失败',asr_empty:'识别服务未转出文字',
+  local_command:'本地指令完成',silent_command:'语音指令已处理',asr_response:'识别响应不完整或格式异常',flash_error:'Flash 失败',tts_error:'合成失败'};
 const cloudActive = new Set(['listening','asr','flash','tts','speaking']);
 const voiceCommands = new Set(['listen','tone','wake_feedback','stop_audio','debug_asr','debug_chat','debug_tts','debug_stream','debug_intent','volume']);
 const cloudTests = '[data-command=debug_asr],[data-command=debug_chat],[data-command=debug_stream],[data-command=debug_intent]';
 const ttsPaths = {deepseek_ws:'DeepSeek WebSocket',deepseek_http:'DeepSeek HTTP',local:'乐鑫本地合成'};
 const wheels = ['左前','右前','左后','右后'];
 const actions = {move_forward:'前进',move_backward:'后退',turn_left:'左转',turn_right:'右转',happy_wiggle:'摇摆'};
-const motorStops = {echo:'未收到完整回波',echo_range:'回波脉宽超出有效范围',stale:'测距采样过期',obstacle:'前方避障保护',lock:'电机锁定',stop:'停车指令',pwm:'PWM 输出故障'};
+const intents = {...actions, forward_until_blocked:'持续前进', roam:'自由探索', stop:'停车',
+  approach:'过来', face_sound:'听声转向', explore:'扫描建图', navigate:'地点导航', mark:'标记地点', remember:'记住偏好', wake:'重新唤醒'};
+const motorStops = {echo:'地图导航需要测得距离',echo_range:'回波信号异常',stale:'测距采样过期',obstacle:'前方避障保护',lock:'电机锁定',stop:'停车指令',pwm:'PWM 输出故障',lease:'控制续期结束'};
 const motorResults = {idle:'空闲',running:'执行中',done:'脉冲已发完',aborted:'已中断'};
 const colors = {'.':'#5f8e80','#':'#c57d7e','?':'#1c373b'};
 const directions = {left:'左侧',right:'右侧',center:'中线附近'};
@@ -393,11 +444,11 @@ function wifiPayload() {
   showWifiError('');
   return profiles;
 }
-async function request(path, body) {
+async function request(path, body, keepalive = false) {
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), 5000);
   try {
-    const result = await fetch(path, {method:body ? 'POST' : 'GET', signal:timeout.signal,
+    const result = await fetch(path, {method:body ? 'POST' : 'GET', signal:timeout.signal, keepalive,
       headers:{'X-Console-Key':key,...(body ? {'Content-Type':'application/json'} : {})},
       body:body ? JSON.stringify(body) : undefined, cache:'no-store'});
     if (result.status === 401) throw new Error('控制台口令不正确。');
@@ -423,38 +474,49 @@ function buttons(selector, disabled) {
   document.querySelectorAll(selector).forEach(button => button.disabled = disabled);
 }
 function renderSonar(s) {
-  show('sonar', s.valid ? s.cm + ' cm' : '无有效回波');
-  show('sonar_gate', !s.valid ? '测距无效 · 禁止前进' : s.blocked ? '障碍拦截 · 禁止前进' : '可前进');
+  const reading = s.valid ? s.cm + ' cm' :
+    ({open:'量程内无回波',fault:'回波信号异常',stale:'采样已过期',pending:'待首次采样'})[s.sonar_state] || '无有效回波';
+  show('sonar', reading);
+  show('sonar_gate', s.blocked ? '近距离障碍 · 禁止前进' : '可前进');
   show('sonar_echo', s.echo_us > 0 ? s.echo_us + ' µs' : '未收到回波');
   show('sonar_seq', s.sample_age_ms >= 0 ? '#' + s.measurement + ' · ' + s.sample_age_ms + ' ms 前' : '待首次采样');
   show('sonar_limit', s.stop_cm + ' cm');
   if (s.sample_age_ms >= 0 && s.measurement !== lastMeasurement) {
     if (lastMeasurement !== null && s.measurement < lastMeasurement) sonarHistory = [];
     lastMeasurement = s.measurement;
-    sonarHistory = [s.valid ? s.cm + ' cm' : '无回波', ...sonarHistory].slice(0,12);
+    sonarHistory = [reading, ...sonarHistory].slice(0,12);
     show('sonar_samples', sonarHistory.join(' · '));
   }
 }
 function renderMotor(s) {
   const motor = s.motor;
   show('motion', s.armed ? (s.moving ? '运行中 · ' + (actions[s.action] || s.action) : '已启用') : '已锁定');
+  show('remote_state', navLabels[s.nav.message] || s.nav.message);
   if (motor.output_fault) {
     show('motor_last', 'PWM 输出失败，电机已锁定。重启后可重新启用');
   } else if (motor.ticket) {
     const target = wheels[motor.wheel] || '整车';
     const action = motor.wheel >= 0 ? (motor.action === 'move_backward' ? '反向' : '正向') : actions[motor.action];
     const reason = motorStops[motor.stop_reason];
+    const elapsed = motor.duration_ms ? motor.elapsed_ms + '/' + motor.duration_ms : motor.elapsed_ms;
     show('motor_last', '#' + motor.ticket + ' · ' + target + action + ' · PWM ' + motor.pwm + ' · ' +
-         motor.elapsed_ms + '/' + motor.duration_ms + ' ms · ' + motorResults[motor.result] +
+         elapsed + ' ms · ' + motorResults[motor.result] +
          (reason ? '（' + reason + '）' : ''));
   } else show('motor_last', '暂无指令');
   const available = s.armed && !motor.braking && motor.result !== 'running' && !s.moving && s.nav.mode === 'idle';
-  byId('test_direction').dataset.forwardBlocked = String(s.blocked || !s.valid);
+  byId('test_direction').dataset.forwardBlocked = String(s.blocked);
   byId('test_direction').dataset.motorAvailable = String(available);
   updateWheelButtons();
-  buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || !s.valid || s.blocked);
+  buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.blocked);
   buttons('[data-drive],[data-cal]', !available);
-  if (available && (s.blocked || !s.valid)) buttons('[data-drive][data-command=move_forward],[data-cal=move_forward]', true);
+  document.querySelectorAll('[data-remote]').forEach(button => {
+    const reverse = button.dataset.remote === 'move_backward';
+    button.disabled = remoteHold?.button !== button &&
+      (!available || (!reverse && s.blocked));
+  });
+  buttons('[data-command=roam]', !available || s.blocked);
+  if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward]),[data-cal]', true);
+  if (!s.valid) buttons('[data-cal=move_forward]', true);
 }
 function updateWheelButtons() {
   const direction = byId('test_direction');
@@ -544,14 +606,26 @@ function render(s) {
       Number(field('volume').value) === lastVolume) field('volume').value = s.volume;
   lastVolume = s.volume;
   show('wake', (s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
+    (s.require_wake ? ' · 每句话都要唤醒' : '') +
+    (s.local_commands_ready ? ' · 本地指令就绪' : '') +
     (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
-      s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : ''));
+      s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : '') +
+    (s.focus_direction && s.focus_direction !== 'unknown' ? ' · 当前会话声源 ' + directions[s.focus_direction] : ''));
   show('audio_io', 'I²S 读写错误 ' + s.i2s_rx_errors + ' / ' + s.i2s_tx_errors +
-       ' · 缓冲耗尽 ' + s.playback_underruns + ' 次 · 插话核验暂停 ' + s.barge_checks + ' 次');
+       ' · I²S 供数延迟 ' + (s.i2s_tx_queue_overruns || 0) + ' 次 · 缓冲耗尽 ' + s.playback_underruns + ' 次 · 插话核验暂停 ' + s.barge_checks +
+       ' 次 · 屏蔽旁音 ' + (s.focus_rejected || 0) + ' 帧');
   show('playback_result', ({complete:'完整播完',voice:'插话打断',wake_word:'唤醒词打断',manual:'手动停止',
     i2s_error:'I²S 读写错误',timeout:'等待音频超时',network_lost:'Wi-Fi 断开',
     cloud_error:'音频流异常'})[s.playback_result] || '—');
   show('transcript', cloud.transcript || '—');
+  const capture = ({capture_sent:'有效录音',capture_wake:'只听到唤醒词',capture_quiet:'有效话音太短或太轻',
+    capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令'})[s.capture_result];
+  show('capture', capture ? capture + ' · ' + s.capture_ms + ' ms · 有声 ' + s.voiced_ms + ' ms · 峰值 RMS ' +
+    s.capture_peak_rms + ' · 底噪 ' + s.noise_rms + ' · 收音门限 ' + s.voice_gate_rms : '—');
+  const intent = intents[cloud.intent];
+  show('voice_intent', intent ? intent + (cloud.phase === 'local_command' ? ' · MultiNet 离线识别' :
+    cloud.intent_local ? ' · 固件直接识别' : ' · Flash 转译') :
+    cloud.intent === 'none' ? '无行驶指令' : '—');
   show('reply', cloud.reply || '—');
   currentMap = s.nav;
   show('nav_state', (navLabels[s.nav.message] || s.nav.message) + ' · 每格 ' + s.nav.cell_cm + ' cm' +
@@ -586,7 +660,8 @@ async function refresh() {
     show('debug_link', '连接中断');
     show('sonar_gate', '设备失联 · 读数暂停');
     byId('test_direction').dataset.motorAvailable = 'false';
-    buttons('[data-drive],[data-cal],[data-command=arm],[data-command=wheel_test]', true);
+    endRemote();
+    buttons('[data-drive],[data-cal],[data-remote],[data-command=roam],[data-command=arm],[data-command=wheel_test]', true);
     buttons(cloudTests + ',[data-command=listen],[data-command=tone],[data-command=wake_feedback]', true);
     byId('live_volume').disabled = true;
   }
@@ -611,7 +686,8 @@ async function unlock() {
     byId('live_volume').value = cfg.volume;
     lastVolume = cfg.volume;
     show('volume_display', cfg.volume + '%');
-    for (const k of ['history','barge','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
+    for (const k of ['history','barge','require_wake','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
+    field('barge').disabled = field('require_wake').checked;
     field('wake_choice').replaceChildren(...cfg.wake_options.map((phrase,i) => new Option(phrase,i)));
     field('wake_choice').value = cfg.wake_choice;
     cfg.polarity.forEach((p,i) => field('polarity'+i).value = p);
@@ -636,6 +712,106 @@ async function control(data, message = '已发送。') {
   catch (error) { notice(error.message, true); }
   refresh();
 }
+function stopRemoteSession(session) {
+  return request('/api/control', {cmd:'remote_stop',session}, true).catch(() => {});
+}
+function endRemote() {
+  const hold = remoteHold;
+  if (!hold) return;
+  remoteHold = null;
+  clearTimeout(hold.timer);
+  hold.button.setAttribute('aria-pressed', 'false');
+  void stopRemoteSession(hold.session);
+}
+async function renewRemote(hold) {
+  if (remoteHold !== hold) return;
+  try {
+    await request('/api/control', {cmd:'remote_keep',session:hold.session});
+    if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 120);
+  } catch {
+    if (remoteHold === hold) {
+      endRemote();
+      refresh();
+    }
+  }
+}
+async function beginRemote(button, input) {
+  const pwm = byId('remote_pwm');
+  if (!remoteDialog.open || !online || document.hidden || remoteHold || button.disabled || !pwm.reportValidity()) return;
+  byId('remote_error').hidden = true;
+  const session = (crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1;
+  const hold = {button,input,session,timer:0};
+  remoteHold = hold;
+  button.setAttribute('aria-pressed', 'true');
+  try {
+    await request('/api/control', {cmd:'remote_start',action:button.dataset.remote,speed:Number(pwm.value),session});
+    if (remoteHold !== hold) {
+      await stopRemoteSession(session);
+      return;
+    }
+    hold.timer = setTimeout(() => renewRemote(hold), 120);
+  } catch (error) {
+    if (remoteHold === hold) {
+      endRemote();
+      const remoteError = byId('remote_error');
+      remoteError.textContent = error.message;
+      remoteError.hidden = false;
+      refresh();
+    }
+  }
+}
+const remoteDialog = byId('remote');
+const openRemote = byId('open_remote');
+openRemote.addEventListener('click', () => {
+  byId('remote_error').hidden = true;
+  remoteDialog.showModal();
+});
+byId('close_remote').addEventListener('click', () => {
+  endRemote();
+  remoteDialog.close();
+});
+remoteDialog.addEventListener('cancel', endRemote);
+remoteDialog.addEventListener('close', () => {
+  endRemote();
+  openRemote.focus({preventScroll:true});
+});
+remoteDialog.querySelector('[data-command=stop]').addEventListener('click', () => {
+  endRemote();
+  void control({cmd:'stop'}, '已请求停车。');
+});
+const arrowActions = {ArrowUp:'move_forward',ArrowDown:'move_backward',ArrowLeft:'turn_left',ArrowRight:'turn_right'};
+window.addEventListener('keydown', e => {
+  if (!remoteDialog.open || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
+  const action = arrowActions[e.key];
+  const focused = e.target.closest('[data-remote]');
+  const button = action ? remoteDialog.querySelector('[data-remote="' + action + '"]') :
+    e.key === ' ' || e.key === 'Enter' ? focused : null;
+  if (!button) return;
+  e.preventDefault();
+  if (!e.repeat) beginRemote(button, e.key);
+});
+window.addEventListener('keyup', e => {
+  if (remoteHold?.input !== e.key) return;
+  e.preventDefault();
+  endRemote();
+});
+document.querySelectorAll('[data-remote]').forEach(button => {
+  button.setAttribute('aria-pressed', 'false');
+  button.addEventListener('contextmenu', e => e.preventDefault());
+  button.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || remoteHold) return;
+    e.preventDefault();
+    button.focus({preventScroll:true});
+    button.setPointerCapture(e.pointerId);
+    beginRemote(button, e.pointerId);
+  });
+  for (const event of ['pointerup','pointercancel','lostpointercapture']) {
+    button.addEventListener(event, e => { if (remoteHold?.input === e.pointerId) endRemote(); });
+  }
+});
+window.addEventListener('blur', endRemote);
+window.addEventListener('pagehide', endRemote);
+document.addEventListener('visibilitychange', () => { if (document.hidden) endRemote(); });
 byId('live_volume').addEventListener('input', e => show('volume_display', e.target.value + '%'));
 byId('live_volume').addEventListener('change', async e => {
   const value = Number(e.target.value);
@@ -656,6 +832,7 @@ byId('panel').addEventListener('click', e => {
   const button = e.target.closest('[data-command]');
   if (!button) return;
   const cmd = button.dataset.command;
+  if (cmd === 'stop' || cmd === 'emergency') endRemote();
   if (cmd === 'new_map' && !confirm('清空当前地图并将这里设为起点？保存地图后会覆写旧地图。')) return;
   const body = {cmd:cmd === 'new_map' ? 'origin' : cmd};
   if (cmd === 'new_map' || cmd === 'origin') {
@@ -726,6 +903,9 @@ for (const id of ['clear_memory','clear_all']) byId(id).addEventListener('click'
     memory();
   }
 });
+field('require_wake').addEventListener('change', () => {
+  field('barge').disabled = field('require_wake').checked;
+});
 form.addEventListener('submit', async e => {
   e.preventDefault();
   const wifi_networks = wifiPayload();
@@ -734,6 +914,7 @@ form.addEventListener('submit', async e => {
     wake_choice:Number(field('wake_choice').value),
     profile:field('profile').value,
     history:field('history').checked, barge:field('barge').checked,
+    require_wake:field('require_wake').checked,
     swap_rear:field('swap_rear').checked, quiet_pwm:field('quiet_pwm').checked,
     polarity:[0,1,2,3].map(i => Number(field('polarity'+i).value))};
   for (const k of numeric) payload[k] = Number(field(k).value);

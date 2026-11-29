@@ -28,6 +28,17 @@ void pcm_wav_header(uint8_t header[44], uint32_t pcm_bytes, uint32_t rate)
     le32(header + 40, pcm_bytes);
 }
 
+size_t pcm_decimate_by_two(const int16_t *input, size_t samples, int16_t *output)
+{
+    // Low-pass filter before keeping one sample from each pair.
+    for (size_t i = 0; i + 1 < samples; i += 2) {
+        int previous = input[i ? i - 1 : 0];
+        int next = input[i + 2 < samples ? i + 2 : i + 1];
+        output[i / 2] = (previous + 3 * (int)input[i] + 3 * (int)input[i + 1] + next) / 8;
+    }
+    return samples / 2;
+}
+
 // A small 3-to-2 box resampler. It averages across each 1.5-sample output interval,
 // retaining partial input across TLS reads for continuous playback at the I2S rate.
 static size_t resample(pcm_resampler_t *state, const uint8_t *in, size_t bytes,

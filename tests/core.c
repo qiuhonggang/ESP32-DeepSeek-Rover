@@ -85,6 +85,41 @@ static void test_intent(void)
     }
     const intent_t unparsed = {.type = INTENT_CHAT};
     assert(intent_model_candidate("网前", unparsed));
+    assert(intent_model_candidate("从这儿往屏幕那头蹭一点", unparsed));
+    assert(intent_from_model("从这儿往屏幕那头蹭一点", unparsed, "move_forward", "slow").action == FORWARD);
+    assert(!intent_model_candidate("前面有多远", unparsed));
+    assert(intent_from_model("在这里溜达一圈", unparsed, "roam", NULL).type == INTENT_ROAM);
+    assert(intent_from_model("在附近自己溜一圈吧", unparsed, "roam", NULL).type == INTENT_ROAM);
+    assert(intent_from_model("我不想往前", unparsed, "move_forward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("沿着身后那边挪一下", unparsed, "move_backward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("你往后退一点，到我身后", unparsed, "move_backward", NULL).action == BACK);
+    assert(intent_from_model("你好，小智。前景。", unparsed, "move_forward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("好小学前进。", unparsed, "move_forward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("听到前进两个字", unparsed, "move_forward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("好小学后退。", unparsed, "move_backward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("好小学左转。", unparsed, "turn_left", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("好小学右转。", unparsed, "turn_right", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("你好小智，前进。", intent_from_heard_wake("你好小智，前进。", &wake_options[2]),
+                             "move_forward", NULL).action == FORWARD);
+    assert(intent_from_heard_wake("你好小智，前进。", &wake_options[2]).needs_acoustic_forward);
+    assert(!intent_from_heard_wake("你好小智，往前走。", &wake_options[2]).needs_acoustic_forward);
+    assert(!intent_from_heard_wake("你好小智，后退。", &wake_options[2]).needs_acoustic_forward);
+    assert(intent_from_transcript("你好小智，朝左。", &wake_options[2]).action == LEFT);
+    assert(intent_from_transcript("你好小智，向右。", &wake_options[2]).action == RIGHT);
+    assert(intent_from_transcript("你好小智，朝后。", &wake_options[2]).action == BACK);
+    assert(intent_from_model("你好，小智。左边。", unparsed, "turn_left", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("你好，小智。右边。", unparsed, "turn_right", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("小兔子的后腿", unparsed, "move_backward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("车头前面的东西倒了", unparsed, "move_backward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("左边的门开了", unparsed, "turn_left", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("刚才我说了右转", unparsed, "turn_right", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("走向正前方一点", unparsed, "move_forward", NULL).action == FORWARD);
+    assert(intent_from_model("车头往回缩一点点", unparsed, "move_backward", NULL).action == BACK);
+    assert(intent_from_model("能把你的车头偏到我的左手那边吗", unparsed, "turn_left", NULL).action == LEFT);
+    assert(intent_from_model("把车头朝右边摆一点", unparsed, "turn_right", NULL).action == RIGHT);
+    assert(intent_from_model("把车头朝右边摆一点", unparsed, "move_forward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("小兔子", unparsed, "stop", NULL).type == INTENT_CHAT);
+
     assert(intent_from_model("网前", unparsed, "move_forward", NULL).action == FORWARD);
     assert(intent_from_model("能不能再往后挪挪", unparsed, "move_backward", "slow").pace == PACE_SLOW);
     assert(intent_from_model("现在把车停住", unparsed, "stop", NULL).type == INTENT_STOP);
@@ -99,9 +134,65 @@ static void test_intent(void)
     assert(intent_from_model("前面有什么", unparsed, "approach", NULL).type == INTENT_CHAT);
     assert(intent_from_model("去客厅", unparsed, "navigate", NULL).type == INTENT_CHAT);
     assert(intent_from_model("往后", unparsed, "gpio_write", NULL).type == INTENT_CHAT);
+    intent_t forward = intent_from_transcript("前进。", &wake_options[2]);
+    assert(forward.type == INTENT_DRIVE && forward.action == FORWARD && forward.direct);
+    assert(intent_from_transcript("你好，小智，网前！", &wake_options[2]).direct);
+    intent_t continuous = intent_from_transcript("你好小智，一直前进。", &wake_options[2]);
+    assert(continuous.type == INTENT_SUSTAIN_FORWARD && continuous.direct);
+    assert(intent_from_transcript("你好，小智！", &wake_options[2]).type == INTENT_REPEAT_WAKE);
+    assert(intent_from_transcript("你好，小智，前进。", &wake_options[2]).type == INTENT_DRIVE);
+    assert(intent_from_transcript("你好，小子，前进。", &wake_options[2]).direct);
+    intent_t repeated = intent_from_transcript("你好，小子，前进。你好，小子！前进。", &wake_options[2]);
+    assert(repeated.direct && repeated.type == INTENT_DRIVE && repeated.action == FORWARD);
+    assert(intent_from_heard_wake("好，小姐前进。", &wake_options[2]).action == FORWARD);
+    assert(intent_from_heard_wake("好，小智。", &wake_options[2]).type == INTENT_REPEAT_WAKE);
+    assert(intent_from_heard_wake("你好，小智。小智。", &wake_options[2]).type == INTENT_REPEAT_WAKE);
+    assert(intent_from_heard_wake("你好，小智。你好小智。", &wake_options[2]).type == INTENT_REPEAT_WAKE);
+    assert(intent_from_heard_wake("你好，小智。小智在哪儿？", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("你好，小智。小智，停止。", &wake_options[2]).type == INTENT_STOP);
+    assert(intent_from_heard_wake("小智，左转。", &wake_options[2]).action == LEFT);
+    assert(intent_from_heard_wake("止，停止。", &wake_options[2]).type == INTENT_STOP);
+    assert(intent_from_heard_wake("止，前进。", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("智停车。", &wake_options[2]).type == INTENT_STOP);
+    assert(intent_from_heard_wake("智前进。", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("智不要停车。", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("智停车场在哪儿？", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("小智，停止。哎。", &wake_options[2]).type == INTENT_STOP);
+    assert(intent_from_heard_wake("你好小智，停车。哎。", &wake_options[2]).type == INTENT_STOP);
+    assert(intent_from_heard_wake("小智，前进。哎。", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("小智，不要停止。哎。", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("好，小姐不要前进。", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("好，小姐前进。", &wake_options[0]).type == INTENT_CHAT);
+    intent_t relative_move = intent_from_transcript("你好，小智，沿着车头那边过一点儿。", &wake_options[2]);
+    assert(relative_move.direct && relative_move.type == INTENT_DRIVE && relative_move.action == FORWARD);
+    relative_move = intent_from_transcript("顺着车头的方向挪一小步。", NULL);
+    assert(relative_move.direct && relative_move.action == FORWARD);
+    assert(intent_from_transcript("不要沿着车头那边过一点儿。", NULL).type == INTENT_CHAT);
+    assert(intent_from_transcript("沿着车头那边过一点儿再右转。", NULL).type == INTENT_CHAT);
+    assert(intent_from_transcript("沿着车头那边过吗？", NULL).type == INTENT_CHAT);
+    intent_t mixed = intent_from_transcript("你好小智，前进。你好小智，后退。", &wake_options[2]);
+    assert(mixed.conflicting && !intent_model_candidate("前进。后退。", mixed));
+    assert(intent_from_transcript("他说你好小智", &wake_options[2]).type == INTENT_CHAT);
+    assert(intent_from_model("请向前开直到遇到障碍", unparsed, "forward_until_blocked", NULL).type ==
+           INTENT_SUSTAIN_FORWARD);
+    assert(intent_from_model("前进", forward, "forward_until_blocked", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("不要一直往前", unparsed, "forward_until_blocked", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("一直前进然后右转", unparsed, "forward_until_blocked", NULL).type == INTENT_CHAT);
+    assert(intent_from_transcript("前，进。", &wake_options[2]).type == INTENT_DRIVE);
+    assert(intent_from_transcript("钱进", &wake_options[2]).direct);
+    assert(intent_from_transcript("请一直走", &wake_options[2]).type == INTENT_SUSTAIN_FORWARD);
+    assert(intent_from_model("请向前开直到遇到障碍", unparsed, "move_forward", NULL).type ==
+           INTENT_SUSTAIN_FORWARD);
+    assert(intent_from_transcript("开始自由探索", &wake_options[2]).type == INTENT_ROAM);
+    assert(intent_from_model("你自己到处转转吧", unparsed, "roam", NULL).type == INTENT_ROAM);
+    assert(intent_from_model("自由探索然后右转", unparsed, "roam", NULL).type == INTENT_CHAT);
+    assert(intent_from_transcript("停止自由探索", &wake_options[2]).type == INTENT_STOP);
     assert(intent_approach_direction("过来", DIR_CENTER) == DIR_UNKNOWN);
     assert(intent_approach_direction("我在车头前面，过来", DIR_CENTER) == DIR_CENTER);
-    assert(intent_approach_direction("我在车头前面，过来", DIR_UNKNOWN) == DIR_UNKNOWN);
+    assert(intent_approach_direction("我在车头前面，过来", DIR_UNKNOWN) == DIR_CENTER);
+    assert(intent_approach_direction("你好，小智，我在你前面开过来。", DIR_UNKNOWN) == DIR_CENTER);
+    assert(intent_approach_direction("过来", DIR_UNKNOWN) == DIR_UNKNOWN);
+    assert(intent_approach_direction("我在你前面，过来", DIR_LEFT) == DIR_LEFT);
     assert(intent_approach_direction("过来", DIR_LEFT) == DIR_LEFT);
     intent_t quieter = intent_from_transcript("你好小智，小声一点。", &wake_options[2]);
     assert(quieter.type == INTENT_VOLUME_CHANGE && quieter.volume == -8);
@@ -155,6 +246,55 @@ static void test_speech_direction(void)
     puts("PASS direction voting rejects sparse or conflicting positions");
 }
 
+static void test_microphone_filter(void)
+{
+    pcm_highpass_t filter = {0};
+    int16_t signal[160];
+    for (int i = 0; i < 200; ++i) pcm_highpass(&filter, 3000);
+    assert(pcm_highpass(&filter, 3000) == 0);
+    for (size_t i = 0; i < sizeof(signal) / sizeof(signal[0]); ++i) {
+        signal[i] = pcm_highpass(&filter, (i % 16 < 8) ? 4000 : 2000);
+    }
+    int rms = pcm_rms(signal, sizeof(signal) / sizeof(signal[0]));
+    assert(rms >= 930 && rms <= 1060);
+    int16_t quiet[] = {500, -500, 500, -500};
+    pcm_raise_quiet(quiet, sizeof(quiet) / sizeof(quiet[0]), 280, PCM_GAIN_DEFAULT_Q8);
+    assert(quiet[0] == 812 && quiet[1] == -812);
+    int16_t background[] = {100, -100, 100, -100};
+    pcm_raise_quiet(background, sizeof(background) / sizeof(background[0]), 120, 640);
+    assert(background[0] == 100 && background[1] == -100);
+    int16_t weak_phrase[] = {150, -150, 150, -150};
+    pcm_raise_quiet(weak_phrase, sizeof(weak_phrase) / sizeof(weak_phrase[0]), 120, 640);
+    assert(weak_phrase[0] == 375 && weak_phrase[1] == -375);
+    assert(voice_wake_gain_floor(&(voice_noise_t){0}) == 280);
+    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 64}) == 160);
+    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 450}) == 280);
+    puts("PASS microphone high-pass and bounded weak signal gain");
+}
+
+static void test_speech_focus(void)
+{
+    const speech_observation_t heard[] = {
+        {1600, 2}, {1650, 2}, {1400, 3}, {1550, 2}, {1380, 1}, {860, -3},
+        {620, -2}, {700, SPEECH_LAG_UNKNOWN}, {0, SPEECH_LAG_UNKNOWN},
+    };
+    speech_focus_t focus = speech_focus_select(heard, sizeof(heard) / sizeof(heard[0]));
+    assert(focus.located && focus.lag == 2 && focus.rms > 1300);
+    assert(speech_focus_rejects(focus, (speech_observation_t){1750, -2}, true));
+    assert(speech_focus_rejects(focus, (speech_observation_t){1750, -2}, false));
+    assert(!speech_focus_rejects(focus, (speech_observation_t){950, 1}, true));
+    assert(speech_focus_rejects(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, true));
+    assert(!speech_focus_rejects(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, false));
+    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, 96));
+    assert(speech_focus_quiet_tail(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, 128));
+    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){400, 1}, 128));
+    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){850, SPEECH_LAG_UNKNOWN}, 128));
+    assert(!speech_focus_quiet_tail((speech_focus_t){0}, (speech_observation_t){330, 1}, 256));
+    assert(!speech_focus_select(heard + 5, 3).located);
+    assert(!speech_focus_rejects((speech_focus_t){0}, (speech_observation_t){1750, -2}, true));
+    puts("PASS focus tolerates adjacent microphone lags and rejects voices from another direction");
+}
+
 static void test_audio(void)
 {
     uint8_t wav[44];
@@ -162,6 +302,12 @@ static void test_audio(void)
     assert(!memcmp(wav, "RIFF", 4) && !memcmp(wav + 8, "WAVEfmt ", 8));
     assert(wav[22] == 1 && wav[24] == 0x80 && wav[25] == 0x3e && wav[34] == 16);
     assert(!memcmp(wav + 36, "data", 4) && wav[40] == 0 && wav[41] == 0x7d);
+    int16_t half[3];
+    const int16_t alternating[] = {1000, -1000, 1000, -1000, 1000, -1000};
+    assert(pcm_decimate_by_two(alternating, 6, half) == 3);
+    assert(half[0] == 250 && half[1] == 0 && half[2] == -250);
+    pcm_wav_header(wav, sizeof(half), 8000);
+    assert(wav[24] == 0x40 && wav[25] == 0x1f && wav[40] == sizeof(half));
 
     const uint8_t pcm[] = {0, 0, 0xb8, 0x0b, 0x70, 0x17, 0x20, 0xd1, 0, 0, 0, 0};
     int16_t continuous[8] = {0}, fragmented[8] = {0};
@@ -174,6 +320,9 @@ static void test_audio(void)
     count += pcm_resample_24_to_16(&stream, pcm + 6, 6, fragmented + count, 8 - count);
     assert(count == 4 && !memcmp(continuous, fragmented, count * 2));
     assert(pcm_resampler_finish(&stream, fragmented) == 0);
+    assert(pcm_wake_trim(64000, 768, 16000) == 512u * 32);
+    assert(pcm_wake_trim(24000, 768, 16000) == 0);
+    assert(pcm_wake_trim(64000, 0, 16000) == 0);
     puts("PASS mono WAV layout and 24 to 16 kHz resampling across odd network reads");
 
     all = (pcm_resampler_t){0};
@@ -248,17 +397,67 @@ static void test_dialog_window(void)
         assert(!dialog_wait_step(&window, opens, false, true, 32));
         assert(!dialog_wait_step(&window, opens + 32000, true, false, 32));
         assert(!dialog_wait_step(&window, opens + 64000, true, true, 32));
-        assert(!dialog_wait_step(&window, opens + 96000, true, true, 32));
-        assert(dialog_wait_step(&window, opens + 128000, true, true, 32));
-        assert(!dialog_wait_step(&window, opens + 160000, true, true, 32));
+        assert(!dialog_wait_step(&window, opens + 96000, true, false, 32));
+        assert(!dialog_wait_step(&window, opens + 128000, true, true, 32));
+        assert(dialog_wait_step(&window, opens + 160000, true, true, 32));
+        assert(!dialog_wait_step(&window, opens + 192000, true, true, 32));
     }
     dialog_window_t quiet = {.opens_us = 250000, .expires_us = 8250000};
     assert(!dialog_wait_step(&quiet, 8249999, true, false, 32) && quiet.expires_us);
     assert(!dialog_wait_step(&quiet, 8250000, true, true, 32) && !quiet.expires_us);
+    dialog_voice_t short_voice = {0};
+    assert(!dialog_voice_step(&short_voice, true, true, 32, DIALOG_TRIGGER_MS));
+    for (int i = 0; i < 3; ++i) assert(!dialog_voice_step(&short_voice, true, false, 32, DIALOG_TRIGGER_MS));
+    assert(!dialog_voice_step(&short_voice, true, true, 32, DIALOG_TRIGGER_MS));
+    assert(!dialog_voice_step(&short_voice, false, true, 32, DIALOG_TRIGGER_MS));
+    assert(!dialog_voice_step(&short_voice, true, true, 32, DIALOG_TRIGGER_MS));
+    assert(dialog_voice_step(&short_voice, true, true, 32, DIALOG_TRIGGER_MS));
+    dialog_voice_t pending = {0};
+    for (int i = 0; i < 3; ++i) assert(!dialog_voice_step(&pending, true, true, 32, 128));
+    assert(dialog_voice_step(&pending, true, true, 32, 128));
+    voice_noise_t noise = {0};
+    assert(voice_noise_gate(&noise, 295) == 295);
+    for (int i = 0; i < 48; ++i) voice_noise_sample(&noise, i % 4 ? 765 : 11000);
+    assert(noise.rms == 752 && voice_noise_gate(&noise, 295) == 1253);
+    assert(voice_capture_gate(&noise, 295, 224) == 902);
+    for (int i = 0; i < 48; ++i) voice_noise_sample(&noise, 90);
+    assert(noise.rms == 80 && voice_noise_gate(&noise, 295) == 295);
+    assert(voice_capture_gate(&noise, 295, 0) == 295);
+    assert(voice_capture_gate(&noise, 295, 224) == 168);
+    for (int i = 0; i < 48; ++i) voice_noise_sample(&noise, 20);
+    assert(noise.rms == 16 && voice_noise_gate(&noise, 295) == 295);
+    assert(voice_capture_gate(&noise, 295, 0) == 295);
+    assert(voice_capture_gate(&noise, 295, 80) == 64);
+    assert(!dialog_rewake_only(false, 0, false));
+    assert(dialog_rewake_only(true, 0, false));
+    assert(dialog_rewake_only(true, 128, false));
+    assert(!dialog_rewake_only(true, 96, true));
+    assert(!dialog_rewake_only(true, 416, false)); // Preserve a quiet command appended to the wake word.
     assert(intent_from_transcript("不聊了。", NULL).type == INTENT_END_DIALOG);
     assert(intent_from_transcript("不要结束对话。", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("停下。", NULL).type == INTENT_STOP);
-    puts("PASS follow-up windows, echo guard, timeout and ending phrases");
+    assert(dialog_capture_silence_ms(true, 192, false) > 800);
+    assert(dialog_capture_silence_ms(true, 192, true) == 520);
+    assert(dialog_capture_silence_ms(true, 448, false) == 520);
+    assert(dialog_capture_silence_ms(false, 192, false) == 520);
+    assert(dialog_motion_confirmed(45, 580, 2));
+    assert(dialog_motion_confirmed(35, 990, 3));
+    assert(!dialog_motion_confirmed(21, 500, 2));
+    assert(!dialog_motion_confirmed(24, 480, 2));
+    assert(dialog_motion_confirmed(35, 480, 2));
+    assert(!dialog_motion_confirmed(17, 500, 2));
+    assert(!dialog_motion_confirmed(21, 290, 2));
+    assert(!dialog_motion_confirmed(21, 745, 2));
+    assert(!dialog_motion_confirmed(21, 500, 3));
+    assert(!dialog_motion_confirmed(80, 1136, 2));
+    assert(!dialog_motion_confirmed(99, 0, 2));
+    assert(dialog_forward_corroboration(75, 1024, 0));
+    assert(dialog_forward_corroboration(63, 672, 32));
+    assert(!dialog_forward_corroboration(53, 1056, 0));
+    assert(dialog_forward_corroboration(93, 1600, 32));
+    assert(!dialog_forward_corroboration(93, 1600, 128));
+    assert(!dialog_forward_corroboration(93, 0, 0));
+    puts("PASS follow-up windows, short utterance, repeated wake and appended command");
 }
 
 static void test_barge_in(void)
@@ -353,11 +552,34 @@ static void test_tts_segments(void)
     puts("PASS TTS incremental sentences, pauses, UTF-8 boundaries, decimals and final tail");
 }
 
+static void test_sonar_clearance(void)
+{
+    assert(sonar_classify(false, 0, false) == SONAR_OPEN);
+    assert(sonar_classify(false, 38000, false) == SONAR_OPEN);
+    assert(sonar_classify(false, 1160, false) == SONAR_DISTANCE);
+    assert(sonar_classify(false, 45, false) == SONAR_FAULT);
+    assert(sonar_classify(true, 0, false) == SONAR_FAULT);
+    assert(sonar_classify(false, 0, true) == SONAR_FAULT);
+    assert(!sonar_obstacle(SONAR_OPEN, -1, 10));
+    assert(!sonar_obstacle(SONAR_DISTANCE, 10, 10));
+    assert(sonar_obstacle(SONAR_DISTANCE, 9, 10));
+    assert(sonar_obstacle(SONAR_DISTANCE, 20, 25));
+    assert(!sonar_obstacle(SONAR_PENDING, -1, 10));
+    assert(!sonar_obstacle(SONAR_FAULT, -1, 10));
+    assert(!sonar_obstacle(SONAR_STALE, 5, 10));
+    assert(sonar_approach_clearance(10) == 25);
+    assert(sonar_approach_clearance(40) == 48);
+    puts("PASS only a fresh distance below the configured threshold flags an obstacle");
+}
+
 int main(void)
 {
     test_grid();
     test_intent();
     test_speech_direction();
+    test_microphone_filter();
+    test_speech_focus();
+    test_sonar_clearance();
     test_wifi_profiles();
     test_wifi_rotation();
     test_dialog_window();

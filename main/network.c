@@ -25,13 +25,14 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 
 static const char *TAG = "network";
 robot_config_t robot_config = {
-    .voice = "stella", .stop_cm = 10, .speed = 145, .nav_speed = 103,
+    .voice = "stella", .stop_cm = 10, .speed = 160, .nav_speed = 103,
     .step_ms = 690, .turn_left_ms = 520, .turn_right_ms = 520, .cell_cm = 25,
     .polarity = {1, 1, 1, 1}, .vad_rms = 295, .barge_rms = 530,
-    .mic_spacing_mm = 100, .volume = 28, .ref_delay = 0, .history = true, .barge = true,
+    .mic_spacing_mm = 65, .volume = 28, .ref_delay = 0, .history = true, .barge = true,
 };
 static esp_netif_t *station;
 static char ap_ssid[20];
@@ -41,12 +42,14 @@ static EventGroupHandle_t wifi_events;
 static bool sta_link;
 enum { STA_FAILED = BIT0, STA_GOT_IP = BIT1, STA_STOPPED = BIT2 };
 static const char STORE[] = "rover_cfg";
+static const char CONFIG_BLOB[] = "config-v8";
+static esp_timer_handle_t restart_timer;
 extern const char console_start[] asm("_binary_console_html_start");
 
 typedef struct { const char *name; size_t field; int min, max; } tune_t;
 #define TUNE(f, low, high) {#f, offsetof(robot_config_t, f), low, high}
 static const tune_t settings[] = {
-    TUNE(stop_cm, 10, 100), TUNE(speed, 80, 180), TUNE(nav_speed, 65, 180),
+    TUNE(stop_cm, 10, 100), TUNE(speed, 80, MOTOR_MAX_PWM), TUNE(nav_speed, 65, 180),
     TUNE(step_ms, 130, 1800), TUNE(turn_left_ms, 120, 1700), TUNE(turn_right_ms, 120, 1700),
     TUNE(cell_cm, 20, 45), TUNE(vad_rms, 50, 3500), TUNE(barge_rms, 80, 4500),
     TUNE(mic_spacing_mm, 40, 220), TUNE(volume, 0, 75), TUNE(ref_delay, 0, 3),
@@ -56,23 +59,43 @@ static const tune_t settings[] = {
 static esp_err_t save_config(const robot_config_t *config)
 {
     nvs_handle_t nvs;
-    esp_err_t result = nvs_open(STORE, NVS_READWRITE, &nvs);
+    esp_err_t result = nvs_open_from_partition(STORE, STORE, NVS_READWRITE, &nvs);
     if (result != ESP_OK) return result;
-    result = nvs_set_blob(nvs, "config-v7", config, sizeof(*config));
+    result = nvs_set_blob(nvs, CONFIG_BLOB, config, sizeof(*config));
     if (result == ESP_OK) result = nvs_commit(nvs);
     nvs_close(nvs);
     return result;
+}
+
+static void restart_after_response(void *unused)
+{
+    (void)unused;
+    esp_restart();
 }
 
 void network_load_config(void)
 {
     config_lock = xSemaphoreCreateMutex();
     assert(config_lock);
+    const esp_timer_create_args_t timer = {.callback = restart_after_response, .name = "cfg_restart"};
+    ESP_ERROR_CHECK(esp_timer_create(&timer, &restart_timer));
+    esp_err_t storage = nvs_flash_init_partition(STORE);
+    if (storage != ESP_OK) ESP_LOGE(TAG, "Could not initialize config partition: %s", esp_err_to_name(storage));
     bool migrated = false, legacy_wifi = false;
     nvs_handle_t nvs;
-    if (nvs_open(STORE, NVS_READONLY, &nvs) == ESP_OK) {
+    bool loaded = false;
+    if (storage == ESP_OK && nvs_open_from_partition(STORE, STORE, NVS_READONLY, &nvs) == ESP_OK) {
+        robot_config_t saved;
+        size_t length = sizeof(saved);
+        loaded = nvs_get_blob(nvs, CONFIG_BLOB, &saved, &length) == ESP_OK && length == sizeof(saved) &&
+                 saved.wifi_profiles.count <= WIFI_PROFILE_LIMIT;
+        if (loaded) robot_config = saved;
+        nvs_close(nvs);
+    }
+    if (!loaded && nvs_open(STORE, NVS_READONLY, &nvs) == ESP_OK) {
         const struct { const char *key; size_t bytes; } versions[] = {
-            {"config-v7", sizeof(robot_config_t)},
+            {"config-v7", offsetof(robot_config_t, require_wake)},
+            {CONFIG_BLOB, sizeof(robot_config_t)},
             {"config-v6", offsetof(robot_config_t, quiet_pwm)},
             {"config-v5", offsetof(robot_config_t, swap_rear)},
             {"config-v4", offsetof(robot_config_t, tts_local)},
@@ -86,7 +109,7 @@ void network_load_config(void)
             if (nvs_get_blob(nvs, versions[i].key, &saved, &length) != ESP_OK ||
                 length != versions[i].bytes || saved.wifi_profiles.count > WIFI_PROFILE_LIMIT) continue;
             robot_config = saved;
-            migrated = i > 0;
+            migrated = true;
             legacy_wifi = versions[i].bytes <= offsetof(robot_config_t, wifi_profiles);
             break;
         }
@@ -99,6 +122,7 @@ void network_load_config(void)
         memset(robot_config.legacy_password, 0, sizeof(robot_config.legacy_password));
     }
     robot_config.quiet_pwm = robot_config.quiet_pwm == 1;
+    robot_config.require_wake = robot_config.require_wake == 1;
     robot_config.swap_rear = robot_config.swap_rear == 1;
     robot_config.tts_local = robot_config.tts_local == 1;
     if (robot_config.wake_choice >= wake_option_count) robot_config.wake_choice = 0;
@@ -109,7 +133,8 @@ void network_load_config(void)
         bootloader_random_disable();
         snprintf(robot_config.console_key, sizeof(robot_config.console_key), "%08lx%08lx%08lx",
                  (unsigned long)entropy[0], (unsigned long)entropy[1], (unsigned long)entropy[2]);
-        ESP_ERROR_CHECK(save_config(&robot_config));
+        esp_err_t saved = save_config(&robot_config);
+        if (saved != ESP_OK) ESP_LOGE(TAG, "Could not save console key: %s", esp_err_to_name(saved));
     } else if (migrated && save_config(&robot_config) != ESP_OK) {
         ESP_LOGW(TAG, "Could not save migrated Wi-Fi configuration");
     }
@@ -346,6 +371,7 @@ static esp_err_t get_status(httpd_req_t *req)
         cJSON_AddBoolToObject(json, "armed", chassis.armed);
         cJSON_AddBoolToObject(json, "moving", chassis.moving);
         cJSON_AddBoolToObject(json, "valid", chassis.valid);
+        cJSON_AddStringToObject(json, "sonar_state", sonar_state_name(chassis.sonar));
         cJSON_AddBoolToObject(json, "blocked", chassis.blocked);
         cJSON_AddNumberToObject(json, "cm", chassis.cm);
         cJSON_AddStringToObject(json, "action", action_name(chassis.action));
@@ -368,19 +394,44 @@ static esp_err_t get_status(httpd_req_t *req)
         cJSON_AddNumberToObject(json, "left_rms", audio.left_rms);
         cJSON_AddNumberToObject(json, "right_rms", audio.right_rms);
         cJSON_AddNumberToObject(json, "speech_rms", audio.speech_rms);
+        cJSON_AddNumberToObject(json, "noise_rms", audio.noise_rms);
+        cJSON_AddNumberToObject(json, "voice_gate_rms", audio.voice_gate_rms);
+        cJSON_AddNumberToObject(json, "capture_id", audio.capture_id);
+        cJSON_AddNumberToObject(json, "capture_ms", audio.capture_ms);
+        cJSON_AddNumberToObject(json, "voiced_ms", audio.voiced_ms);
+        cJSON_AddNumberToObject(json, "capture_peak_rms", audio.capture_peak_rms);
+        cJSON_AddStringToObject(json, "capture_result", audio.capture_result ? audio.capture_result : "");
+        cJSON_AddNumberToObject(json, "array_frames", audio.array_frames);
+        cJSON_AddNumberToObject(json, "array_eligible_frames", audio.array_eligible_frames);
+        cJSON_AddNumberToObject(json, "command_candidate", audio.command_candidate);
+        cJSON_AddNumberToObject(json, "command_score", audio.command_score);
+        cJSON_AddNumberToObject(json, "command_graph_candidate", audio.command_graph_candidate);
+        cJSON_AddNumberToObject(json, "command_graph_score", audio.command_graph_score);
+        cJSON_AddNumberToObject(json, "command_body_ms", audio.command_body_ms);
+        cJSON_AddNumberToObject(json, "command_tail_ms", audio.command_tail_ms);
+        cJSON_AddNumberToObject(json, "command_span_ms", audio.command_span_ms);
         cJSON_AddNumberToObject(json, "i2s_rx_errors", audio.i2s_rx_errors);
         cJSON_AddNumberToObject(json, "i2s_tx_errors", audio.i2s_tx_errors);
+        cJSON_AddNumberToObject(json, "i2s_tx_queue_overruns", audio.i2s_tx_queue_overruns);
         cJSON_AddNumberToObject(json, "playback_underruns", audio.playback_underruns);
         cJSON_AddNumberToObject(json, "barge_checks", audio.barge_checks);
         cJSON_AddStringToObject(json, "playback_result", playback_result_name(audio.playback_result));
         cJSON_AddNumberToObject(json, "wake_cue", audio.wake_cue);
         cJSON_AddNumberToObject(json, "volume", audio_volume());
         cJSON_AddStringToObject(json, "doa", direction_name(audio.direction));
+        cJSON_AddStringToObject(json, "focus_direction", direction_name(audio.focus_direction));
+        cJSON_AddNumberToObject(json, "focus_rejected", audio.focus_rejected);
+        cJSON_AddNumberToObject(json, "focus_rms", audio.focus_rms);
+        cJSON_AddNumberToObject(json, "quiet_tail_frames", audio.quiet_tail_frames);
+        cJSON_AddNumberToObject(json, "unseparated_wakes", audio.unseparated_wakes);
+        cJSON_AddNumberToObject(json, "separated_wakes", audio.separated_wakes);
         cJSON_AddBoolToObject(json, "listening", audio.listening);
         cJSON_AddNumberToObject(json, "followup_ms", audio.followup_ms);
         cJSON_AddBoolToObject(json, "speaking", audio.speaking);
         cJSON_AddBoolToObject(json, "aec", audio.aec);
         cJSON_AddBoolToObject(json, "wake_ready", audio.wake_ready);
+        cJSON_AddBoolToObject(json, "local_commands_ready", audio.local_commands_ready);
+        cJSON_AddBoolToObject(json, "require_wake", robot_config.require_wake);
         cJSON_AddStringToObject(json, "wake_word", audio_selected_wake()->phrase);
         cJSON_AddItemToObject(json, "cloud", cloud_json());
         cJSON_AddItemToObject(json, "nav", nav_json());
@@ -420,6 +471,7 @@ static esp_err_t get_config(httpd_req_t *req)
         cJSON_AddStringToObject(json, "profile", robot_config.profile);
         cJSON_AddBoolToObject(json, "history", robot_config.history);
         cJSON_AddBoolToObject(json, "barge", robot_config.barge);
+        cJSON_AddBoolToObject(json, "require_wake", robot_config.require_wake);
         cJSON_AddBoolToObject(json, "has_api_key", robot_config.api_key[0]);
         cJSON_AddBoolToObject(json, "has_ap_password", robot_config.ap_password[0]);
         xSemaphoreTake(config_lock, portMAX_DELAY);
@@ -506,6 +558,11 @@ static bool apply_config(cJSON *json, robot_config_t *next)
     }
     if (cJSON_HasObjectItem(json, "history")) next->history = get_bool(json, "history");
     if (cJSON_HasObjectItem(json, "barge")) next->barge = get_bool(json, "barge");
+    const cJSON *require_wake = cJSON_GetObjectItemCaseSensitive(json, "require_wake");
+    if (require_wake) {
+        if (!cJSON_IsBool(require_wake)) return false;
+        next->require_wake = cJSON_IsTrue(require_wake);
+    }
     for (int i = 0; i < sizeof(settings) / sizeof(settings[0]); ++i) {
         const tune_t *field = &settings[i];
         int *value = tuning_value(next, field);
@@ -534,14 +591,6 @@ static bool apply_config(cJSON *json, robot_config_t *next)
     return next->nav_speed <= next->speed;
 }
 
-static void restart_task(void *unused)
-{
-    (void)unused;
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    vTaskDelay(pdMS_TO_TICKS(850));
-    esp_restart();
-}
-
 static esp_err_t post_config(httpd_req_t *req)
 {
     if (!authorize(req)) return ESP_OK;
@@ -562,16 +611,20 @@ static esp_err_t post_config(httpd_req_t *req)
     atomic_store(&rebooting, true);
     nav_stop(true);
     audio_interrupt();
-    TaskHandle_t restart = NULL;
-    if (xTaskCreate(restart_task, "restart", 2048, NULL, 3, &restart) != pdPASS ||
-        save_config(&next) != ESP_OK) {
-        if (restart) vTaskDelete(restart);
+    esp_err_t saved = save_config(&next);
+    if (saved != ESP_OK) {
+        ESP_LOGE(TAG, "Could not save settings: %s", esp_err_to_name(saved));
         atomic_store(&rebooting, false);
         xSemaphoreGive(config_lock);
-        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save or restart");
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save settings");
     }
-    xTaskNotifyGive(restart);
+    esp_err_t restart = esp_timer_start_once(restart_timer, 850000);
+    if (restart != ESP_OK) atomic_store(&rebooting, false);
     xSemaphoreGive(config_lock);
+    if (restart != ESP_OK) {
+        ESP_LOGE(TAG, "Saved settings but could not schedule restart: %s", esp_err_to_name(restart));
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Settings saved. Restart the rover to apply them");
+    }
     return httpd_resp_sendstr(req, "saved");
 }
 
@@ -591,6 +644,16 @@ static bool control(const cJSON *json)
         return true;
     }
     if (!strcmp(cmd, "arm")) return motion_arm();
+    if (!strcmp(cmd, "roam")) return nav_roam_for_turn(robot_config.speed, 0);
+    if (!strcmp(cmd, "remote_start")) {
+        return nav_remote_start(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
+                                get_int(json, "session", 0));
+    }
+    if (!strcmp(cmd, "remote_keep")) return nav_remote_keep(get_int(json, "session", 0));
+    if (!strcmp(cmd, "remote_stop")) {
+        nav_remote_stop(get_int(json, "session", 0));
+        return true;
+    }
     if (!strcmp(cmd, "tone")) return audio_test_tone();
     if (!strcmp(cmd, "wake_feedback")) return audio_wake_feedback();
     if (!strcmp(cmd, "volume")) {
@@ -598,7 +661,7 @@ static bool control(const cJSON *json)
         return value >= 0 && value <= 75 && network_change_volume(value, false, NULL);
     }
     if (!strcmp(cmd, "listen") || !strcmp(cmd, "debug_asr")) {
-        return audio_listen_once(!strcmp(cmd, "debug_asr"));
+        return audio_listen_once(!strcmp(cmd, "debug_asr"), get_bool(json, "compare_streams"));
     }
     if (!strcmp(cmd, "debug_chat") || !strcmp(cmd, "debug_tts") || !strcmp(cmd, "debug_stream") ||
         !strcmp(cmd, "debug_intent")) {
