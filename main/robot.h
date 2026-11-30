@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "wifi_order.h"
-#include "sonar.h"
+#include "drive.h"
 
 enum {
     PIN_BOOT = 0,
@@ -17,7 +17,9 @@ enum {
     SAMPLE_RATE = 16000, MAX_FRAME = 512, MAX_WIRE_BYTES = 2048,
 };
 
-typedef enum { SRC_NAV = 1, SRC_VOICE, SRC_WEB, SRC_APPROACH, SRC_CONTINUOUS, SRC_ROAM, SRC_REMOTE } motion_source_t;
+typedef enum {
+    SRC_NAV = 1, SRC_VOICE, SRC_WEB, SRC_APPROACH, SRC_CONTINUOUS, SRC_ROAM, SRC_REMOTE, SRC_GAMEPAD
+} motion_source_t;
 typedef enum { STOP, FORWARD, BACK, LEFT, RIGHT, WIGGLE } action_t;
 typedef enum { DIR_UNKNOWN, DIR_LEFT, DIR_CENTER, DIR_RIGHT } direction_t;
 typedef enum { MOTION_IDLE, MOTION_RUNNING, MOTION_DONE, MOTION_ABORTED } motion_result_t;
@@ -45,7 +47,7 @@ typedef struct {
 
 typedef struct {
     int cm;
-    bool valid, blocked, armed, moving, braking, output_fault;
+    bool valid, blocked, drive_blocked, armed, moving, braking, output_fault;
     sonar_state_t sonar;
     uint32_t measurement, ticket;
     int echo_us, sample_age_ms, wheel, pwm, duration_ms, elapsed_ms;
@@ -91,6 +93,8 @@ extern robot_config_t robot_config;
 
 void motion_start(void);
 uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
+uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline);
+bool motion_drive_keep(uint32_t ticket, int64_t deadline);
 bool motion_renew(uint32_t ticket);
 bool motion_arm(void);
 void motion_stop(bool disarm);
@@ -106,6 +110,7 @@ typedef struct {
 extern const wake_option_t wake_options[];
 extern const unsigned wake_option_count;
 const wake_option_t *audio_selected_wake(void);
+void audio_prepare_pins(void);
 bool audio_start(void);
 bool audio_local_commands_ready(void);
 audio_status_t audio_status(void);
@@ -133,6 +138,14 @@ const char *direction_name(direction_t direction);
 const char *playback_result_name(playback_result_t result);
 typedef struct { int32_t previous, filtered_q8; } pcm_highpass_t;
 int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input);
+enum { SPEAKER_FADE_SAMPLES = SAMPLE_RATE / 200 };
+typedef struct {
+    pcm_highpass_t filter;
+    int gain_q8, last, tail;
+    unsigned attack, release;
+} speaker_output_t;
+void pcm_speaker_render(speaker_output_t *state, const int16_t *pcm, size_t samples,
+                        size_t frames, bool starts, bool ends, int volume, int32_t *stereo);
 int pcm_rms(const int16_t *pcm, size_t count);
 enum { PCM_GAIN_DEFAULT_Q8 = 416 };
 void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8);
@@ -144,6 +157,7 @@ void network_load_config(void);
 void network_start(void);
 bool network_ready(void);
 bool network_wifi_up(void);
+bool network_restarting(void);
 bool network_change_volume(int amount, bool relative, int *applied);
 
 void cloud_start(void);

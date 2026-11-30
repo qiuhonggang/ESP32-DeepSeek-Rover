@@ -29,7 +29,7 @@
 #define TTS_WS_URL "wss://api.deepseek.com/v1/tools/tts"
 #define MAX_RECORD_BYTES (SAMPLE_RATE * 2 * 12)
 #define JSON_CAPACITY 8192
-#define TTS_MAX_BYTES (24000 * 2 * 25)
+#define TTS_MAX_BYTES (PCM_TTS_INPUT_RATE * 2 * 25)
 #define HTTP_POST_TIMEOUT_MS 7000
 #define ASR_WRITE_TIMEOUT_MS 3000
 #define HTTP_BODY_POLL_MS 250
@@ -37,6 +37,7 @@
 #define HTTP_AUDIO_WRITE_CHUNK 4096
 #define FLASH_STREAM_READ_MS 50
 #define BOUNDARY "ESP32Rover-a77b2f2d16b64050"
+_Static_assert((int)SAMPLE_RATE == (int)PCM_TTS_OUTPUT_RATE, "TTS output must match the I2S sample rate");
 static const char *TAG = "cloud";
 
 typedef enum { JOB_VOICE, JOB_ASR_ONLY, JOB_TEXT_CHAT, JOB_TEXT_TTS, JOB_TEXT_STREAM, JOB_TEXT_INTENT } job_type_t;
@@ -622,7 +623,7 @@ static bool speak_http(const char *reply, uint32_t id)
     if (ok) {
         status("speaking", 200, NULL, NULL);
         uint8_t input[1536];
-        int16_t output[580];
+        int16_t output[(sizeof(input) + 2) / 3];
         pcm_resampler_t resampler = {0};
         failure = "receive or queue PCM";
         int64_t deadline = esp_timer_get_time() + 33000000;
@@ -637,13 +638,13 @@ static bool speak_http(const char *reply, uint32_t id)
             }
             if (!total) atomic_store(&tts_first_ms, elapsed_ms(tts_at));
             total += bytes;
-            size_t samples = pcm_resample_24_to_18(&resampler, input, bytes, output,
+            size_t samples = pcm_resample_24_to_16(&resampler, input, bytes, output,
                                                    sizeof(output) / sizeof(output[0]));
             ok = enqueue_pcm(id, output, samples);
         }
         complete = esp_http_client_is_complete_data_received(post.client);
         ok = ok && current(id) && total >= 6 && !resampler.has_partial && complete;
-        if (ok) ok = enqueue_pcm(id, output, pcm_resampler_finish_18(&resampler, output));
+        if (ok) ok = enqueue_pcm(id, output, pcm_resampler_finish_16(&resampler, output));
     }
     esp_http_client_cleanup(post.client);
     if (ok) {
@@ -833,12 +834,13 @@ static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started,
         }
         status("speaking", 200, NULL, NULL);
     }
+    enum { CHUNK_BYTES = 1024 };
     while (*consumed < available && current(id)) {
         size_t bytes = available - *consumed;
-        if (bytes > 1024) bytes = 1024;
-        int16_t output[390];
+        if (bytes > CHUNK_BYTES) bytes = CHUNK_BYTES;
+        int16_t output[(CHUNK_BYTES + 2) / 3];
         pcm_resampler_t next = *resampler;
-        size_t count = pcm_resample_24_to_18(&next, stream->pcm + *consumed, bytes,
+        size_t count = pcm_resample_24_to_16(&next, stream->pcm + *consumed, bytes,
                                               output, sizeof(output) / sizeof(output[0]));
         if (count && !audio_push_play(id, output, count * sizeof(int16_t))) break;
         *resampler = next;
@@ -1001,9 +1003,9 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         while (esp_timer_get_time() < deadline &&
                tts_stream_pump(stream, id, &started, &consumed, &resampler)) {
             if (atomic_load(&stream->finished) && consumed == atomic_load(&stream->pcm_bytes)) {
-                int16_t tail[2];
+                int16_t tail[PCM_TTS_TAIL_SAMPLES];
                 spoken = consumed >= 6 && !resampler.has_partial &&
-                         enqueue_pcm(id, tail, pcm_resampler_finish_18(&resampler, tail));
+                         enqueue_pcm(id, tail, pcm_resampler_finish_16(&resampler, tail));
                 break;
             }
             vTaskDelay(pdMS_TO_TICKS(15));

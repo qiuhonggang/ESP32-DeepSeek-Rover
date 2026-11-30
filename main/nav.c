@@ -49,6 +49,7 @@ static struct {
     int64_t sound_at, sound_wake_until;
     int approach_speed;
     int remote_session, roam_turns;
+    motion_source_t remote_source;
     action_t roam_turn;
     int readings[3], count;
     bool pose, scanning;
@@ -98,8 +99,9 @@ static void end(const char *message, bool disarm)
 {
     bool unmapped = unmapped_motion();
     if (nav.mode == NAV_REMOTE) {
-        retire_remote(nav.remote_session);
+        if (nav.remote_source == SRC_REMOTE) retire_remote(nav.remote_session);
         nav.remote_session = 0;
+        nav.remote_source = 0;
     }
     if (nav.ticket && nav.pose && (!unmapped || nav.mode == NAV_ROAM)) {
         finish_mapped_motion(motion_status());
@@ -268,31 +270,59 @@ bool nav_roam_for_turn(int speed, uint32_t turn)
     return accepted;
 }
 
+static void begin_remote(motion_source_t source, uint32_t ticket, int session)
+{
+    nav.mode = NAV_REMOTE;
+    nav.remote_source = source;
+    nav.remote_session = session;
+    nav.ticket = ticket;
+    nav.pose = false;
+    nav.message = "remote_moving";
+}
+
+static drive_target_t remote_target(action_t action, int speed)
+{
+    switch (action) {
+        case FORWARD: return (drive_target_t){speed, speed};
+        case BACK: return (drive_target_t){-speed, -speed};
+        case LEFT: return (drive_target_t){-speed, speed};
+        case RIGHT: return (drive_target_t){speed, -speed};
+        default: return (drive_target_t){0};
+    }
+}
+
 bool nav_remote_start(action_t action, int speed, int session)
 {
     if (session <= 0 || action < FORWARD || action > RIGHT || speed < 65 || speed > MOTOR_MAX_PWM) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
     uint32_t ticket = 0;
-    if (map_task_ready && (nav.mode == NAV_IDLE || nav.mode == NAV_REMOTE) &&
-        session != nav.remote_session && !remote_retired(session)) {
-        if (nav.mode == NAV_REMOTE) end("remote_stopped", false);
-        ticket = motion_submit(action, speed, 0, SRC_REMOTE, -1);
-        if (ticket) {
-            nav.mode = NAV_REMOTE;
-            nav.remote_session = session;
-            nav.ticket = ticket;
-            nav.pose = false;
-            nav.message = "remote_moving";
-        }
+    if (map_task_ready && nav.mode == NAV_IDLE && !remote_retired(session)) {
+        ticket = motion_drive(0, remote_target(action, speed), esp_timer_get_time() + DRIVE_WEB_LEASE_US);
+        if (ticket) begin_remote(SRC_REMOTE, ticket, session);
     }
     xSemaphoreGive(lock);
     return ticket != 0;
 }
 
+static bool web_owns_remote(int session)
+{
+    return nav.mode == NAV_REMOTE && nav.remote_source == SRC_REMOTE && nav.remote_session == session;
+}
+
+bool nav_remote_update(action_t action, int speed, int session)
+{
+    if (session <= 0 || action < FORWARD || action > RIGHT || speed < 65 || speed > MOTOR_MAX_PWM) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool active = web_owns_remote(session) &&
+        motion_drive(nav.ticket, remote_target(action, speed), esp_timer_get_time() + DRIVE_WEB_LEASE_US);
+    xSemaphoreGive(lock);
+    return active;
+}
+
 bool nav_remote_keep(int session)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool active = nav.mode == NAV_REMOTE && nav.remote_session == session && motion_renew(nav.ticket);
+    bool active = web_owns_remote(session) && motion_drive_keep(nav.ticket, esp_timer_get_time() + DRIVE_WEB_LEASE_US);
     xSemaphoreGive(lock);
     return active;
 }
@@ -302,7 +332,48 @@ void nav_remote_stop(int session)
     if (session <= 0) return;
     xSemaphoreTake(lock, portMAX_DELAY);
     retire_remote(session);
-    if (nav.mode == NAV_REMOTE && nav.remote_session == session) end("remote_stopped", false);
+    if (web_owns_remote(session)) end("remote_stopped", false);
+    xSemaphoreGive(lock);
+}
+
+static bool gamepad_owns_remote(void)
+{
+    return nav.mode == NAV_REMOTE && nav.remote_source == SRC_GAMEPAD;
+}
+
+uint32_t nav_gamepad_drive(uint32_t ticket, drive_target_t target, int64_t received_at)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool owner = ticket ? gamepad_owns_remote() && nav.ticket == ticket : nav.mode == NAV_IDLE;
+    uint32_t accepted = 0;
+    if (map_task_ready && owner && !network_restarting()) {
+        accepted = motion_drive(ticket, target, received_at + DRIVE_PAD_LEASE_US);
+        if (accepted && !ticket) begin_remote(SRC_GAMEPAD, accepted, 0);
+    }
+    xSemaphoreGive(lock);
+    return accepted;
+}
+
+void nav_gamepad_release(uint32_t ticket)
+{
+    if (!ticket) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (gamepad_owns_remote() && nav.ticket == ticket) end("remote_stopped", false);
+    xSemaphoreGive(lock);
+}
+
+bool nav_gamepad_arm(void)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool armed = nav.mode == NAV_IDLE && !network_restarting() && !motion_status().drive_blocked && motion_arm();
+    xSemaphoreGive(lock);
+    return armed;
+}
+
+void nav_wifi_lost(void)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (!gamepad_owns_remote()) end("locked", true);
     xSemaphoreGive(lock);
 }
 
@@ -817,6 +888,7 @@ cJSON *nav_json(void)
     xSemaphoreTake(lock, portMAX_DELAY);
     rover_map_t snapshot = saved_map;
     const char *mode = MODE_NAMES[nav.mode], *message = nav.message;
+    const char *remote = nav.mode != NAV_REMOTE ? "" : gamepad_owns_remote() ? "gamepad" : "web";
     bool pose = nav.pose;
     cell_pos_t pos = nav.pos, target = nav.target;
     heading_t heading = nav.heading;
@@ -824,6 +896,7 @@ cJSON *nav_json(void)
 
     cJSON_AddStringToObject(json, "mode", mode);
     cJSON_AddStringToObject(json, "message", message);
+    cJSON_AddStringToObject(json, "remote", remote);
     cJSON_AddBoolToObject(json, "pose", pose);
     cJSON_AddNumberToObject(json, "x", pos.x);
     cJSON_AddNumberToObject(json, "y", pos.y);

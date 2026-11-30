@@ -9,6 +9,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_aec.h"
 #include "esp_heap_caps.h"
@@ -42,6 +43,7 @@
 #define REF_HISTORY 4
 #define TEST_TONE_ID UINT32_MAX
 #define WAKE_CUE_ID (UINT32_MAX - 1)
+#define TEST_TONE_SAMPLES (SAMPLE_RATE / 2)
 #define PLAY_DRAIN_US 130000
 #define PLAY_IDLE_US 8000000
 #define ECHO_TAIL_US 250000
@@ -128,8 +130,7 @@ static int16_t mono[MAX_FRAME] __attribute__((aligned(16)));
 static int16_t reference[MAX_FRAME] __attribute__((aligned(16)));
 static int16_t clean[MAX_FRAME] __attribute__((aligned(16)));
 static int16_t outgoing[MAX_FRAME];
-static pcm_highpass_t speaker_filter;
-static int speaker_gain_q8;
+static speaker_output_t speaker_output;
 
 const char *direction_name(direction_t direction)
 {
@@ -354,6 +355,8 @@ bool audio_test_tone(void)
 
 void audio_set_volume(int value)
 {
+    if (value < 0) value = 0;
+    if (value > 75) value = 75;
     atomic_store(&volume, value);
 }
 
@@ -497,9 +500,9 @@ static uint32_t fill_output(int64_t now)
     uint32_t completed = TEST_TONE_ID;
     bool drained = false;
     unsigned tone = 0;
-    bool tone_active = false;
+    size_t samples = 0;
+    bool starts = false, ends = false, tone_active = false;
     uint32_t first_pcm = 0;
-    memset(outgoing, 0, frame * sizeof(int16_t));
     taskENTER_CRITICAL(&state_lock);
     // A voice check temporarily outputs silence and keeps the queued PCM intact.
     if (play.active && (!play.paused_id || play.id != play.paused_id)) {
@@ -510,21 +513,27 @@ static uint32_t fill_output(int64_t now)
         }
         size_t target = play.started ? PLAY_REFILL_SAMPLES : play.start_samples;
         if (play.ended || play.length >= target) play.buffering = false;
-        if (play.id == TEST_TONE_ID && play.tone_sample < 8000) {
+        if (play.id == TEST_TONE_ID && play.tone_sample < TEST_TONE_SAMPLES) {
             tone_active = true;
             tone = play.tone_sample;
-            play.tone_sample += frame;
+            samples = TEST_TONE_SAMPLES - tone;
+            if (samples > (size_t)frame) samples = frame;
+            play.tone_sample += samples;
+            starts = !play.started;
+            ends = play.tone_sample == TEST_TONE_SAMPLES;
             play.drain_after = now + PLAY_DRAIN_US;
             play.started = true;
         } else if (play.length && !play.buffering) {
-            size_t count = play.length < frame ? play.length : frame;
+            samples = play.length < (size_t)frame ? play.length : (size_t)frame;
             size_t first = PLAY_CAPACITY - play.read;
-            if (first > count) first = count;
+            if (first > samples) first = samples;
             const uint8_t *pcm = play.clip ? play.clip : (const uint8_t *)play_pcm;
             memcpy(outgoing, pcm + play.read * sizeof(int16_t), first * sizeof(int16_t));
-            if (count > first) memcpy(outgoing + first, pcm, (count - first) * sizeof(int16_t));
-            play.length -= count;
-            play.read = (play.read + count) % PLAY_CAPACITY;
+            if (samples > first) memcpy(outgoing + first, pcm, (samples - first) * sizeof(int16_t));
+            play.length -= samples;
+            play.read = (play.read + samples) % PLAY_CAPACITY;
+            starts = !play.started;
+            ends = play.ended && !play.length;
             play.drain_after = now + PLAY_DRAIN_US;
             if (!play.started && play.id != WAKE_CUE_ID) first_pcm = rendered_turn_id = play.id;
             play.started = true;
@@ -548,20 +557,14 @@ static uint32_t fill_output(int64_t now)
     if (completed != TEST_TONE_ID && completed != WAKE_CUE_ID) {
         send_event(drained ? UP_PLAY_DONE : UP_PLAY_ABORT, completed, DIR_UNKNOWN);
     }
-    int target_gain_q8 = atomic_load(&volume) * 256;
-    for (int i = 0; i < frame; ++i) {
-        if (tone_active && tone + i < 8000) {
+    if (tone_active) {
+        for (size_t i = 0; i < samples; ++i) {
             unsigned phase = (tone + i) % 32;
             int triangle = phase < 16 ? (int)phase : 32 - (int)phase;
             outgoing[i] = (int16_t)((triangle - 8) * 560);
         }
-        int step = target_gain_q8 - speaker_gain_q8;
-        if (step > 200) step = 200;
-        if (step < -200) step = -200;
-        speaker_gain_q8 += step;
-        int32_t sample = pcm_highpass(&speaker_filter, outgoing[i]) * speaker_gain_q8 / 25600;
-        i2s_tx[i * 2] = i2s_tx[i * 2 + 1] = sample * 65536;
     }
+    pcm_speaker_render(&speaker_output, outgoing, samples, frame, starts, ends, audio_volume(), i2s_tx);
     return first_pcm;
 }
 
@@ -837,6 +840,7 @@ static void audio_io_fault(bool output, uint32_t capture)
 static void speaker_task(void *unused)
 {
     (void)unused;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     while (true) {
         size_t bytes = 0;
         uint32_t first_pcm = fill_output(esp_timer_get_time());
@@ -855,6 +859,7 @@ static void speaker_task(void *unused)
 static void audio_task(void *unused)
 {
     (void)unused;
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     unsigned ring = 0, ring_size = 0, seen_reset = 0;
     int quiet_ms = 0, capture_ms = 0, speech_ms = 0, capture_peak = 0;
     dialog_voice_t driving_voice = {0};
@@ -1352,8 +1357,24 @@ static void audio_task(void *unused)
     }
 }
 
+void audio_prepare_pins(void)
+{
+    // Hold the amplifier input and the shared clocks low until I2S owns them.
+    gpio_set_level(PIN_SPEAKER, 0);
+    gpio_set_level(PIN_BCLK, 0);
+    gpio_set_level(PIN_WS, 0);
+    const gpio_config_t pins = {
+        .pin_bit_mask = (1ULL << PIN_SPEAKER) | (1ULL << PIN_BCLK) | (1ULL << PIN_WS),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+    };
+    ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_config(&pins));
+}
+
 bool audio_start(void)
 {
+    TaskHandle_t capture_task = NULL, playback_task = NULL;
+    bool tx_enabled = false;
     audio_set_volume(robot_config.volume);
     aec_config_t echo = {
         .mic_num = 1, .ref_num = 1, .out_num = 1, .filter_length = 4, .sample_rate = SAMPLE_RATE,
@@ -1375,12 +1396,7 @@ bool audio_start(void)
     play_pcm = heap_caps_malloc(PLAY_CAPACITY * sizeof(*play_pcm), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     preroll = heap_caps_malloc(preroll_capacity * frame * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     preroll_observations = calloc(preroll_capacity, sizeof(*preroll_observations));
-    if (!play_pcm || !preroll || !preroll_observations) {
-        free(play_pcm);
-        free(preroll);
-        free(preroll_observations);
-        return false;
-    }
+    if (!play_pcm || !preroll || !preroll_observations) goto failed;
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     // Stereo 32-bit samples take 8 bytes. A 512-sample AEC block does
     // not fit a 4092-byte descriptor, so use two equal 256-sample buffers.
@@ -1388,7 +1404,7 @@ bool audio_start(void)
     chan.dma_desc_num = split_dma_block ? 6 : 3;
     chan.dma_frame_num = split_dma_block ? frame / 2 : frame;
     chan.auto_clear_after_cb = true;
-    if (i2s_new_channel(&chan, &tx, &rx) != ESP_OK) return false;
+    if (i2s_new_channel(&chan, &tx, &rx) != ESP_OK) goto failed;
     i2s_std_config_t config = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(SAMPLE_RATE),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO),
@@ -1399,8 +1415,15 @@ bool audio_start(void)
     i2s_event_callbacks_t callbacks = {.on_sent = tx_complete, .on_send_q_ovf = tx_queue_overflow};
     if (i2s_channel_init_std_mode(tx, &config) != ESP_OK ||
         i2s_channel_init_std_mode(rx, &config) != ESP_OK ||
-        i2s_channel_register_event_callback(tx, &callbacks, NULL) != ESP_OK ||
-        i2s_channel_enable(tx) != ESP_OK || i2s_channel_enable(rx) != ESP_OK) return false;
+        i2s_channel_register_event_callback(tx, &callbacks, NULL) != ESP_OK) goto failed;
+
+    // The speaker task has not started, so i2s_tx is still zero-initialized.
+    size_t descriptor_bytes = chan.dma_frame_num * 2 * sizeof(*i2s_tx);
+    for (unsigned i = 0; i < chan.dma_desc_num; ++i) {
+        size_t loaded = 0;
+        if (i2s_channel_preload_data(tx, i2s_tx, descriptor_bytes, &loaded) != ESP_OK ||
+            loaded != descriptor_bytes) goto failed;
+    }
 
     // Allocate the mandatory I2S DMA buffers before optional enhancement.
     setup_mic_array(models);
@@ -1408,13 +1431,6 @@ bool audio_start(void)
     if (array_data) {
         unseparated_preroll = heap_caps_malloc(preroll_capacity * frame * sizeof(int16_t), MALLOC_CAP_SPIRAM);
     }
-    atomic_store(&local_commands_available, commands_ready);
-    taskENTER_CRITICAL(&state_lock);
-    telemetry.local_commands_ready = commands_ready;
-    telemetry.aec = aec != NULL;
-    telemetry.wake_ready = raw_wake.data != NULL;
-    taskEXIT_CRITICAL(&state_lock);
-    TaskHandle_t capture_task = NULL;
     BaseType_t task_result = xTaskCreatePinnedToCore(audio_task, "audio", 7168, NULL, 6, &capture_task, 1);
     if (task_result != pdPASS && array_data) {
         ESP_LOGW("audio", "Retaining wake and recording without array enhancement: audio stack allocation failed");
@@ -1423,23 +1439,36 @@ bool audio_start(void)
     }
     // Filling TX DMA has a tighter deadline than the WakeNet or MultiNet
     // inference on the capture path. Let the writer preempt the recognizers.
-    if (task_result == pdPASS &&
-        xTaskCreatePinnedToCore(speaker_task, "audio_tx", 4096, NULL, 7, NULL, 1) != pdPASS) {
-        vTaskDelete(capture_task);
-        task_result = pdFAIL;
-    }
-    if (task_result != pdPASS) {
-        taskENTER_CRITICAL(&state_lock);
-        atomic_store(&local_commands_available, false);
-        telemetry.local_commands_ready = false;
-        initialized = false;
-        taskEXIT_CRITICAL(&state_lock);
-        return false;
-    }
+    if (task_result != pdPASS ||
+        xTaskCreatePinnedToCore(speaker_task, "audio_tx", 4096, NULL, 7, &playback_task, 1) != pdPASS) goto failed;
+    // Start the clocks only when both tasks are ready to service DMA.
+    if (i2s_channel_enable(tx) != ESP_OK) goto failed;
+    tx_enabled = true;
+    if (i2s_channel_enable(rx) != ESP_OK) goto failed;
+
+    atomic_store(&local_commands_available, commands_ready);
     taskENTER_CRITICAL(&state_lock);
+    telemetry.local_commands_ready = commands_ready;
+    telemetry.aec = aec != NULL;
+    telemetry.wake_ready = raw_wake.data != NULL;
     initialized = true;
     taskEXIT_CRITICAL(&state_lock);
+    xTaskNotifyGive(playback_task);
+    xTaskNotifyGive(capture_task);
     ESP_LOGI("audio", "Dual INMP441, %d-sample frames, %lu-sample DMA, AEC %s",
              frame, (unsigned long)chan.dma_frame_num, aec ? "ready" : "unavailable");
     return true;
+
+failed:
+    if (tx_enabled) i2s_channel_disable(tx);
+    if (playback_task) vTaskDelete(playback_task);
+    if (capture_task) vTaskDelete(capture_task);
+    if (rx) i2s_del_channel(rx);
+    if (tx) i2s_del_channel(tx);
+    audio_prepare_pins();
+    disable_mic_array();
+    free(play_pcm);
+    free(preroll);
+    free(preroll_observations);
+    return false;
 }

@@ -39,12 +39,67 @@ size_t pcm_decimate_by_two(const int16_t *input, size_t samples, int16_t *output
     return samples / 2;
 }
 
-// Keep partial samples and intervals across network reads. The 4:3 ratio
-// gives 18 kHz worth of samples to a 16 kHz speaker for slower speech.
-size_t pcm_resample_24_to_18(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
+enum { FILTER_RADIUS = PCM_TTS_HISTORY_SAMPLES / 2 };
+
+// Symmetric halves of a 97-tap, 48 kHz Kaiser-windowed sinc (7 kHz cutoff,
+// beta 5.65326). The integer and half-sample phases each sum to 32768 in Q15.
+static const int16_t integer_phase[] = {
+    0, -16, 13, 28, -50, -21, 107, -36, -157, 162, 144, -345, 0,
+    520, -328, -565, 843, 309, -1478, 483, 2103, -2362, -2562, 10032, 19120,
+};
+static const int16_t half_sample_phase[] = {
+    -10, -8, 33, -6, -63, 56, 75, -147, -27, 255, -123, -315,
+    386, 228, -718, 115, 995, -807, -1008, 1956, 368, -4024, 2635, 16538,
+};
+
+static size_t resampled_count(size_t samples)
+{
+    return samples - samples / 3;
+}
+
+static size_t available_count(size_t samples)
+{
+    return samples > FILTER_RADIUS ? resampled_count(samples - FILTER_RADIUS) : 0;
+}
+
+static int16_t filter_sample(const pcm_resampler_t *state, unsigned phase)
+{
+    // Mirroring the ring makes both convolution windows contiguous.
+    const int16_t *samples = state->history + state->write + phase;
+    const int16_t *coefficients = phase ? half_sample_phase : integer_phase;
+    int32_t sum = phase ? 0 : (int32_t)samples[FILTER_RADIUS] * coefficients[FILTER_RADIUS];
+    unsigned right = 2 * FILTER_RADIUS - phase;
+    // The sum of absolute tap weights is below 65500 for both phases.
+    for (unsigned left = 0; left < FILTER_RADIUS; ++left, --right) {
+        sum += ((int32_t)samples[left] + samples[right]) * coefficients[left];
+    }
+    int32_t sample = (sum + (sum < 0 ? -16384 : 16384)) / 32768;
+    if (sample < INT16_MIN) return INT16_MIN;
+    if (sample > INT16_MAX) return INT16_MAX;
+    return (int16_t)sample;
+}
+
+static size_t resampler_push(pcm_resampler_t *state, int16_t sample, int16_t *out)
+{
+    unsigned write = state->write;
+    state->history[write] = state->history[write + PCM_TTS_HISTORY_SAMPLES] = sample;
+    state->write = write + 1 == PCM_TTS_HISTORY_SAMPLES ? 0 : write + 1;
+    size_t index = state->input_samples++;
+    if (index < FILTER_RADIUS) return 0;
+
+    // Produce samples at input positions 0, 1.5, 3, 4.5, and so on.
+    unsigned phase = (index - FILTER_RADIUS) % 3;
+    if (phase == 2) return 0;
+    *out = filter_sample(state, phase);
+    return 1;
+}
+
+size_t pcm_resample_24_to_16(pcm_resampler_t *state, const uint8_t *in, size_t bytes,
                              int16_t *out, size_t capacity)
 {
-    if (capacity < ((state->count + (bytes + state->has_partial) / 2) / 4) * 3) return 0;
+    size_t input_samples = bytes / 2 + (bytes % 2 && state->has_partial);
+    size_t needed = available_count(state->input_samples + input_samples) - available_count(state->input_samples);
+    if (capacity < needed) return 0;
     size_t written = 0;
     for (size_t i = 0; i < bytes; ++i) {
         if (!state->has_partial) {
@@ -52,27 +107,21 @@ size_t pcm_resample_24_to_18(pcm_resampler_t *state, const uint8_t *in, size_t b
             state->has_partial = 1;
             continue;
         }
-        state->group[state->count++] = (int16_t)((uint16_t)state->partial | ((uint16_t)in[i] << 8));
+        int16_t sample = (int16_t)((uint16_t)state->partial | ((uint16_t)in[i] << 8));
         state->has_partial = 0;
-        if (state->count == 4) {
-            const int16_t *sample = state->group;
-            out[written++] = (3 * (int32_t)sample[0] + sample[1]) / 4;
-            out[written++] = ((int32_t)sample[1] + sample[2]) / 2;
-            out[written++] = (sample[2] + 3 * (int32_t)sample[3]) / 4;
-            state->count = 0;
-        }
+        written += resampler_push(state, sample, out + written);
     }
     return written;
 }
 
-size_t pcm_resampler_finish_18(pcm_resampler_t *state, int16_t out[2])
+size_t pcm_resampler_finish_16(pcm_resampler_t *state, int16_t out[PCM_TTS_TAIL_SAMPLES])
 {
-    if (!state->count) return 0;
-    out[0] = state->count == 1 ? state->group[0] :
-        (3 * (int32_t)state->group[0] + state->group[1]) / 4;
-    if (state->count == 3) out[1] = ((int32_t)state->group[1] + state->group[2]) / 2;
-    size_t written = state->count == 3 ? 2 : 1;
-    state->count = 0;
-    state->has_partial = 0;
+    if (!state->input_samples || state->has_partial) return 0;
+    size_t written = 0;
+    // Zero-pad only the lookahead. Total output still matches the input duration.
+    for (unsigned i = 0; i < FILTER_RADIUS; ++i) {
+        written += resampler_push(state, 0, out + written);
+    }
+    *state = (pcm_resampler_t){0};
     return written;
 }

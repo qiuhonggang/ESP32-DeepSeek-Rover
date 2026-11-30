@@ -178,9 +178,11 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <h3>遥控与自由探索</h3>
         <div class="row">
           <button id="open_remote" type="button" aria-haspopup="dialog" aria-controls="remote">遥控器</button>
+          <button data-command="gamepad_pair" disabled>配对 Switch 2 Pro</button>
           <button data-command="roam" disabled>开始自由探索</button>
           <button data-command="stop" class="danger">停车</button>
         </div>
+        <p id="gamepad_status" class="small" role="status">正在启动手柄蓝牙</p>
       </div>
       <div class="test-group">
         <h3>点动参数</h3>
@@ -356,8 +358,12 @@ const wheels = ['左前','右前','左后','右后'];
 const actions = {move_forward:'前进',move_backward:'后退',turn_left:'左转',turn_right:'右转',happy_wiggle:'摇摆'};
 const intents = {...actions, forward_until_blocked:'持续前进', roam:'自由探索', stop:'停车',
   approach:'过来', face_sound:'听声转向', explore:'扫描建图', navigate:'地点导航', mark:'标记地点', remember:'记住偏好', wake:'重新唤醒'};
-const motorStops = {echo:'地图导航需要测得距离',echo_range:'回波信号异常',stale:'测距采样过期',obstacle:'前方避障保护',lock:'电机锁定',stop:'停车指令',pwm:'PWM 输出故障',lease:'控制续期结束'};
+const motorStops = {echo:'当前动作需要有效测距',echo_range:'回波信号异常',stale:'测距采样过期',obstacle:'前方避障保护',lock:'电机锁定',stop:'停车指令',pwm:'PWM 输出故障',lease:'控制续期结束'};
 const motorResults = {idle:'空闲',running:'执行中',done:'脉冲已发完',aborted:'已中断'};
+const gamepadLabels = {starting:'正在启动手柄蓝牙',unpaired:'手柄未配对',
+  pairing:'配对窗口已打开，请长按手柄顶部 SYNC 键',
+  waiting:'等待已配对的手柄连接',connected:'手柄已连接 · 按住 ZR 行驶 · B 急停',
+  unavailable:'手柄蓝牙不可用'};
 const colors = {'.':'#5f8e80','#':'#c57d7e','?':'#1c373b'};
 const directions = {left:'左侧',right:'右侧',center:'中线附近'};
 const paces = {slow:'慢',normal:'正常',fast:'快'};
@@ -459,10 +465,11 @@ async function request(path, body, keepalive = false) {
     if (result.status === 401) throw new Error('控制台口令不正确。');
     if (!result.ok) {
       if (path === '/api/config') throw new Error('保存失败，请检查各项参数。');
-      if (body?.cmd === 'remote_start') {
+      if (body?.cmd === 'gamepad_pair') throw new Error('无法打开配对窗口，请检查小车和手柄状态。');
+      if (body?.cmd === 'remote_start' || body?.cmd === 'remote_update') {
         const reason = await result.text();
         throw new Error(({remote_locked:'电机已锁定，请先启用。',
-          remote_blocked:'前方触发近障保护，可以后退。',
+          remote_blocked:'前方有障碍或测距异常，可以后退。',
           remote_unavailable:'遥控暂不可用，请检查当前模式和 PWM。'})[reason] || '遥控请求未执行。');
       }
       if (voiceCommands.has(body?.cmd)) throw new Error('语音测试未启动，请检查音频和云端状态。');
@@ -504,6 +511,7 @@ function renderMotor(s) {
   show('motion', s.armed ? (s.moving ? '运行中 · ' + (actions[s.action] || s.action) : '已启用') : '已锁定');
   show('remote_state', motor.output_fault ? '电机输出异常' : !s.armed ? '电机已锁定' :
     remoteHold ? (actions[remoteHold.button.dataset.remote] || '遥控中') :
+    s.nav.remote === 'gamepad' ? 'Switch 2 Pro 手柄控制中' :
     s.nav.mode === 'idle' && motor.braking ? '正在刹车，可以换向' :
     navLabels[s.nav.message] || s.nav.message);
   if (motor.output_fault) {
@@ -524,13 +532,16 @@ function renderMotor(s) {
   buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.blocked);
   buttons('[data-drive],[data-cal]', !available);
   const remoteAvailable = s.armed && !motor.output_fault &&
-    (s.nav.mode === 'remote' || (s.nav.mode === 'idle' && motor.result !== 'running'));
+    ((s.nav.mode === 'remote' && s.nav.remote === 'web') ||
+     (s.nav.mode === 'idle' && motor.result !== 'running'));
   document.querySelectorAll('[data-remote]').forEach(button => {
     const reverse = button.dataset.remote === 'move_backward';
     button.disabled = remoteHold?.button !== button &&
-      (!remoteAvailable || (!reverse && s.blocked));
+      (!remoteAvailable || (!reverse && s.drive_blocked));
   });
   buttons('[data-command=roam]', !available);
+  show('gamepad_status', gamepadLabels[s.gamepad] || gamepadLabels.unavailable);
+  buttons('[data-command=gamepad_pair]', !['unpaired','pairing','waiting'].includes(s.gamepad));
   if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward]),[data-cal]', true);
   if (!s.valid) buttons('[data-cal=move_forward]', true);
 }
@@ -681,9 +692,10 @@ async function refresh() {
   catch {
     show('debug_link', '连接中断');
     show('sonar_gate', '设备失联 · 读数暂停');
+    show('gamepad_status', '网页连接中断，手柄状态暂停更新');
     byId('test_direction').dataset.motorAvailable = 'false';
     endRemote();
-    buttons('[data-drive],[data-cal],[data-remote],[data-command=roam],[data-command=arm],[data-command=wheel_test]', true);
+    buttons('[data-drive],[data-cal],[data-remote],[data-command=roam],[data-command=arm],[data-command=wheel_test],[data-command=gamepad_pair]', true);
     buttons(cloudTests + ',[data-command=listen],[data-command=tone],[data-command=wake_feedback]', true);
     byId('live_volume').disabled = true;
   }
@@ -737,19 +749,24 @@ async function control(data, message = '已发送。') {
 function stopRemoteSession(session) {
   return request('/api/control', {cmd:'remote_stop',session}, true).catch(() => {});
 }
-function endRemote() {
+function clearRemoteHold() {
   const hold = remoteHold;
   if (!hold) return;
   remoteHold = null;
   clearTimeout(hold.timer);
   hold.button.setAttribute('aria-pressed', 'false');
-  if (hold.sent) void stopRemoteSession(hold.session);
+  return hold.link;
+}
+function endRemote() {
+  const link = clearRemoteHold();
+  if (!link) return;
+  if (link.sent) void stopRemoteSession(link.session);
   show('remote_state', '已松手，正在停车');
 }
 async function renewRemote(hold) {
   if (remoteHold !== hold) return;
   try {
-    await request('/api/control', {cmd:'remote_keep',session:hold.session});
+    await request('/api/control', {cmd:'remote_keep',session:hold.link.session});
     if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
   } catch {
     if (remoteHold === hold) {
@@ -762,23 +779,26 @@ function beginRemote(button, input) {
   const pwm = byId('remote_pwm');
   if (!remoteDialog.open || !online || document.hidden || button.disabled ||
       (remoteHold?.input === input && remoteHold.button === button) || !pwm.reportValidity()) return;
-  endRemote();
+  const link = clearRemoteHold() || {
+    session:(crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1,
+    sent:false, started:false
+  };
   byId('remote_error').hidden = true;
-  const session = (crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1;
-  const hold = {button,input,session,timer:0,sent:false};
+  const hold = {button,input,link,timer:0};
   const speed = Number(pwm.value);
   remoteHold = hold;
   button.setAttribute('aria-pressed', 'true');
   show('remote_state', actions[button.dataset.remote] || '遥控中');
-  // Keep START requests ordered. STOP is independent, so a released control
-  // can cancel even when its START is still in flight.
+  // A new direction updates the current press. Release can cancel a pending start.
   remoteStarts = remoteStarts.then(async () => {
     if (remoteHold !== hold) return;
-    hold.sent = true;
+    link.sent = true;
     try {
-      await request('/api/control', {cmd:'remote_start',action:button.dataset.remote,speed,session});
+      const cmd = link.started ? 'remote_update' : 'remote_start';
+      await request('/api/control', {cmd,action:button.dataset.remote,speed,session:link.session});
+      link.started = true;
       if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
-      else void stopRemoteSession(session);
+      else if (remoteHold?.link !== link) void stopRemoteSession(link.session);
     } catch (error) {
       if (remoteHold === hold) {
         endRemote();

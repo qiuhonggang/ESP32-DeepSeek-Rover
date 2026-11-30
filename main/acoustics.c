@@ -1,5 +1,6 @@
 #include "robot.h"
 #include <math.h>
+#include <string.h>
 
 int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input)
 {
@@ -10,6 +11,51 @@ int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input)
     if (sample > INT16_MAX) return INT16_MAX;
     if (sample < INT16_MIN) return INT16_MIN;
     return (int16_t)sample;
+}
+
+static void speaker_release(speaker_output_t *state)
+{
+    if (!state->attack) return;
+    state->tail = state->last;
+    state->release = state->tail ? SPEAKER_FADE_SAMPLES : 0;
+    state->attack = 0;
+    state->filter = (pcm_highpass_t){0};
+}
+
+static int speaker_tail(speaker_output_t *state)
+{
+    if (!state->release) return 0;
+    return state->tail * (int)--state->release / SPEAKER_FADE_SAMPLES;
+}
+
+void pcm_speaker_render(speaker_output_t *state, const int16_t *pcm, size_t samples,
+                        size_t frames, bool starts, bool ends, int volume, int32_t *stereo)
+{
+    if (starts) speaker_release(state);
+    int target_gain_q8 = volume * 256;
+    size_t i = 0;
+    for (; i < samples; ++i) {
+        int step = target_gain_q8 - state->gain_q8;
+        if (step > 200) step = 200;
+        if (step < -200) step = -200;
+        state->gain_q8 += step;
+        unsigned fade = state->attack < SPEAKER_FADE_SAMPLES ? state->attack++ : SPEAKER_FADE_SAMPLES;
+        size_t remaining = samples - i - 1;
+        if (ends && remaining < fade) fade = remaining;
+        int sample = pcm_highpass(&state->filter, pcm[i]) * state->gain_q8 / 25600;
+        state->last = sample * (int)fade / SPEAKER_FADE_SAMPLES + speaker_tail(state);
+        stereo[2 * i] = stereo[2 * i + 1] = state->last * 65536;
+    }
+    if (i == frames) return;
+
+    // Pause, underrun or manual stop can arrive after the previous block was sent.
+    speaker_release(state);
+    for (; i < frames && state->release; ++i) {
+        state->last = speaker_tail(state);
+        stereo[2 * i] = stereo[2 * i + 1] = state->last * 65536;
+    }
+    memset(stereo + 2 * i, 0, 2 * (frames - i) * sizeof(*stereo));
+    state->gain_q8 = target_gain_q8;
 }
 
 int pcm_rms(const int16_t *pcm, size_t count)

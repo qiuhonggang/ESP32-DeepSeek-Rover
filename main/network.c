@@ -2,6 +2,7 @@
 #include "cloud.h"
 #include "harness.h"
 #include "nav.h"
+#include "gamepad.h"
 #include <ctype.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -163,6 +164,7 @@ bool network_change_volume(int amount, bool relative, int *applied)
 }
 
 bool network_wifi_up(void) { return atomic_load(&wifi_up); }
+bool network_restarting(void) { return atomic_load(&rebooting); }
 static bool clock_ready(void) { return time(NULL) > 1700000000; }
 
 bool network_ready(void)
@@ -256,7 +258,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t event, void *da
     if (base == WIFI_EVENT && (event == WIFI_EVENT_STA_DISCONNECTED || event == WIFI_EVENT_STA_STOP)) {
         sta_link = false;
         if (atomic_exchange(&wifi_up, false)) {
-            nav_stop(true);
+            nav_wifi_lost();
             audio_network_lost();
         }
         xEventGroupSetBits(wifi_events, event == WIFI_EVENT_STA_STOP ? STA_STOPPED : STA_FAILED);
@@ -374,6 +376,8 @@ static esp_err_t get_status(httpd_req_t *req)
         cJSON_AddBoolToObject(json, "valid", chassis.valid);
         cJSON_AddStringToObject(json, "sonar_state", sonar_state_name(chassis.sonar));
         cJSON_AddBoolToObject(json, "blocked", chassis.blocked);
+        cJSON_AddBoolToObject(json, "drive_blocked", chassis.drive_blocked);
+        cJSON_AddStringToObject(json, "gamepad", gamepad_status());
         cJSON_AddNumberToObject(json, "cm", chassis.cm);
         cJSON_AddStringToObject(json, "action", action_name(chassis.action));
         cJSON_AddNumberToObject(json, "measurement", chassis.measurement);
@@ -634,14 +638,15 @@ static bool control(const cJSON *json)
     const char *cmd = get_text(json, "cmd");
     if (!cmd) return false;
     if (!strcmp(cmd, "emergency")) {
-        audio_interrupt();
         nav_stop(true);
+        audio_interrupt();
         return true;
     }
     if (atomic_load(&rebooting)) return false;
+    if (!strcmp(cmd, "gamepad_pair")) return gamepad_open_pairing();
     if (!strcmp(cmd, "stop")) {
-        audio_interrupt();
         nav_stop(false);
+        audio_interrupt();
         return true;
     }
     if (!strcmp(cmd, "arm")) return motion_arm();
@@ -649,6 +654,10 @@ static bool control(const cJSON *json)
     if (!strcmp(cmd, "remote_start")) {
         return nav_remote_start(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
                                 get_int(json, "session", 0));
+    }
+    if (!strcmp(cmd, "remote_update")) {
+        return nav_remote_update(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
+                                 get_int(json, "session", 0));
     }
     if (!strcmp(cmd, "remote_keep")) return nav_remote_keep(get_int(json, "session", 0));
     if (!strcmp(cmd, "remote_stop")) {
@@ -692,11 +701,11 @@ static esp_err_t post_control(httpd_req_t *req)
     bool accepted = control(json);
     const char *cmd = get_text(json, "cmd");
     const char *reason = "Action refused";
-    if (!accepted && cmd && !strcmp(cmd, "remote_start")) {
+    if (!accepted && cmd && (!strcmp(cmd, "remote_start") || !strcmp(cmd, "remote_update"))) {
         motion_status_t chassis = motion_status();
         action_t action = action_from_name(get_text(json, "action"));
         reason = !chassis.armed ? "remote_locked" :
-                 chassis.blocked && action != BACK ? "remote_blocked" : "remote_unavailable";
+                 chassis.drive_blocked && action != BACK ? "remote_blocked" : "remote_unavailable";
     }
     cJSON_Delete(json);
     if (!accepted) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, reason);

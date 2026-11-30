@@ -1,11 +1,14 @@
 #include "audio_wire.h"
 #include "barge_in.h"
 #include "dialog_window.h"
+#include "gamepad_input.h"
 #include "grid.h"
 #include "intent.h"
 #include "tts_text.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void test_grid(void)
@@ -272,6 +275,43 @@ static void test_microphone_filter(void)
     puts("PASS microphone high-pass and bounded weak signal gain");
 }
 
+static void test_speaker_output(void)
+{
+    enum { FRAMES = SPEAKER_FADE_SAMPLES * 3, SHORT_GAP = SPEAKER_FADE_SAMPLES / 4 };
+    speaker_output_t speaker = {0};
+    int16_t pcm[FRAMES];
+    int32_t stereo[2 * FRAMES];
+    for (int i = 0; i < FRAMES; ++i) pcm[i] = i % 8 < 4 ? 18000 : -18000;
+
+    memset(stereo, 0xff, sizeof(stereo));
+    pcm_speaker_render(&speaker, NULL, 0, FRAMES, false, false, 28, stereo);
+    for (int i = 0; i < 2 * FRAMES; ++i) assert(stereo[i] == 0);
+
+    pcm_speaker_render(&speaker, pcm, FRAMES, FRAMES, true, false, 28, stereo);
+    assert(stereo[0] == 0 && abs(stereo[2]) < abs(stereo[2 * SPEAKER_FADE_SAMPLES]));
+    for (int i = 0; i < FRAMES; ++i) assert(stereo[2 * i] == stereo[2 * i + 1]);
+    int32_t last = stereo[2 * FRAMES - 1];
+    assert(last);
+
+    pcm_speaker_render(&speaker, NULL, 0, SHORT_GAP, false, false, 28, stereo);
+    assert(stereo[0] && abs(stereo[0]) < abs(last));
+    last = stereo[2 * SHORT_GAP - 1];
+    pcm_speaker_render(&speaker, pcm, FRAMES, FRAMES, false, false, 28, stereo);
+    assert((stereo[0] < 0) == (last < 0) && abs(stereo[0]) < abs(last));
+    pcm_speaker_render(&speaker, NULL, 0, FRAMES, false, false, 28, stereo);
+    for (int i = 1; i < FRAMES; ++i) assert(abs(stereo[2 * i]) <= abs(stereo[2 * (i - 1)]));
+    for (int i = 2 * (SPEAKER_FADE_SAMPLES - 1); i < 2 * FRAMES; ++i) assert(stereo[i] == 0);
+
+    pcm_speaker_render(&speaker, pcm, FRAMES, FRAMES, true, true, 75, stereo);
+    assert(stereo[0] == 0 && stereo[2 * FRAMES - 1] == 0);
+    pcm_speaker_render(&speaker, pcm, FRAMES - 8, FRAMES, true, true, 75, stereo);
+    for (int i = 2 * (FRAMES - 9); i < 2 * FRAMES; ++i) assert(stereo[i] == 0);
+    pcm_speaker_render(&speaker, NULL, 0, FRAMES, false, false, 0, stereo);
+    pcm_speaker_render(&speaker, pcm, FRAMES, FRAMES, true, false, 0, stereo);
+    for (int i = 0; i < 2 * FRAMES; ++i) assert(stereo[i] == 0);
+    puts("PASS speaker startup silence, fade-in, end fade, pause recovery and zero volume");
+}
+
 static void test_speech_focus(void)
 {
     const speech_observation_t heard[] = {
@@ -309,28 +349,82 @@ static void test_audio(void)
     pcm_wav_header(wav, sizeof(half), 8000);
     assert(wav[24] == 0x40 && wav[25] == 0x1f && wav[40] == sizeof(half));
 
-    const uint8_t pcm[] = {0, 0, 0xb8, 0x0b, 0x70, 0x17, 0x20, 0xd1, 0, 0, 0, 0};
-    int16_t continuous[8] = {0}, fragmented[8] = {0};
     assert(pcm_wake_trim(64000, 768, 16000) == 512u * 32);
     assert(pcm_wake_trim(24000, 768, 16000) == 0);
     assert(pcm_wake_trim(64000, 0, 16000) == 0);
     puts("PASS mono WAV, anti-aliasing downsample and wake trim");
 
-    pcm_resampler_t all = {0}, stream = {0};
-    size_t slow_count = pcm_resample_24_to_18(&all, pcm, sizeof(pcm), continuous, 8);
-    assert(slow_count == 3);
-    assert(continuous[0] == 750 && continuous[1] == 4500 && continuous[2] == -7500);
-    slow_count += pcm_resampler_finish_18(&all, continuous + slow_count);
-    size_t count = 0;
-    for (size_t offset = 0; offset < sizeof(pcm); ++offset) {
-        count += pcm_resample_24_to_18(&stream, pcm + offset, 1, fragmented + count, 8 - count);
+}
+
+static void test_tts_resampler_stream(void)
+{
+    uint8_t pcm[160];
+    int16_t continuous[80], fragmented[80];
+    for (size_t i = 0; i < sizeof(pcm); ++i) pcm[i] = (uint8_t)(i * 71 + 43);
+    for (size_t samples = 0; samples <= sizeof(pcm) / 2; ++samples) {
+        pcm_resampler_t all = {0}, stream = {0};
+        size_t bytes = samples * 2;
+        size_t total = pcm_resample_24_to_16(&all, pcm, bytes, continuous, 80);
+        total += pcm_resampler_finish_16(&all, continuous + total);
+        size_t count = 0;
+        for (size_t offset = 0; offset < bytes; ++offset) {
+            count += pcm_resample_24_to_16(&stream, pcm + offset, 1, fragmented + count, 80 - count);
+        }
+        count += pcm_resampler_finish_16(&stream, fragmented + count);
+        assert(!all.input_samples && !stream.input_samples);
+        assert(total == samples - samples / 3 && total == count);
+        assert(!memcmp(continuous, fragmented, count * sizeof(*continuous)));
     }
-    count += pcm_resampler_finish_18(&stream, fragmented + count);
-    assert(count == 4 && count == slow_count && !memcmp(continuous, fragmented, count * 2));
-    uint8_t second[48000] = {0};
-    int16_t slowed[18000];
-    assert(pcm_resample_24_to_18(&all, second, sizeof(second), slowed, 18000) == 18000);
-    puts("PASS slower playback sample count, odd WebSocket boundaries and final samples");
+    pcm_resampler_t retry = {0};
+    assert(pcm_resample_24_to_16(&retry, pcm, sizeof(pcm), continuous, 1) == 0);
+    assert(!retry.input_samples && !retry.has_partial);
+    size_t count = pcm_resample_24_to_16(&retry, pcm, sizeof(pcm) - 1, continuous, 80);
+    assert(retry.has_partial && pcm_resampler_finish_16(&retry, continuous + count) == 0);
+    count += pcm_resample_24_to_16(&retry, pcm + sizeof(pcm) - 1, 1, continuous + count, 80 - count);
+    count += pcm_resampler_finish_16(&retry, continuous + count);
+    assert(count == 54 && !memcmp(continuous, fragmented, count * sizeof(*continuous)));
+    puts("PASS TTS resampler short streams, fragmented PCM, truncated tails and queue retry");
+}
+
+static double tone_amplitude(const int16_t *pcm, size_t count, int frequency)
+{
+    double real = 0, imag = 0;
+    double step = 6.283185307179586 * frequency / PCM_TTS_OUTPUT_RATE;
+    for (size_t i = 0; i < count; ++i) {
+        real += pcm[i] * cos(step * i);
+        imag += pcm[i] * sin(step * i);
+    }
+    return 2 * hypot(real, imag) / count;
+}
+
+static void test_tts_resampler_quality(void)
+{
+    enum { AMPLITUDE = 12000, EDGE_SAMPLES = 160 };
+    uint8_t input[PCM_TTS_INPUT_RATE * 2];
+    int16_t output[PCM_TTS_OUTPUT_RATE + PCM_TTS_TAIL_SAMPLES];
+    const int frequencies[] = {1000, 6000, 9000};
+    for (size_t f = 0; f < sizeof(frequencies) / sizeof(frequencies[0]); ++f) {
+        int frequency = frequencies[f];
+        double step = 6.283185307179586 * frequency / PCM_TTS_INPUT_RATE;
+        for (size_t i = 0; i < PCM_TTS_INPUT_RATE; ++i) {
+            uint16_t sample = (uint16_t)(int16_t)lround(AMPLITUDE * sin(step * i));
+            input[2 * i] = sample & 255;
+            input[2 * i + 1] = sample >> 8;
+        }
+        pcm_resampler_t state = {0};
+        size_t count = pcm_resample_24_to_16(&state, input, sizeof(input), output, PCM_TTS_OUTPUT_RATE);
+        assert(count == PCM_TTS_OUTPUT_RATE - PCM_TTS_TAIL_SAMPLES);
+        count += pcm_resampler_finish_16(&state, output + count);
+        assert(count == PCM_TTS_OUTPUT_RATE);
+        if (frequency <= 6000) {
+            double measured = tone_amplitude(output + EDGE_SAMPLES, count - 2 * EDGE_SAMPLES, frequency);
+            assert(fabs(measured - AMPLITUDE) < AMPLITUDE * 0.02);
+        } else {
+            // Without the low-pass, a 9 kHz input folds into the audible band at 7 kHz.
+            for (size_t i = EDGE_SAMPLES; i < count - EDGE_SAMPLES; ++i) assert(abs(output[i]) < AMPLITUDE / 1000);
+        }
+    }
+    puts("PASS TTS exact duration, correct pitch through 6 kHz and at least 60 dB alias suppression at 9 kHz");
 }
 
 static void test_wifi_profiles(void)
@@ -572,19 +666,86 @@ static void test_sonar_clearance(void)
     puts("PASS only a fresh distance below the configured threshold flags an obstacle");
 }
 
+static void test_continuous_drive(void)
+{
+    drive_target_t target = drive_limit((drive_target_t){-180, -60}, 180);
+    assert(target.left == -115 && target.right == -38);
+    target = drive_limit((drive_target_t){-180, 180}, 145);
+    assert(target.left == -145 && target.right == 145);
+    assert(!drive_front_blocked(SONAR_DISTANCE, 11, 10));
+    assert(drive_front_blocked(SONAR_DISTANCE, 10, 10));
+    assert(!drive_front_blocked(SONAR_OPEN, -1, 10));
+    assert(drive_front_blocked(SONAR_PENDING, -1, 10));
+    assert(drive_front_blocked(SONAR_FAULT, -1, 10));
+    assert(drive_front_blocked(SONAR_STALE, -1, 10));
+    assert(drive_input_fresh(DRIVE_WEB_LEASE_US - 1, DRIVE_WEB_LEASE_US));
+    assert(!drive_input_fresh(DRIVE_WEB_LEASE_US, DRIVE_WEB_LEASE_US));
+
+    drive_wheel_t left = {0}, right = {0};
+    assert(drive_wheel_output(&left, 120, 1000).pwm == 120);
+    assert(drive_wheel_output(&right, 120, 1000).pwm == 120);
+    assert(drive_wheel_output(&left, 145, 10000).pwm == 145);
+    drive_output_t reversing = drive_wheel_output(&right, -30, 10000);
+    assert(reversing.brake && !reversing.pwm);
+    assert(drive_wheel_output(&right, -70, 109999).brake);
+    assert(drive_wheel_output(&right, -70, 110000).pwm == -70);
+    assert(!drive_wheel_output(&right, 0, 120000).pwm);
+    assert(drive_wheel_output(&right, 80, 150000).brake);
+    assert(drive_wheel_output(&right, 80, 220000).pwm == 80);
+    puts("PASS continuous drive PWM, per-side reversal, sonar interlock and lease deadline");
+}
+
+static void test_gamepad_control(void)
+{
+    gamepad_gate_t gate = {0};
+    drive_target_t output;
+    gamepad_input_t neutral = {0}, forward = {.y = -512, .enable = true};
+    assert(gamepad_input_update(&gate, forward, 1000, 180, &output) == PAD_STOP);
+    assert(!drive_has_input(output));
+    assert(gamepad_input_update(&gate, neutral, 2000, 180, &output) == PAD_STOP && gate.ready);
+    assert(gamepad_input_update(&gate, (gamepad_input_t){.arm = true}, 3000, 180, &output) == PAD_ARM);
+    assert(gamepad_input_update(&gate, (gamepad_input_t){.arm = true}, 4000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, forward, 5000, 180, &output) == PAD_DRIVE);
+    assert(output.left == 180 && output.right == 180);
+    assert(gamepad_input_update(&gate, (gamepad_input_t){.x = 300, .y = -500, .enable = true},
+                                15000, 180, &output) == PAD_DRIVE);
+    assert(output.left == 180 && output.right > 0 && output.right < output.left);
+    assert(gamepad_input_update(&gate, (gamepad_input_t){.x = 56, .y = -56, .enable = true},
+                                25000, 180, &output) == PAD_STOP);
+    assert(!drive_has_input(output));
+    assert(gamepad_input_update(&gate, forward, 25000 + DRIVE_PAD_LEASE_US, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, forward, 235000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, neutral, 245000, 180, &output) == PAD_STOP && gate.ready);
+    assert(gamepad_input_update(&gate, forward, 255000, 180, &output) == PAD_DRIVE);
+    gamepad_input_t emergency = {.y = -512, .enable = true, .emergency = true, .arm = true};
+    assert(gamepad_input_update(&gate, emergency, 265000, 180, &output) == PAD_EMERGENCY);
+    assert(gamepad_input_update(&gate, emergency, 275000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, forward, 285000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, (gamepad_input_t){.y = -512}, 295000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, forward, 305000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, neutral, 315000, 180, &output) == PAD_STOP);
+    assert(gamepad_input_update(&gate, forward, 325000, 180, &output) == PAD_DRIVE);
+    puts("PASS gamepad stick, deadman, emergency precedence and neutral after reconnect");
+}
+
 int main(void)
 {
     test_grid();
     test_intent();
     test_speech_direction();
     test_microphone_filter();
+    test_speaker_output();
     test_speech_focus();
     test_sonar_clearance();
+    test_continuous_drive();
+    test_gamepad_control();
     test_wifi_profiles();
     test_wifi_rotation();
     test_dialog_window();
     test_barge_in();
     test_audio();
+    test_tts_resampler_stream();
+    test_tts_resampler_quality();
     test_tts_segments();
     return 0;
 }
