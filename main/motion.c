@@ -30,7 +30,6 @@ static int64_t brake_until, armed_until, last_measurement;
 static int brake_wheel;
 static int64_t echo_rise, echo_width;
 static bool echo_open, initialized;
-static bool startup_arm_pending = true;
 static TaskHandle_t motor_handle;
 static TaskHandle_t sonar_handle;
 static bool steering_brake;
@@ -116,7 +115,6 @@ void motion_stop(bool disarm)
     taskENTER_CRITICAL(&guard);
     abort_locked(disarm ? "lock" : "stop", esp_timer_get_time());
     if (disarm) {
-        startup_arm_pending = false;
         status.armed = false;
         armed_until = 0;
     }
@@ -131,19 +129,15 @@ static bool arm_allowed_locked(int64_t now)
            shift_allowed(FORWARD, SRC_WEB, now);
 }
 
-static void arm_locked(int64_t until)
-{
-    startup_arm_pending = false;
-    status.armed = true;
-    armed_until = until;
-}
-
-bool motion_arm(void)
+bool motion_arm(bool startup)
 {
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
     bool allowed = arm_allowed_locked(now);
-    if (allowed) arm_locked(now + 30LL * 60 * 1000000);
+    if (allowed) {
+        status.armed = true;
+        armed_until = startup ? 0 : now + 30LL * 60 * 1000000;
+    }
     taskEXIT_CRITICAL(&guard);
     return allowed;
 }
@@ -395,12 +389,8 @@ static void motor_task(void *unused)
     while (true) {
         int output[4] = {0};
         uint32_t finished_ticket = 0;
-        bool ready_to_arm = network_wifi_up() || audio_local_commands_ready();
         taskENTER_CRITICAL(&guard);
         int64_t now = esp_timer_get_time();
-        // Consume startup readiness only once. Explicit lock, disconnect,
-        // provisioning and manual arming also consume it through their APIs.
-        if (startup_arm_pending && ready_to_arm && arm_allowed_locked(now)) arm_locked(0);
         if (status.armed && armed_until && now >= armed_until) status.armed = false;
         if (command.action != STOP) {
             bool clear = command.driving ? drive_allowed_locked(command.target, now) :

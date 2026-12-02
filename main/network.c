@@ -2,6 +2,7 @@
 #include "cloud.h"
 #include "harness.h"
 #include "nav.h"
+#include "rover_control.h"
 #include "gamepad.h"
 #include <ctype.h>
 #include <stdatomic.h>
@@ -16,9 +17,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
-#include "esp_random.h"
 #include "esp_sntp.h"
-#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -38,14 +37,13 @@ robot_config_t robot_config = {
 };
 static esp_netif_t *station;
 static char ap_ssid[20];
-static atomic_bool wifi_up, rebooting;
+static atomic_bool wifi_up;
 static SemaphoreHandle_t config_lock;
 static EventGroupHandle_t wifi_events;
 static bool sta_link;
 enum { STA_FAILED = BIT0, STA_GOT_IP = BIT1, STA_STOPPED = BIT2 };
 static const char STORE[] = "rover_cfg";
 static const char CONFIG_BLOB[] = "config-v8";
-static esp_timer_handle_t restart_timer;
 extern const char console_start[] asm("_binary_console_html_start");
 
 typedef struct { const char *name; size_t field; int min, max; } tune_t;
@@ -69,18 +67,10 @@ static esp_err_t save_config(const robot_config_t *config)
     return result;
 }
 
-static void restart_after_response(void *unused)
-{
-    (void)unused;
-    esp_restart();
-}
-
 void network_load_config(void)
 {
     config_lock = xSemaphoreCreateMutex();
     assert(config_lock);
-    const esp_timer_create_args_t timer = {.callback = restart_after_response, .name = "cfg_restart"};
-    ESP_ERROR_CHECK(esp_timer_create(&timer, &restart_timer));
     esp_err_t storage = nvs_flash_init_partition(STORE);
     if (storage != ESP_OK) ESP_LOGE(TAG, "Could not initialize config partition: %s", esp_err_to_name(storage));
     bool migrated = false, legacy_wifi = false;
@@ -148,7 +138,7 @@ bool network_change_volume(int amount, bool relative, int *applied)
     int value = relative ? robot_config.volume + amount : amount;
     if (value < 0) value = 0;
     if (value > 75) value = 75;
-    bool ok = !atomic_load(&rebooting);
+    bool ok = !control_restarting();
     if (ok && value != robot_config.volume) {
         robot_config_t config = robot_config;
         config.volume = value;
@@ -164,12 +154,11 @@ bool network_change_volume(int amount, bool relative, int *applied)
 }
 
 bool network_wifi_up(void) { return atomic_load(&wifi_up); }
-bool network_restarting(void) { return atomic_load(&rebooting); }
 static bool clock_ready(void) { return time(NULL) > 1700000000; }
 
 bool network_ready(void)
 {
-    return robot_config.api_key[0] && network_wifi_up() && clock_ready() && !atomic_load(&rebooting);
+    return robot_config.api_key[0] && network_wifi_up() && clock_ready() && !control_restarting();
 }
 
 static bool set_provisioning(bool enabled)
@@ -208,7 +197,6 @@ static void connection_task(void *unused)
     (void)unused;
     const wifi_profiles_t *profiles = &robot_config.wifi_profiles;
     bool ap = profiles->count == 0;
-    bool forced_setup = false;
     bool station_reset_needed = false;
     wifi_order_t order = {.fallback_ap = ap};
     int64_t pressed_at = 0;
@@ -218,14 +206,12 @@ static void connection_task(void *unused)
             pressed_at = 0;
         } else if (!pressed_at) {
             pressed_at = now;
-        } else if (!forced_setup && now - pressed_at >= 3000000) {
-            forced_setup = true;
-            nav_stop(true);
-            audio_interrupt();
+        } else if (now - pressed_at >= 3000000 && !control_provisioning() &&
+                   control_enter_provisioning()) {
             ESP_LOGI(TAG, "BOOT requested provisioning at http://192.168.4.1");
         }
-        if (!atomic_load(&rebooting)) {
-            bool enable_ap = forced_setup || order.fallback_ap;
+        if (!control_restarting()) {
+            bool enable_ap = control_provisioning() || order.fallback_ap;
             if (station_reset_needed) {
                 if (reset_station(enable_ap)) {
                     station_reset_needed = false;
@@ -243,7 +229,7 @@ static void connection_task(void *unused)
             } else if (action == WIFI_ORDER_RESET_STA) {
                 station_reset_needed = !reset_station(ap);
             }
-            enable_ap = forced_setup || order.fallback_ap;
+            enable_ap = control_provisioning() || order.fallback_ap;
             if (!station_reset_needed && ap != enable_ap && set_provisioning(enable_ap)) ap = enable_ap;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -257,10 +243,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t event, void *da
     if (base == WIFI_EVENT && event == WIFI_EVENT_STA_CONNECTED) sta_link = true;
     if (base == WIFI_EVENT && (event == WIFI_EVENT_STA_DISCONNECTED || event == WIFI_EVENT_STA_STOP)) {
         sta_link = false;
-        if (atomic_exchange(&wifi_up, false)) {
-            nav_wifi_lost();
-            audio_network_lost();
-        }
+        if (atomic_exchange(&wifi_up, false)) control_wifi_lost();
         xEventGroupSetBits(wifi_events, event == WIFI_EVENT_STA_STOP ? STA_STOPPED : STA_FAILED);
     }
     if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP && sta_link) {
@@ -601,11 +584,6 @@ static esp_err_t post_config(httpd_req_t *req)
     if (!authorize(req)) return ESP_OK;
     cJSON *json = read_json(req);
     xSemaphoreTake(config_lock, portMAX_DELAY);
-    if (atomic_load(&rebooting)) {
-        xSemaphoreGive(config_lock);
-        cJSON_Delete(json);
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Already restarting");
-    }
     robot_config_t next = robot_config;
     bool valid = apply_config(json, &next);
     cJSON_Delete(json);
@@ -613,21 +591,22 @@ static esp_err_t post_config(httpd_req_t *req)
         xSemaphoreGive(config_lock);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid Wi-Fi, API key or tuning value");
     }
-    atomic_store(&rebooting, true);
-    nav_stop(true);
-    audio_interrupt();
+    if (!control_begin_restart()) {
+        xSemaphoreGive(config_lock);
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Already restarting");
+    }
     esp_err_t saved = save_config(&next);
     if (saved != ESP_OK) {
         ESP_LOGE(TAG, "Could not save settings: %s", esp_err_to_name(saved));
-        atomic_store(&rebooting, false);
+        control_cancel_restart();
         xSemaphoreGive(config_lock);
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Could not save settings");
     }
-    esp_err_t restart = esp_timer_start_once(restart_timer, 850000);
-    if (restart != ESP_OK) atomic_store(&rebooting, false);
+    bool restart = control_schedule_restart();
+    if (!restart) control_cancel_restart();
     xSemaphoreGive(config_lock);
-    if (restart != ESP_OK) {
-        ESP_LOGE(TAG, "Saved settings but could not schedule restart: %s", esp_err_to_name(restart));
+    if (!restart) {
+        ESP_LOGE(TAG, "Saved settings but could not schedule restart");
         return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Settings saved. Restart the rover to apply them");
     }
     return httpd_resp_sendstr(req, "saved");
@@ -638,30 +617,30 @@ static bool control(const cJSON *json)
     const char *cmd = get_text(json, "cmd");
     if (!cmd) return false;
     if (!strcmp(cmd, "emergency")) {
-        nav_stop(true);
-        audio_interrupt();
+        control_stop(SRC_WEB, true);
         return true;
     }
-    if (atomic_load(&rebooting)) return false;
+    if (control_restarting()) return false;
     if (!strcmp(cmd, "gamepad_pair")) return gamepad_open_pairing();
     if (!strcmp(cmd, "stop")) {
-        nav_stop(false);
-        audio_interrupt();
+        control_stop(SRC_WEB, false);
         return true;
     }
-    if (!strcmp(cmd, "arm")) return motion_arm();
+    if (!strcmp(cmd, "arm")) return control_arm(SRC_WEB, 0);
     if (!strcmp(cmd, "roam")) return nav_roam_for_turn(robot_config.speed, 0);
     if (!strcmp(cmd, "remote_start")) {
-        return nav_remote_start(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
-                                get_int(json, "session", 0));
+        return control_web_start(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
+                                 get_int(json, "session", 0), get_int(json, "epoch", 0));
     }
     if (!strcmp(cmd, "remote_update")) {
-        return nav_remote_update(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
-                                 get_int(json, "session", 0));
+        return control_web_update(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
+                                  get_int(json, "session", 0), get_int(json, "epoch", 0));
     }
-    if (!strcmp(cmd, "remote_keep")) return nav_remote_keep(get_int(json, "session", 0));
+    if (!strcmp(cmd, "remote_keep")) {
+        return control_web_keep(get_int(json, "session", 0), get_int(json, "epoch", 0));
+    }
     if (!strcmp(cmd, "remote_stop")) {
-        nav_remote_stop(get_int(json, "session", 0));
+        control_web_release(get_int(json, "session", 0), get_int(json, "epoch", 0));
         return true;
     }
     if (!strcmp(cmd, "tone")) return audio_test_tone();

@@ -1,6 +1,6 @@
 idf_component_register(SRCS "main.c" "motion.c" "drive.c" "audio.c" "acoustics.c"
                             "wake_words.c" "voice_commands.c" "network.c" "wifi_order.c" "cloud.c" "harness.c" "audio_wire.c"
-                            "nav.c" "grid.c" "intent.c" "local_tts.c" "tts_text.c" "gamepad.c" "gamepad_input.c"
+                            "rover_control.c" "nav.c" "grid.c" "intent.c" "local_tts.c" "tts_text.c" "gamepad.c" "gamepad_input.c"
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_driver_gpio esp_driver_i2s esp_driver_ledc esp_timer esp_wifi
                   esp_event esp_netif esp_http_server esp_http_client nvs_flash lwip

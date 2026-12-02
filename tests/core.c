@@ -668,7 +668,9 @@ static void test_sonar_clearance(void)
 
 static void test_continuous_drive(void)
 {
-    drive_target_t target = drive_limit((drive_target_t){-180, -60}, 180);
+    drive_target_t target = drive_limit((drive_target_t){255, 255}, 255);
+    assert(target.left == 255 && target.right == 255);
+    target = drive_limit((drive_target_t){-255, -85}, 255);
     assert(target.left == -115 && target.right == -38);
     target = drive_limit((drive_target_t){-180, 180}, 145);
     assert(target.left == -145 && target.right == 145);
@@ -707,6 +709,8 @@ static void test_gamepad_control(void)
     assert(gamepad_input_update(&gate, (gamepad_input_t){.arm = true}, 4000, 180, &output) == PAD_STOP);
     assert(gamepad_input_update(&gate, forward, 5000, 180, &output) == PAD_DRIVE);
     assert(output.left == 180 && output.right == 180);
+    assert(gamepad_input_update(&gate, forward, 10000, 255, &output) == PAD_DRIVE);
+    assert(output.left == 255 && output.right == 255);
     assert(gamepad_input_update(&gate, (gamepad_input_t){.x = 300, .y = -500, .enable = true},
                                 15000, 180, &output) == PAD_DRIVE);
     assert(output.left == 180 && output.right > 0 && output.right < output.left);

@@ -1,6 +1,6 @@
 #include "gamepad.h"
 #include "gamepad_input.h"
-#include "nav.h"
+#include "rover_control.h"
 
 #include <stdatomic.h>
 #include <string.h>
@@ -82,7 +82,7 @@ static void pairing_timeout(btstack_timer_source_t *timer)
 static void start_pairing(void *context)
 {
     (void)context;
-    if (!controller && !network_restarting()) {
+    if (!controller && !control_restarting()) {
         if (pairing) btstack_run_loop_remove_timer(&pairing_timer);
         pairing = true;
         btstack_run_loop_set_timer(&pairing_timer, PAIRING_MS);
@@ -151,7 +151,7 @@ static uni_error_t ready(uni_hid_device_t *device)
 static void release(void)
 {
     if (!ticket) return;
-    nav_gamepad_release(ticket);
+    control_gamepad_release(ticket);
     ticket = 0;
 }
 
@@ -178,7 +178,7 @@ static void on_controller_data(uni_hid_device_t *device, uni_controller_t *data)
     drive_target_t target;
     switch (gamepad_input_update(&gate, input, now, robot_config.speed, &target)) {
         case PAD_DRIVE: {
-            uint32_t accepted = nav_gamepad_drive(ticket, target, now);
+            uint32_t accepted = control_gamepad_drive(ticket, target, now);
             if (accepted) ticket = accepted;
             else {
                 release();
@@ -187,13 +187,12 @@ static void on_controller_data(uni_hid_device_t *device, uni_controller_t *data)
             break;
         }
         case PAD_EMERGENCY:
-            nav_stop(true);
-            audio_interrupt();
+            control_stop(SRC_GAMEPAD, true);
             ticket = 0;
             break;
         case PAD_ARM:
             release();
-            nav_gamepad_arm();
+            control_arm(SRC_GAMEPAD, now);
             break;
         case PAD_STOP:
             release();

@@ -23,7 +23,7 @@ typedef enum {
 typedef enum { STOP, FORWARD, BACK, LEFT, RIGHT, WIGGLE } action_t;
 typedef enum { DIR_UNKNOWN, DIR_LEFT, DIR_CENTER, DIR_RIGHT } direction_t;
 typedef enum { MOTION_IDLE, MOTION_RUNNING, MOTION_DONE, MOTION_ABORTED } motion_result_t;
-enum { APPROACH_LIMIT_MS = 6000, APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 200 };
+enum { APPROACH_LIMIT_MS = 6000, APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 255 };
 typedef enum {
     PLAYBACK_NONE, PLAYBACK_COMPLETE, PLAYBACK_WAKE_WORD, PLAYBACK_MANUAL,
     PLAYBACK_I2S_ERROR, PLAYBACK_TIMEOUT, PLAYBACK_NETWORK_LOST, PLAYBACK_CLOUD_ERROR, PLAYBACK_VOICE,
@@ -96,7 +96,7 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
 uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline);
 bool motion_drive_keep(uint32_t ticket, int64_t deadline);
 bool motion_renew(uint32_t ticket);
-bool motion_arm(void);
+bool motion_arm(bool startup);
 void motion_stop(bool disarm);
 motion_status_t motion_status(void);
 action_t action_from_name(const char *name);
@@ -157,7 +157,6 @@ void network_load_config(void);
 void network_start(void);
 bool network_ready(void);
 bool network_wifi_up(void);
-bool network_restarting(void);
 bool network_change_volume(int amount, bool relative, int *applied);
 
 void cloud_start(void);

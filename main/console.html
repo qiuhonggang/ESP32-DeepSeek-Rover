@@ -189,7 +189,7 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <p class="small">先架空四轮。单轮和整车按钮共用 PWM 和时长。</p>
         <div class="fields">
           <label>单轮方向<select id="test_direction"><option value="move_forward">正向</option><option value="move_backward">反向</option></select></label>
-          <label>点动 PWM<input id="test_pwm" type="number" min="65" max="200" value="145" required></label>
+          <label>点动 PWM<input id="test_pwm" type="number" min="65" max="255" value="145" required></label>
           <label>时长（ms）<input id="test_ms" type="number" min="80" max="240" value="240" required></label>
         </div>
         <div class="row test-group">
@@ -269,7 +269,7 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <summary>测距、电机和声音</summary>
         <div class="fields">
           <label>前向急停（cm）<input name="stop_cm" type="number" min="10" max="100" step="1" required></label>
-          <label>最大 PWM<input name="speed" type="number" min="80" max="200" required></label>
+          <label>最大 PWM<input name="speed" type="number" min="80" max="255" required></label>
           <label>巡游 PWM<input name="nav_speed" type="number" min="65" max="180" required></label>
           <label>前进一格（ms）<input name="step_ms" type="number" min="130" max="1800" required></label>
           <label>左转 90°（ms）<input name="turn_left_ms" type="number" min="120" max="1700" required></label>
@@ -315,7 +315,7 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
     <button type="button" data-remote="turn_right" disabled><span aria-hidden="true">→</span>右转</button>
     <button type="button" data-remote="move_backward" disabled><span aria-hidden="true">↓</span>后退</button>
   </div>
-  <label>遥控 PWM<input id="remote_pwm" type="number" min="65" max="200" value="160" required></label>
+  <label>遥控 PWM<input id="remote_pwm" type="number" min="65" max="255" value="160" required></label>
 </dialog>
 <script>
 const byId = id => document.getElementById(id);
@@ -330,7 +330,7 @@ let wifiLimit = 0;
 let key = '', online = false, pending = false, currentMap = null, selected = {x:10,y:10}, placesCache = '';
 let sonarHistory = [], lastMeasurement = null;
 let lastVolume = null, volumePending = false;
-let remoteHold = null;
+let remoteHold = null, remoteEpoch = 0;
 let remoteStarts = Promise.resolve();
 try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
@@ -508,6 +508,8 @@ function renderSonar(s) {
 }
 function renderMotor(s) {
   const motor = s.motor;
+  remoteEpoch = s.nav.remote_epoch || 0;
+  if (remoteHold && remoteHold.link.epoch !== remoteEpoch) endRemote();
   show('motion', s.armed ? (s.moving ? '运行中 · ' + (actions[s.action] || s.action) : '已启用') : '已锁定');
   show('remote_state', motor.output_fault ? '电机输出异常' : !s.armed ? '电机已锁定' :
     remoteHold ? (actions[remoteHold.button.dataset.remote] || '遥控中') :
@@ -529,9 +531,9 @@ function renderMotor(s) {
   byId('test_direction').dataset.forwardBlocked = String(s.blocked);
   byId('test_direction').dataset.motorAvailable = String(available);
   updateWheelButtons();
-  buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.blocked);
+  buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.blocked || s.nav.mode !== 'idle');
   buttons('[data-drive],[data-cal]', !available);
-  const remoteAvailable = s.armed && !motor.output_fault &&
+  const remoteAvailable = remoteEpoch && s.armed && !motor.output_fault &&
     ((s.nav.mode === 'remote' && s.nav.remote === 'web') ||
      (s.nav.mode === 'idle' && motor.result !== 'running'));
   document.querySelectorAll('[data-remote]').forEach(button => {
@@ -725,8 +727,11 @@ async function unlock() {
     field('wake_choice').replaceChildren(...cfg.wake_options.map((phrase,i) => new Option(phrase,i)));
     field('wake_choice').value = cfg.wake_choice;
     cfg.polarity.forEach((p,i) => field('polarity'+i).value = p);
-    byId('test_pwm').max = cfg.speed;
-    byId('test_pwm').value = Math.min(Number(byId('test_pwm').value), cfg.speed);
+    for (const id of ['test_pwm','remote_pwm']) {
+      const input = byId(id);
+      input.max = cfg.speed;
+      input.value = Math.min(Number(input.value), cfg.speed);
+    }
     field('api_key').placeholder = cfg.has_api_key ? '已保存，留空保留' : 'sk-…';
     try { sessionStorage.setItem('rover-key', key); } catch {}
     byId('unlock').hidden = true;
@@ -746,8 +751,8 @@ async function control(data, message = '已发送。') {
   catch (error) { notice(error.message, true); }
   refresh();
 }
-function stopRemoteSession(session) {
-  return request('/api/control', {cmd:'remote_stop',session}, true).catch(() => {});
+function stopRemoteSession(link) {
+  return request('/api/control', {cmd:'remote_stop',session:link.session,epoch:link.epoch}, true).catch(() => {});
 }
 function clearRemoteHold() {
   const hold = remoteHold;
@@ -760,13 +765,13 @@ function clearRemoteHold() {
 function endRemote() {
   const link = clearRemoteHold();
   if (!link) return;
-  if (link.sent) void stopRemoteSession(link.session);
+  if (link.sent) void stopRemoteSession(link);
   show('remote_state', '已松手，正在停车');
 }
 async function renewRemote(hold) {
   if (remoteHold !== hold) return;
   try {
-    await request('/api/control', {cmd:'remote_keep',session:hold.link.session});
+    await request('/api/control', {cmd:'remote_keep',session:hold.link.session,epoch:hold.link.epoch});
     if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
   } catch {
     if (remoteHold === hold) {
@@ -777,11 +782,11 @@ async function renewRemote(hold) {
 }
 function beginRemote(button, input) {
   const pwm = byId('remote_pwm');
-  if (!remoteDialog.open || !online || document.hidden || button.disabled ||
+  if (!remoteDialog.open || !online || !remoteEpoch || document.hidden || button.disabled ||
       (remoteHold?.input === input && remoteHold.button === button) || !pwm.reportValidity()) return;
   const link = clearRemoteHold() || {
     session:(crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1,
-    sent:false, started:false
+    epoch:remoteEpoch, sent:false, started:false
   };
   byId('remote_error').hidden = true;
   const hold = {button,input,link,timer:0};
@@ -795,10 +800,10 @@ function beginRemote(button, input) {
     link.sent = true;
     try {
       const cmd = link.started ? 'remote_update' : 'remote_start';
-      await request('/api/control', {cmd,action:button.dataset.remote,speed,session:link.session});
+      await request('/api/control', {cmd,action:button.dataset.remote,speed,session:link.session,epoch:link.epoch});
       link.started = true;
       if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
-      else if (remoteHold?.link !== link) void stopRemoteSession(link.session);
+      else if (remoteHold?.link !== link) void stopRemoteSession(link);
     } catch (error) {
       if (remoteHold === hold) {
         endRemote();

@@ -3,6 +3,7 @@
 #include "cloud.h"
 #include "dialog_window.h"
 #include "nav.h"
+#include "rover_control.h"
 #include "esp_wn_models.h"
 #include "model_path.h"
 #include <math.h>
@@ -1285,7 +1286,7 @@ static void audio_task(void *unused)
                 was_speaking = false;
                 echo_until = 0;
             }
-            nav_on_voice_capture();
+            control_voice_capture();
             if (!next_question && (previous || echo_path)) send_event(UP_INTERRUPT, previous, DIR_UNKNOWN);
             if (new_wake && !active && audio_volume()) {
                 audio_wake_feedback();

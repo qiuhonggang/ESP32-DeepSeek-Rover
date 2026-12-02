@@ -4,6 +4,7 @@
 #include "intent.h"
 #include "local_tts.h"
 #include "nav.h"
+#include "rover_control.h"
 #include "robot.h"
 #include "tts_text.h"
 #include <ctype.h>
@@ -1155,7 +1156,7 @@ static const char *perform_local(intent_t intent, uint32_t id, const local_clip_
 {
     switch (intent.type) {
         case INTENT_MOTOR_LOCK:
-            nav_stop(true);
+            control_stop(SRC_VOICE, true);
             *clip = &lock_clip;
             break;
         case INTENT_END_DIALOG:
@@ -1294,7 +1295,7 @@ static void execute_silent_motion(intent_t intent, uint32_t id, const char *text
     if (!audio_turn_is_current(id)) return;
     const char *result;
     if (intent.type == INTENT_STOP) {
-        nav_stop(false);
+        control_stop(SRC_VOICE, false);
         result = "已停车";
     } else {
         nav_stop_continuous();

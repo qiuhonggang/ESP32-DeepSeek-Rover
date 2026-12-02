@@ -1,4 +1,5 @@
 #include "nav.h"
+#include "rover_control.h"
 #include <stdio.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -11,7 +12,6 @@
 #include "nvs.h"
 
 #define POINTS 6
-#define RETIRED_REMOTE_COUNT 8
 #define LABEL_BYTES 37
 #define MAP_VERSION 1
 #define SOUND_FRESH_US 4000000
@@ -19,7 +19,7 @@
 #define SOUND_FORWARD_MS 480
 #define SOUND_LISTEN_US 235000
 
-typedef enum { NAV_IDLE, NAV_EXPLORE, NAV_GOAL, NAV_APPROACH, NAV_FORWARD, NAV_ROAM, NAV_REMOTE } nav_mode_t;
+typedef enum { NAV_IDLE, NAV_EXPLORE, NAV_GOAL, NAV_APPROACH, NAV_FORWARD, NAV_ROAM } nav_mode_t;
 typedef enum { DECIDE, ORIENT, MEASURE } nav_phase_t;
 
 static const cell_pos_t HOME = {GRID_CENTER, GRID_CENTER};
@@ -31,10 +31,8 @@ typedef struct {
 } rover_map_t;
 
 static rover_map_t saved_map;
-static SemaphoreHandle_t lock, save_lock;
+static SemaphoreHandle_t save_lock;
 static bool map_task_ready;
-static int retired_remotes[RETIRED_REMOTE_COUNT];
-static unsigned next_retired_remote;
 static atomic_bool continuous_active, following_sound;
 static struct {
     cell_pos_t pos, goal, next, target;
@@ -48,8 +46,7 @@ static struct {
     int approach_turns;
     int64_t sound_at, sound_wake_until;
     int approach_speed;
-    int remote_session, roam_turns;
-    motion_source_t remote_source;
+    int roam_turns;
     action_t roam_turn;
     int readings[3], count;
     bool pose, scanning;
@@ -58,7 +55,7 @@ static struct {
     const char *message;
 } nav = {.message = "origin_required"};
 
-static const char *const MODE_NAMES[] = {"idle", "explore", "route", "approach", "forward", "roam", "remote"};
+static const char *const MODE_NAMES[] = {"idle", "explore", "route", "approach", "forward", "roam"};
 
 static bool unmapped_motion(void)
 {
@@ -80,29 +77,9 @@ static void finish_mapped_motion(motion_status_t chassis)
     }
 }
 
-static bool remote_retired(int session)
-{
-    for (unsigned i = 0; i < RETIRED_REMOTE_COUNT; ++i) {
-        if (retired_remotes[i] == session) return true;
-    }
-    return false;
-}
-
-static void retire_remote(int session)
-{
-    if (!session || remote_retired(session)) return;
-    retired_remotes[next_retired_remote] = session;
-    next_retired_remote = (next_retired_remote + 1) % RETIRED_REMOTE_COUNT;
-}
-
 static void end(const char *message, bool disarm)
 {
     bool unmapped = unmapped_motion();
-    if (nav.mode == NAV_REMOTE) {
-        if (nav.remote_source == SRC_REMOTE) retire_remote(nav.remote_session);
-        nav.remote_session = 0;
-        nav.remote_source = 0;
-    }
     if (nav.ticket && nav.pose && (!unmapped || nav.mode == NAV_ROAM)) {
         finish_mapped_motion(motion_status());
     }
@@ -131,9 +108,10 @@ static bool writable_name(const char *name)
 bool nav_set_origin(bool clear, heading_t heading)
 {
     if (heading < NORTH || heading > WEST) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     motion_status_t status = motion_status();
-    bool ok = nav.mode == NAV_IDLE && !status.moving && status.result != MOTION_RUNNING;
+    bool ok = control_motion_available_locked() && nav_idle_locked() &&
+              !status.moving && status.result != MOTION_RUNNING;
     if (ok) {
         if (clear) {
             memset(&saved_map, 0, sizeof(saved_map));
@@ -148,7 +126,7 @@ bool nav_set_origin(bool clear, heading_t heading)
         nav.message = "origin_set";
         grid_set(&saved_map.grid, HOME, CELL_FREE);
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return ok;
 }
 
@@ -161,7 +139,7 @@ static bool begin(nav_mode_t mode, cell_pos_t goal, uint32_t turn)
 {
     if (!turn_valid(turn)) return false;
     motion_status_t chassis = motion_status();
-    if (!map_task_ready || !nav.pose || !chassis.armed || nav.mode != NAV_IDLE ||
+    if (!control_motion_available_locked() || !nav_planner_idle_locked() || !nav.pose || !chassis.armed ||
         chassis.result == MOTION_RUNNING || chassis.moving) return false;
     if (mode == NAV_GOAL && grid_get(&saved_map.grid, goal) != CELL_FREE) return false;
     nav.mode = mode;
@@ -177,9 +155,9 @@ static bool begin(nav_mode_t mode, cell_pos_t goal, uint32_t turn)
 
 bool nav_explore_for_turn(uint32_t turn)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     bool ok = begin(NAV_EXPLORE, HOME, turn);
-    xSemaphoreGive(lock);
+    control_unlock();
     return ok;
 }
 
@@ -188,9 +166,9 @@ bool nav_explore(void) { return nav_explore_for_turn(0); }
 bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn)
 {
     if (!turn || direction < DIR_LEFT || direction > DIR_RIGHT) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     motion_status_t chassis = motion_status();
-    bool accepted = map_task_ready && nav.mode == NAV_IDLE && turn_valid(turn) &&
+    bool accepted = control_motion_available_locked() && nav_planner_idle_locked() && turn_valid(turn) &&
         chassis.armed && !chassis.blocked && !chassis.moving && !chassis.braking;
     if (accepted) {
         nav.mode = NAV_APPROACH;
@@ -207,7 +185,7 @@ bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn)
         atomic_store(&continuous_active, true);
         atomic_store(&following_sound, true);
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return accepted;
 }
 
@@ -219,21 +197,21 @@ bool nav_following_sound(void)
 void nav_observe_sound(direction_t direction, int64_t now)
 {
     if (direction == DIR_UNKNOWN || !nav_following_sound() ||
-        xSemaphoreTake(lock, 0) != pdTRUE) return;
+        !control_try_lock()) return;
     if (nav.mode == NAV_APPROACH && !nav.ticket && now >= nav.settle - 100000) {
         nav.approach_direction = direction;
         nav.sound_at = now;
         nav.sound_wake_until = now + SOUND_WAIT_US;
     }
-    xSemaphoreGive(lock);
+    control_unlock();
 }
 
 bool nav_forward_for_turn(int speed, uint32_t turn)
 {
     if (!turn) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     uint32_t ticket = 0;
-    if (map_task_ready && nav.mode == NAV_IDLE && turn_valid(turn)) {
+    if (control_motion_available_locked() && nav_planner_idle_locked() && turn_valid(turn)) {
         ticket = motion_submit(FORWARD, speed, 0, SRC_CONTINUOUS, -1);
         if (ticket) {
             nav.mode = NAV_FORWARD;
@@ -243,15 +221,15 @@ bool nav_forward_for_turn(int speed, uint32_t turn)
             atomic_store(&continuous_active, true);
         }
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return ticket != 0;
 }
 
 bool nav_roam_for_turn(int speed, uint32_t turn)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     motion_status_t chassis = motion_status();
-    bool accepted = map_task_ready && nav.mode == NAV_IDLE && turn_valid(turn) &&
+    bool accepted = control_motion_available_locked() && nav_planner_idle_locked() && turn_valid(turn) &&
                     chassis.armed && !chassis.moving &&
                     !chassis.braking && chassis.result != MOTION_RUNNING;
     if (accepted) {
@@ -266,132 +244,35 @@ bool nav_roam_for_turn(int speed, uint32_t turn)
         nav.message = "roam_measuring";
         atomic_store(&continuous_active, true);
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return accepted;
 }
 
-static void begin_remote(motion_source_t source, uint32_t ticket, int session)
+bool nav_idle_locked(void) { return nav.mode == NAV_IDLE; }
+
+bool nav_planner_idle_locked(void) { return map_task_ready && nav_idle_locked(); }
+
+void nav_note_remote_locked(const char *message)
 {
-    nav.mode = NAV_REMOTE;
-    nav.remote_source = source;
-    nav.remote_session = session;
-    nav.ticket = ticket;
     nav.pose = false;
-    nav.message = "remote_moving";
-}
-
-static drive_target_t remote_target(action_t action, int speed)
-{
-    switch (action) {
-        case FORWARD: return (drive_target_t){speed, speed};
-        case BACK: return (drive_target_t){-speed, -speed};
-        case LEFT: return (drive_target_t){-speed, speed};
-        case RIGHT: return (drive_target_t){speed, -speed};
-        default: return (drive_target_t){0};
-    }
-}
-
-bool nav_remote_start(action_t action, int speed, int session)
-{
-    if (session <= 0 || action < FORWARD || action > RIGHT || speed < 65 || speed > MOTOR_MAX_PWM) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
-    uint32_t ticket = 0;
-    if (map_task_ready && nav.mode == NAV_IDLE && !remote_retired(session)) {
-        ticket = motion_drive(0, remote_target(action, speed), esp_timer_get_time() + DRIVE_WEB_LEASE_US);
-        if (ticket) begin_remote(SRC_REMOTE, ticket, session);
-    }
-    xSemaphoreGive(lock);
-    return ticket != 0;
-}
-
-static bool web_owns_remote(int session)
-{
-    return nav.mode == NAV_REMOTE && nav.remote_source == SRC_REMOTE && nav.remote_session == session;
-}
-
-bool nav_remote_update(action_t action, int speed, int session)
-{
-    if (session <= 0 || action < FORWARD || action > RIGHT || speed < 65 || speed > MOTOR_MAX_PWM) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
-    bool active = web_owns_remote(session) &&
-        motion_drive(nav.ticket, remote_target(action, speed), esp_timer_get_time() + DRIVE_WEB_LEASE_US);
-    xSemaphoreGive(lock);
-    return active;
-}
-
-bool nav_remote_keep(int session)
-{
-    xSemaphoreTake(lock, portMAX_DELAY);
-    bool active = web_owns_remote(session) && motion_drive_keep(nav.ticket, esp_timer_get_time() + DRIVE_WEB_LEASE_US);
-    xSemaphoreGive(lock);
-    return active;
-}
-
-void nav_remote_stop(int session)
-{
-    if (session <= 0) return;
-    xSemaphoreTake(lock, portMAX_DELAY);
-    retire_remote(session);
-    if (web_owns_remote(session)) end("remote_stopped", false);
-    xSemaphoreGive(lock);
-}
-
-static bool gamepad_owns_remote(void)
-{
-    return nav.mode == NAV_REMOTE && nav.remote_source == SRC_GAMEPAD;
-}
-
-uint32_t nav_gamepad_drive(uint32_t ticket, drive_target_t target, int64_t received_at)
-{
-    xSemaphoreTake(lock, portMAX_DELAY);
-    bool owner = ticket ? gamepad_owns_remote() && nav.ticket == ticket : nav.mode == NAV_IDLE;
-    uint32_t accepted = 0;
-    if (map_task_ready && owner && !network_restarting()) {
-        accepted = motion_drive(ticket, target, received_at + DRIVE_PAD_LEASE_US);
-        if (accepted && !ticket) begin_remote(SRC_GAMEPAD, accepted, 0);
-    }
-    xSemaphoreGive(lock);
-    return accepted;
-}
-
-void nav_gamepad_release(uint32_t ticket)
-{
-    if (!ticket) return;
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (gamepad_owns_remote() && nav.ticket == ticket) end("remote_stopped", false);
-    xSemaphoreGive(lock);
-}
-
-bool nav_gamepad_arm(void)
-{
-    xSemaphoreTake(lock, portMAX_DELAY);
-    bool armed = nav.mode == NAV_IDLE && !network_restarting() && !motion_status().drive_blocked && motion_arm();
-    xSemaphoreGive(lock);
-    return armed;
-}
-
-void nav_wifi_lost(void)
-{
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (!gamepad_owns_remote()) end("locked", true);
-    xSemaphoreGive(lock);
+    nav.message = message;
 }
 
 bool nav_go(cell_pos_t goal)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     bool ok = begin(NAV_GOAL, goal, 0);
-    xSemaphoreGive(lock);
+    control_unlock();
     return ok;
 }
 
 bool nav_go_name_for_turn(const char *name, uint32_t turn)
 {
     if (!name) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     if (!strcmp(name, "起点")) {
         bool ok = begin(NAV_GOAL, HOME, turn);
-        xSemaphoreGive(lock);
+        control_unlock();
         return ok;
     }
     bool ok = false;
@@ -402,7 +283,7 @@ bool nav_go_name_for_turn(const char *name, uint32_t turn)
             break;
         }
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return ok;
 }
 
@@ -411,9 +292,10 @@ bool nav_go_name(const char *name) { return nav_go_name_for_turn(name, 0); }
 bool nav_mark_for_turn(const char *name, uint32_t turn)
 {
     if (!writable_name(name)) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     bool ok = false;
-    if (nav.mode == NAV_IDLE && nav.pose && !motion_status().moving && turn_valid(turn)) {
+    if (control_motion_available_locked() && nav_idle_locked() && nav.pose &&
+        !motion_status().moving && turn_valid(turn)) {
         int slot = -1;
         for (int i = 0; i < POINTS; ++i) {
             if (!strcmp(name, saved_map.points[i].name)) {
@@ -429,18 +311,16 @@ bool nav_mark_for_turn(const char *name, uint32_t turn)
             ok = true;
         }
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return ok;
 }
 
 bool nav_mark(const char *name) { return nav_mark_for_turn(name, 0); }
 
-void nav_stop(bool disarm)
+void nav_stop_locked(bool disarm)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
     const char *message = disarm ? "locked" : unmapped_motion() ? "approach_cancelled" : "stopped";
     end(message, disarm);
-    xSemaphoreGive(lock);
 }
 
 bool nav_continuous_active(void)
@@ -448,34 +328,27 @@ bool nav_continuous_active(void)
     return atomic_load(&continuous_active);
 }
 
-void nav_on_voice_capture(void)
-{
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (nav.mode != NAV_REMOTE && !nav_continuous_active()) end("stopped", false);
-    xSemaphoreGive(lock);
-}
-
 bool nav_stop_continuous(void)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     bool stopped = nav_continuous_active();
     if (stopped) end("approach_cancelled", false);
-    xSemaphoreGive(lock);
+    control_unlock();
     return stopped;
 }
 
 static uint32_t manual(action_t action, int speed, int ms, motion_source_t source, int wheel, uint32_t turn)
 {
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     uint32_t ticket = 0;
-    if (nav.mode == NAV_IDLE && (!turn || audio_turn_is_current(turn))) {
+    if (control_motion_available_locked() && nav_idle_locked() && (!turn || audio_turn_is_current(turn))) {
         ticket = motion_submit(action, speed, ms, source, wheel);
         if (ticket) {
             nav.pose = false;
             nav.message = "origin_required";
         }
     }
-    xSemaphoreGive(lock);
+    control_unlock();
     return ticket;
 }
 
@@ -656,7 +529,7 @@ static void voice_drive_tick(int64_t now, motion_status_t chassis)
 static void continuous_tick(motion_status_t chassis)
 {
     if (chassis.ticket == nav.ticket && chassis.result == MOTION_RUNNING) {
-        if (nav.mode == NAV_REMOTE || motion_renew(nav.ticket)) return;
+        if (motion_renew(nav.ticket)) return;
         end("drive_lease_expired", false);
     } else {
         end(approach_abort_reason(chassis.stop_reason), false);
@@ -741,7 +614,7 @@ static void planner_tick(int64_t now)
 {
     if (nav.mode == NAV_IDLE) return;
     motion_status_t chassis = motion_status();
-    if (nav.mode == NAV_FORWARD || nav.mode == NAV_REMOTE) {
+    if (nav.mode == NAV_FORWARD) {
         continuous_tick(chassis);
         return;
     }
@@ -838,9 +711,10 @@ static void nav_task(void *unused)
 {
     (void)unused;
     while (true) {
-        xSemaphoreTake(lock, portMAX_DELAY);
+        control_lock();
+        control_tick_locked();
         planner_tick(esp_timer_get_time());
-        xSemaphoreGive(lock);
+        control_unlock();
         vTaskDelay(pdMS_TO_TICKS(25));
     }
 }
@@ -866,10 +740,10 @@ bool nav_save(void)
     // through flash writes. Stops and lease renewals still need that lock.
     rover_map_t snapshot;
     xSemaphoreTake(save_lock, portMAX_DELAY);
-    xSemaphoreTake(lock, portMAX_DELAY);
-    bool idle = nav.mode == NAV_IDLE;
+    control_lock();
+    bool idle = control_motion_available_locked() && nav_idle_locked();
     if (idle) snapshot = saved_map;
-    xSemaphoreGive(lock);
+    control_unlock();
 
     bool ok = false;
     nvs_handle_t nvs;
@@ -885,18 +759,22 @@ cJSON *nav_json(void)
 {
     cJSON *json = cJSON_CreateObject();
     if (!json) return NULL;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
     rover_map_t snapshot = saved_map;
-    const char *mode = MODE_NAMES[nav.mode], *message = nav.message;
-    const char *remote = nav.mode != NAV_REMOTE ? "" : gamepad_owns_remote() ? "gamepad" : "web";
+    motion_source_t source = control_remote_source_locked();
+    const char *mode = source ? "remote" : MODE_NAMES[nav.mode];
+    const char *message = nav.message;
+    const char *remote = source == SRC_GAMEPAD ? "gamepad" : source == SRC_REMOTE ? "web" : "";
+    int remote_epoch = control_remote_epoch_locked();
     bool pose = nav.pose;
     cell_pos_t pos = nav.pos, target = nav.target;
     heading_t heading = nav.heading;
-    xSemaphoreGive(lock);
+    control_unlock();
 
     cJSON_AddStringToObject(json, "mode", mode);
     cJSON_AddStringToObject(json, "message", message);
     cJSON_AddStringToObject(json, "remote", remote);
+    cJSON_AddNumberToObject(json, "remote_epoch", remote_epoch);
     cJSON_AddBoolToObject(json, "pose", pose);
     cJSON_AddNumberToObject(json, "x", pos.x);
     cJSON_AddNumberToObject(json, "y", pos.y);
@@ -929,22 +807,22 @@ cJSON *nav_json(void)
 void nav_prompt_context(char *buffer, size_t length)
 {
     if (!length) return;
-    xSemaphoreTake(lock, portMAX_DELAY);
+    control_lock();
+    const char *mode = control_remote_source_locked() ? "remote" : MODE_NAMES[nav.mode];
     int used = snprintf(buffer, length, "地图状态=%s，当前位置=%s，已登记地点：起点",
-                        MODE_NAMES[nav.mode], nav.pose ? "已校准（估计）" : "待校准");
+                        mode, nav.pose ? "已校准（估计）" : "待校准");
     for (int i = 0; i < POINTS && used >= 0 && (size_t)used < length; ++i) {
         if (saved_map.points[i].name[0]) {
             used += snprintf(buffer + used, length - used, "、%s", saved_map.points[i].name);
         }
     }
-    xSemaphoreGive(lock);
+    control_unlock();
 }
 
 void nav_start(void)
 {
-    lock = xSemaphoreCreateMutex();
     save_lock = xSemaphoreCreateMutex();
-    ESP_ERROR_CHECK(lock && save_lock ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(save_lock ? ESP_OK : ESP_ERR_NO_MEM);
     load();
     nav.pos = HOME;
     nav.target = HOME;
