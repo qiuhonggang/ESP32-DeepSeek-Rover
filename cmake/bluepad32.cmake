@@ -14,9 +14,23 @@ FetchContent_Declare(bluepad32
         "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/bluepad32-pro-input.patch")
 FetchContent_MakeAvailable(bluepad32)
 
+# FetchContent's stamp does not track edits to external patch files. Also update
+# previously populated 1.0.90 build trees without redownloading the dependency.
+set(switch2_bond_patch "${CMAKE_CURRENT_LIST_DIR}/bluepad32-switch2-bond.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${switch2_bond_patch}")
+set(bluepad_git "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${FETCHCONTENT_BASE_DIR}" "${GIT_EXECUTABLE}")
+execute_process(COMMAND ${bluepad_git} apply --reverse --check "${switch2_bond_patch}"
+                WORKING_DIRECTORY "${bluepad32_SOURCE_DIR}" RESULT_VARIABLE already_patched ERROR_QUIET)
+if(NOT already_patched EQUAL 0)
+    execute_process(COMMAND ${bluepad_git} apply "${switch2_bond_patch}"
+                    WORKING_DIRECTORY "${bluepad32_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+endif()
+
 FetchContent_Declare(btstack
     URL https://codeload.github.com/bluekitchen/btstack/tar.gz/9edb5d82ea6ec4466a393415d65030929330acdf
-    URL_HASH SHA256=2c687b14f71b5b2d77bf663b520db9475f425aa013555c5f11d8bd652f8c9858)
+    URL_HASH SHA256=2c687b14f71b5b2d77bf663b520db9475f425aa013555c5f11d8bd652f8c9858
+    PATCH_COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${FETCHCONTENT_BASE_DIR}"
+        "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/btstack-freertos-timers.patch")
 FetchContent_MakeAvailable(btstack)
 
 set(ENV{BTSTACK_ROOT} "${btstack_SOURCE_DIR}")

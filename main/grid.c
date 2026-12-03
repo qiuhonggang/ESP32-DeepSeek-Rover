@@ -40,6 +40,21 @@ uint8_t grid_scans(const grid_t *grid, cell_pos_t cell)
     return grid_contains(cell) ? grid->scans[index_of(cell)] : 15;
 }
 
+void grid_revalidate_scans(grid_t *grid)
+{
+    // Older maps could mark a timed-out scan complete without ever observing
+    // its first cell. A successful metric scan always sets that cell's state.
+    for (int i = 0; i < GRID_COUNT; ++i) {
+        if (!grid->scans[i]) continue;
+        for (heading_t heading = NORTH; heading <= WEST; ++heading) {
+            cell_pos_t neighbor = grid_offset(from_index(i), heading);
+            if (grid_get(grid, neighbor) == CELL_UNKNOWN) {
+                grid->scans[i] &= (uint8_t)~(1u << heading);
+            }
+        }
+    }
+}
+
 void grid_mark_scanned(grid_t *grid, cell_pos_t cell, heading_t heading)
 {
     if (grid_contains(cell)) grid->scans[index_of(cell)] |= (uint8_t)(1u << heading);
@@ -65,8 +80,8 @@ void grid_observe(grid_t *grid, cell_pos_t start, heading_t heading, int cm, int
 
 // BFS is shortest-path planning on this uniform-cost 4-neighbor grid.
 // Without a goal it selects the nearest reachable cell with an unfinished scan.
-bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
-                    cell_pos_t *step, cell_pos_t *target)
+bool grid_next_step_with_skips(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
+                               const uint8_t *skipped, cell_pos_t *step, cell_pos_t *target)
 {
     if (grid_get(grid, start) != CELL_FREE || (goal && grid_get(grid, *goal) != CELL_FREE)) return false;
     int16_t parents[GRID_COUNT], queue[GRID_COUNT];
@@ -78,7 +93,8 @@ bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal
     while (read < write) {
         int current = queue[read++];
         cell_pos_t cell = from_index(current);
-        if (goal ? grid_equal(cell, *goal) : grid_scans(grid, cell) != 15) {
+        uint8_t scans = grid_scans(grid, cell) | (skipped ? skipped[current] : 0);
+        if (goal ? grid_equal(cell, *goal) : scans != 15) {
             found = current;
             break;
         }
@@ -96,4 +112,11 @@ bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal
     while (found != root && parents[found] != root) found = parents[found];
     if (step) *step = from_index(found);
     return true;
+}
+
+
+bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
+                    cell_pos_t *step, cell_pos_t *target)
+{
+    return grid_next_step_with_skips(grid, start, goal, NULL, step, target);
 }

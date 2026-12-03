@@ -3,7 +3,9 @@
 #include <stdbool.h>
 #include "cJSON.h"
 
-cJSON *cloud_json(void);
+cJSON *cloud_json(bool diagnostics);
+cJSON *cloud_voice_json(bool details);
+cJSON *cloud_memory_json(void);
 bool cloud_debug_text(const char *text, const char *command);
 
 // Called by audio after a complete offline command, before queuing ASR.

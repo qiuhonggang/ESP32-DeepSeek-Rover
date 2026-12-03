@@ -10,8 +10,11 @@ typedef enum {
 
 typedef enum { PACE_CURRENT, PACE_SLOW, PACE_NORMAL, PACE_FAST } voice_pace_t;
 
+typedef enum { MOTION_FEEDBACK_NONE, MOTION_FEEDBACK_DECLINED, MOTION_FEEDBACK_DIRECTION } motion_feedback_t;
+
 typedef struct {
     intent_type_t type;
+    motion_feedback_t feedback;
     action_t action;
     voice_pace_t pace;
     int volume;

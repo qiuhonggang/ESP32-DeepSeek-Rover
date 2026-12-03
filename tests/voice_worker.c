@@ -1,0 +1,185 @@
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "voice_commands.h"
+
+typedef int model_iface_data_t;
+typedef int esp_mn_state_t;
+enum { ESP_OK, ESP_MN_STATE_DETECTING, ESP_MN_STATE_DETECTED };
+typedef struct { int num, command_id[1]; float prob[1]; char string[32], raw_string[32]; } esp_mn_results_t;
+typedef struct {
+    model_iface_data_t *(*create)(const char *, int);
+    int (*get_samp_chunksize)(model_iface_data_t *), (*get_samp_rate)(model_iface_data_t *);
+    void (*clean)(model_iface_data_t *), (*destroy)(model_iface_data_t *);
+    esp_mn_state_t (*detect)(model_iface_data_t *, int16_t *);
+    esp_mn_results_t *(*get_results)(model_iface_data_t *);
+} esp_mn_iface_t;
+
+#define ESP_MN_PREFIX "mn"
+#define ESP_LOGI(...) ((void)0)
+#define ESP_LOGD(...) ((void)0)
+enum { pdPASS = 1, pdTRUE = 1, portMAX_DELAY = 999, MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2 };
+typedef int portMUX_TYPE;
+#define portMUX_INITIALIZER_UNLOCKED 0
+#define taskENTER_CRITICAL(m) assert(!(*(m))++)
+#define taskEXIT_CRITICAL(m) assert((*(m))-- == 1)
+typedef struct { size_t size; unsigned capacity, read, count; unsigned char *slots; } *QueueHandle_t;
+typedef void *TaskHandle_t;
+static unsigned cleans, decoded[128], detections, owner;
+static bool cancel_during_detect, fail_task;
+static int fake_model;
+static esp_mn_results_t recognized;
+
+static QueueHandle_t xQueueCreateWithCaps(unsigned n, size_t size, int caps)
+{
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    QueueHandle_t q = calloc(1, sizeof(*q));
+    q->size = size;
+    q->capacity = n;
+    q->slots = calloc(n, size);
+    return q;
+}
+static int xQueueSend(QueueHandle_t q, const void *p, unsigned wait)
+{
+    assert(!wait && !owner);
+    if (q->count == q->capacity) return 0;
+    memcpy(q->slots + ((q->read + q->count++) % q->capacity) * q->size, p, q->size);
+    return 1;
+}
+static int xQueueReceive(QueueHandle_t q, void *p, unsigned wait)
+{
+    assert(wait == portMAX_DELAY && q->count);
+    memcpy(p, q->slots + q->read * q->size, q->size);
+    q->read = (q->read + 1) % q->capacity;
+    --q->count;
+    return 1;
+}
+static void xQueueReset(QueueHandle_t q) { q->read = q->count = 0; }
+static void vQueueDeleteWithCaps(QueueHandle_t q) { free(q->slots); free(q); }
+static int xTaskCreatePinnedToCoreWithCaps(void (*task)(void *), const char *name, unsigned stack,
+                                           void *arg, int priority, TaskHandle_t *handle, int core, int caps)
+{
+    assert(task && name && stack >= 8192 && !arg && priority < 6 && core == 1 && caps);
+    if (fail_task) return 0;
+    *handle = &fake_model;
+    return pdPASS;
+}
+static void vTaskDeleteWithCaps(TaskHandle_t task) { assert(task == &fake_model); }
+static model_iface_data_t *create(const char *name, int timeout)
+{ assert(name && timeout == 3600); return &fake_model; }
+static int chunk_size(model_iface_data_t *m) { assert(m); return 256; }
+static int sample_rate(model_iface_data_t *m) { assert(m); return SAMPLE_RATE; }
+static void clean(model_iface_data_t *m) { assert(m && owner); ++cleans; }
+static void destroy(model_iface_data_t *m) { assert(m); }
+static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
+{
+    assert(m && owner && detections < sizeof(decoded) / sizeof(*decoded));
+    decoded[detections++] = (unsigned)pcm[0];
+    if (cancel_during_detect) {
+        cancel_during_detect = false;
+        voice_commands_reset(); // simulate capture preempting one in-flight inference
+    }
+    if (pcm[0] != 30 && pcm[0] != 40) return ESP_MN_STATE_DETECTING;
+    bool stop = pcm[0] == 30;
+    recognized = (esp_mn_results_t){.num = 1, .command_id = {stop ? VOICE_CMD_STOP : VOICE_CMD_FORWARD},
+                                    .prob = {0.9f}};
+    strcpy(recognized.string, stop ? "ting che" : "qian jin");
+    return ESP_MN_STATE_DETECTED;
+}
+static esp_mn_results_t *get_results(model_iface_data_t *m) { assert(m && owner); return &recognized; }
+static const esp_mn_iface_t iface = {create, chunk_size, sample_rate, clean, destroy, detect, get_results};
+static char *esp_srmodel_filter(srmodel_list_t *m, const char *prefix, const char *name)
+{ assert(m && prefix && name); return "mn"; }
+static const esp_mn_iface_t *esp_mn_handle_from_name(const char *name) { assert(name); return &iface; }
+static int esp_mn_commands_alloc(const esp_mn_iface_t *m, model_iface_data_t *d)
+{ assert(m && d); return ESP_OK; }
+static int esp_mn_commands_add(int c, const char *p) { assert(c && p); return ESP_OK; }
+static void esp_mn_commands_free(void) {}
+static int esp_mn_commands_update(void) { return 0; }
+void pcm_raise_quiet(int16_t *p, size_t n, int f, int g) { assert(p && n && f && g && owner); }
+
+#include "voice_commands.c"
+
+static unsigned decoder_generation;
+static void push(unsigned value, bool voiced)
+{
+    int16_t pcm[MAX_FRAME];
+    for (int i = 0; i < frame_samples; ++i) pcm[i] = (int16_t)value;
+    voice_commands_feed(pcm, false, voiced);
+}
+static void work_one(void)
+{
+    command_frame_t packet;
+    xQueueReceive(frames, &packet, portMAX_DELAY);
+    owner = 1;
+    process_frame(&packet, &decoder_generation);
+    owner = 0;
+}
+
+int main(void)
+{
+    fail_task = true;
+    assert(!voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
+    assert(!worker && !frames && !data);
+    fail_task = false;
+    assert(voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
+    voice_commands_reset();
+    // A stalled worker never runs inference on the capture stack. History and
+    // live PCM share one ordered timeline even after the sender reuses its PCM.
+    push(1, false);
+    push(2, false);
+    push(3, true);
+    push(30, true);
+    assert(!cleans && !detections);
+    unsigned end = 0;
+    assert(!voice_commands_settled(voice_commands_snapshot(), &end) && end == 4);
+    push(4, true); // a voiced frame arriving after the match counts in the tail
+    work_one(); work_one(); work_one();
+    assert(!voice_commands_settled(voice_commands_snapshot(), &end));
+    work_one();
+    voice_match_t stop = voice_commands_snapshot();
+    assert(stop.command == VOICE_CMD_STOP && stop.voiced_after_match_ms == 16);
+    assert(voice_commands_settled(stop, &end) && stop.processed == 4 && end == 4);
+    assert(decoded[0] == 1 && decoded[1] == 2 && decoded[2] == 3 && decoded[3] == 30);
+
+    voice_commands_reset(); // drops the queued old-generation tail
+    push(40, true);
+    cancel_during_detect = true;
+    work_one();
+    assert(voice_commands_snapshot().command == VOICE_CMD_NONE); // stale FORWARD cannot publish
+    push(30, true);
+    work_one();
+    assert(voice_commands_snapshot().command == VOICE_CMD_STOP);
+
+    voice_commands_reset();
+    unsigned before = detections;
+    for (unsigned i = 0; i < 60; ++i) push(100 + i, false); // all 960 ms of retained speech
+    push(200, true);
+    assert(detections == before && frames->count == 61);
+    for (unsigned i = 0; i < 61; ++i) work_one();
+    for (unsigned i = 0; i < 60; ++i) assert(decoded[before + i] == 100 + i);
+    assert(decoded[before + 60] == 200);
+
+    voice_commands_reset();
+    unsigned capacity = frames->capacity;
+    for (unsigned i = 0; i <= capacity; ++i) push(i == 0 ? 40 : 1, false);
+    assert(frames->count == 0 && voice_commands_overruns() == 1);
+    push(40, true);
+    assert(voice_commands_snapshot().done && voice_commands_snapshot().command == VOICE_CMD_NONE);
+    voice_commands_reset(); // next offline parking probe recovers immediately
+    push(30, true);
+    work_one();
+    assert(voice_commands_snapshot().command == VOICE_CMD_STOP);
+
+    voice_commands_reset();
+    push(1, false); push(2, false);
+    end = 0;
+    assert(!voice_commands_settled(voice_commands_snapshot(), &end));
+    push(3, false);
+    work_one(); work_one();
+    assert(voice_commands_settled(voice_commands_snapshot(), &end) && frames->count == 1);
+    voice_commands_deinit();
+    assert(!frames && !worker && !data);
+    puts("PASS ordered history/live frames, final-frame stop, in-flight cancellation and overflow recovery");
+}

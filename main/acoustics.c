@@ -2,15 +2,24 @@
 #include <math.h>
 #include <string.h>
 
-int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input)
+static int32_t highpass_sample(pcm_highpass_t *filter, int16_t input)
 {
     // A first-order high-pass at about 110 Hz at 16 kHz. Reject DC and low rumble.
     filter->filtered_q8 += ((int32_t)input - filter->previous) * 256 - filter->filtered_q8 / 24;
     filter->previous = input;
-    int32_t sample = filter->filtered_q8 / 256;
+    return filter->filtered_q8 / 256;
+}
+
+static int16_t clamp_pcm(int32_t sample)
+{
     if (sample > INT16_MAX) return INT16_MAX;
     if (sample < INT16_MIN) return INT16_MIN;
     return (int16_t)sample;
+}
+
+int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input)
+{
+    return clamp_pcm(highpass_sample(filter, input));
 }
 
 static void speaker_release(speaker_output_t *state)
@@ -42,8 +51,9 @@ void pcm_speaker_render(speaker_output_t *state, const int16_t *pcm, size_t samp
         unsigned fade = state->attack < SPEAKER_FADE_SAMPLES ? state->attack++ : SPEAKER_FADE_SAMPLES;
         size_t remaining = samples - i - 1;
         if (ends && remaining < fade) fade = remaining;
-        int sample = pcm_highpass(&state->filter, pcm[i]) * state->gain_q8 / 25600;
-        state->last = sample * (int)fade / SPEAKER_FADE_SAMPLES + speaker_tail(state);
+        // A transient after high-pass can exceed 16 bits and still fit after attenuation.
+        int sample = highpass_sample(&state->filter, pcm[i]) * state->gain_q8 / 25600;
+        state->last = clamp_pcm(sample * (int)fade / SPEAKER_FADE_SAMPLES + speaker_tail(state));
         stereo[2 * i] = stereo[2 * i + 1] = state->last * 65536;
     }
     if (i == frames) return;
@@ -64,6 +74,61 @@ int pcm_rms(const int16_t *pcm, size_t count)
     int64_t power = 0;
     for (size_t i = 0; i < count; ++i) power += (int32_t)pcm[i] * pcm[i];
     return (int)sqrtf((float)power / count);
+}
+
+// Near-field speech often has a long, quiet lead from pre-roll. Estimate an
+// edge floor on each channel independently. If both ends contain sound, keep it.
+static int contiguous_rms(const void *context, size_t first, size_t count)
+{
+    return pcm_rms((const int16_t *)context + first, count);
+}
+
+static int edge_floor(pcm_rms_reader_t rms, const void *pcm, size_t samples)
+{
+    const size_t edge = SAMPLE_RATE / 10;
+    int head = rms(pcm, 0, edge), tail = rms(pcm, samples - edge, edge);
+    return head < tail ? head : tail;
+}
+
+asr_window_t pcm_asr_window_read(const int16_t *pcm, pcm_rms_reader_t other_rms, const void *other,
+                                 size_t samples, int room_rms)
+{
+    const size_t frame = SAMPLE_RATE / 50;  // 20 ms
+    asr_window_t window = {.end = samples};
+    if (!pcm || samples < SAMPLE_RATE || room_rms <= 0 || room_rms > 96) return window;
+    int floor = edge_floor(contiguous_rms, pcm, samples);
+    int other_floor = other_rms ? edge_floor(other_rms, other, samples) : 0;
+    if (floor > 96) return window;
+    int background = floor > room_rms ? floor : room_rms;
+    int strong = background * 6;
+    if (strong < 200) strong = 200;
+    int quiet = floor + floor / 2 + 8, other_quiet = other_floor + other_floor / 2 + 8;
+    if (quiet > 96) quiet = 96;
+    if (other_quiet > 96) other_quiet = 96;
+    size_t first = samples, end = 0;
+    unsigned strong_frames = 0;
+    for (size_t i = 0; i < samples; i += frame) {
+        size_t count = samples - i < frame ? samples - i : frame;
+        int rms = pcm_rms(pcm + i, count);
+        if (rms >= strong && count == frame) ++strong_frames;
+        // Even a weak isolated prefix in the original mix protects the whole
+        // interval through the final syllable, including any pauses inside it.
+        if (rms > quiet || (other_rms && other_rms(other, i, count) > other_quiet)) {
+            if (first == samples) first = i;
+            end = i + count;
+        }
+    }
+    if (strong_frames < 5 || !end) return window;
+    window.clear_voice = true;
+    const size_t lead = SAMPLE_RATE / 2, tail = SAMPLE_RATE * 2 / 5;
+    window.first = first > lead ? first - lead : 0;
+    window.end = samples - end > tail ? end + tail : samples;
+    return window;
+}
+
+asr_window_t pcm_asr_window(const int16_t *pcm, const int16_t *other, size_t samples, int room_rms)
+{
+    return pcm_asr_window_read(pcm, other ? contiguous_rms : NULL, other, samples, room_rms);
 }
 
 void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)

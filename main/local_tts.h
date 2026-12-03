@@ -3,16 +3,20 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include "esp_err.h"
 
-// One cloud turn owns this state and the published text until done is set.
+// The submitter and synthesis task each own one reference. The task can still
+// be inside the voice engine after the submitter cancels the turn.
 typedef struct {
-    const char *text;
     uint32_t id;
-    atomic_uint available;
+    size_t capacity;
+    atomic_uint refs, available, progress;
     atomic_bool final, cancelled, done, started;
     atomic_int first_ms;
     bool success;
+    char text[];
 } local_tts_t;
 
-bool local_tts_start(local_tts_t *stream, uint32_t id, const char *text);
-void local_tts_publish(local_tts_t *stream, size_t bytes, bool final);
+esp_err_t local_tts_start(local_tts_t **stream, uint32_t id, size_t capacity);
+bool local_tts_publish(local_tts_t *stream, const char *text, size_t bytes, bool final);
+void local_tts_release(local_tts_t *stream);

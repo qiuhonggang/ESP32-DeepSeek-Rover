@@ -26,5 +26,8 @@ typedef struct {
 
 typedef enum { WIFI_ORDER_WAIT, WIFI_ORDER_CONNECT, WIFI_ORDER_RESET_STA } wifi_order_action_t;
 
+// A lease can disappear while the radio remains associated. Reset before reconnecting.
+bool wifi_order_lost_ip(wifi_order_t *order, bool lost_ip, bool has_ip);
+
 wifi_order_action_t wifi_order_step(wifi_order_t *order, uint32_t count, int64_t now_ms,
                                   bool has_ip, bool got_ip, bool failed);

@@ -1,10 +1,12 @@
 #include "drive.h"
 #include <stdlib.h>
 
-drive_target_t drive_limit(drive_target_t target, int max_pwm)
+drive_target_t drive_limit(drive_target_t target, int max_pwm, int reverse_max_pwm)
 {
-    if (target.left + target.right < 0 && max_pwm > DRIVE_REVERSE_MAX) {
-        max_pwm = DRIVE_REVERSE_MAX;
+    // Opposing wheels steer in place or on an arc. A small stick offset
+    // must not switch a pivot between full power and the reverse limit.
+    if (target.left <= 0 && target.right <= 0 && max_pwm > reverse_max_pwm) {
+        max_pwm = reverse_max_pwm;
     }
     int left = abs(target.left), right = abs(target.right);
     int peak = left > right ? left : right;

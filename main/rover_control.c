@@ -1,5 +1,6 @@
 #include "rover_control.h"
 #include "nav.h"
+#include "network_config.h"
 #include <limits.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -16,9 +17,11 @@ typedef enum { RUNNING, PROVISIONING, RESTARTING } control_phase_t;
 static SemaphoreHandle_t lock;
 static esp_timer_handle_t restart_timer;
 static atomic_int phase = RUNNING;
+static atomic_uint pad_generation;
 static control_phase_t before_restart;
 static bool startup_arm_pending = true;
-static int epoch, retired[RETIRED_SESSIONS];
+static atomic_int epoch;
+static int retired[RETIRED_SESSIONS];
 static unsigned next_retired;
 static int64_t invalidated_at = -1;
 static struct { motion_source_t source; uint32_t ticket; int session; } remote;
@@ -31,7 +34,7 @@ bool control_restarting(void) { return atomic_load(&phase) == RESTARTING; }
 bool control_provisioning(void) { return atomic_load(&phase) == PROVISIONING; }
 bool control_motion_available_locked(void) { return !control_restarting() && !remote.source; }
 motion_source_t control_remote_source_locked(void) { return remote.source; }
-int control_remote_epoch_locked(void) { return epoch; }
+int control_stop_epoch(void) { return epoch; }
 
 static bool session_retired(int session)
 {
@@ -63,6 +66,7 @@ static void stop_locked(bool disarm)
     // Invalidate even a START that has not reached the rover yet.
     epoch = epoch == INT_MAX ? 1 : epoch + 1;
     invalidated_at = esp_timer_get_time();
+    control_invalidate_gamepad_input();
     if (disarm) startup_arm_pending = false;
     if (remote.source) end_remote(disarm ? "locked" : "remote_stopped", disarm);
     else nav_stop_locked(disarm);
@@ -70,17 +74,24 @@ static void stop_locked(bool disarm)
     next_retired = 0;
 }
 
-bool control_arm(motion_source_t source, int64_t received_at)
+static bool arm_locked(motion_source_t source, int64_t received_at)
 {
-    control_lock();
     bool allowed = control_motion_available_locked() && nav_idle_locked();
     if (source == SRC_GAMEPAD) {
         allowed = allowed && received_at > invalidated_at &&
-                  drive_input_fresh(esp_timer_get_time(), received_at + DRIVE_PAD_LEASE_US) &&
-                  !motion_status().drive_blocked;
+                  drive_input_fresh(esp_timer_get_time(), received_at + DRIVE_PAD_LEASE_US);
     }
     bool armed = allowed && motion_arm(false);
     if (armed) startup_arm_pending = false;
+    return armed;
+}
+
+bool control_web_arm_locked(void) { return arm_locked(SRC_WEB, 0); }
+
+bool control_arm(motion_source_t source, int64_t received_at)
+{
+    control_lock();
+    bool armed = arm_locked(source, received_at);
     control_unlock();
     return armed;
 }
@@ -107,7 +118,7 @@ void control_wifi_lost(void)
     motion_status_t chassis = motion_status();
     bool gamepad_driving = remote.source == SRC_GAMEPAD && chassis.ticket == remote.ticket &&
                            chassis.result == MOTION_RUNNING;
-    if (!gamepad_driving) stop_locked(true);
+    if (!gamepad_driving) stop_locked(false);
     audio_network_lost();
     control_unlock();
 }
@@ -171,7 +182,22 @@ static void begin_remote(motion_source_t source, uint32_t ticket, int session)
     nav_note_remote_locked("remote_moving");
 }
 
-bool control_web_start(action_t action, int speed, int session, int request_epoch)
+static int64_t web_deadline(int64_t issued_ms)
+{
+    int64_t now = esp_timer_get_time();
+    // Use the time the browser sent the input, including time spent in transit.
+    if (issued_ms < 0 || issued_ms > now / 1000) return 0;
+    return issued_ms * 1000 + DRIVE_WEB_LEASE_US;
+}
+
+bool control_web_command_fresh_locked(int request_epoch, int64_t issued_ms)
+{
+    int64_t now_ms = esp_timer_get_time() / 1000;
+    return request_epoch == epoch && issued_ms >= 0 && issued_ms <= now_ms &&
+           now_ms - issued_ms < 2000;
+}
+
+bool control_web_start(action_t action, int speed, int session, int request_epoch, int64_t issued_ms)
 {
     drive_target_t target = remote_target(action, speed);
     if (session <= 0 || !drive_has_input(target)) return false;
@@ -179,7 +205,7 @@ bool control_web_start(action_t action, int speed, int session, int request_epoc
     uint32_t ticket = 0;
     if (control_motion_available_locked() && nav_planner_idle_locked() &&
         request_epoch == epoch && !session_retired(session)) {
-        ticket = motion_drive(0, target, esp_timer_get_time() + DRIVE_WEB_LEASE_US);
+        ticket = motion_drive(0, target, web_deadline(issued_ms), SRC_REMOTE);
         if (ticket) begin_remote(SRC_REMOTE, ticket, session);
     }
     control_unlock();
@@ -191,22 +217,22 @@ static bool web_owns_remote(int session, int request_epoch)
     return remote.source == SRC_REMOTE && remote.session == session && request_epoch == epoch;
 }
 
-bool control_web_update(action_t action, int speed, int session, int request_epoch)
+bool control_web_update(action_t action, int speed, int session, int request_epoch, int64_t issued_ms)
 {
     drive_target_t target = remote_target(action, speed);
     if (!drive_has_input(target)) return false;
     control_lock();
     bool accepted = web_owns_remote(session, request_epoch) &&
-        motion_drive(remote.ticket, target, esp_timer_get_time() + DRIVE_WEB_LEASE_US);
+        motion_drive(remote.ticket, target, web_deadline(issued_ms), SRC_REMOTE);
     control_unlock();
     return accepted;
 }
 
-bool control_web_keep(int session, int request_epoch)
+bool control_web_keep(int session, int request_epoch, int64_t issued_ms)
 {
     control_lock();
     bool accepted = web_owns_remote(session, request_epoch) &&
-        motion_drive_keep(remote.ticket, esp_timer_get_time() + DRIVE_WEB_LEASE_US);
+        motion_drive_keep(remote.ticket, web_deadline(issued_ms));
     control_unlock();
     return accepted;
 }
@@ -222,18 +248,39 @@ void control_web_release(int session, int request_epoch)
     control_unlock();
 }
 
-uint32_t control_gamepad_drive(uint32_t ticket, drive_target_t target, int64_t received_at)
+unsigned control_gamepad_generation(void) { return atomic_load(&pad_generation); }
+void control_invalidate_gamepad_input(void) { atomic_fetch_add(&pad_generation, 1); }
+
+bool control_gamepad_arm_report(int64_t received_at, unsigned generation)
 {
     control_lock();
+    bool armed = generation == control_gamepad_generation() && arm_locked(SRC_GAMEPAD, received_at);
+    control_unlock();
+    return armed;
+}
+
+uint32_t control_gamepad_drive_report(uint32_t ticket, drive_target_t target, int64_t received_at,
+                                      unsigned generation)
+{
+    control_lock();
+    // The chassis expires leases itself. Reap a finished owner before a new
+    // gesture, even when the optional map planner couldn't start.
+    if (!ticket) control_tick_locked();
     bool owner = ticket ? remote.source == SRC_GAMEPAD && remote.ticket == ticket :
-                          !remote.source && nav_planner_idle_locked();
+                          !remote.source && nav_idle_locked();
     uint32_t accepted = 0;
-    if (owner && !control_restarting() && received_at > invalidated_at) {
-        accepted = motion_drive(ticket, target, received_at + DRIVE_PAD_LEASE_US);
+    if (owner && !control_restarting() && received_at > invalidated_at &&
+        generation == control_gamepad_generation()) {
+        accepted = motion_drive(ticket, target, received_at + DRIVE_PAD_LEASE_US, SRC_GAMEPAD);
         if (accepted && !ticket) begin_remote(SRC_GAMEPAD, accepted, 0);
     }
     control_unlock();
     return accepted;
+}
+
+uint32_t control_gamepad_drive(uint32_t ticket, drive_target_t target, int64_t received_at)
+{
+    return control_gamepad_drive_report(ticket, target, received_at, control_gamepad_generation());
 }
 
 void control_gamepad_release(uint32_t ticket)
@@ -246,7 +293,7 @@ void control_gamepad_release(uint32_t ticket)
 
 void control_tick_locked(void)
 {
-    if (startup_arm_pending && (network_wifi_up() || audio_local_commands_ready()) && motion_arm(true)) {
+    if (startup_arm_pending && network_config_trusted() && (network_wifi_up() || audio_local_commands_ready()) && motion_arm(true)) {
         startup_arm_pending = false;
     }
     if (!remote.source) return;

@@ -13,6 +13,7 @@ enum {
 };
 
 typedef struct {
+    bool wake_reply;
     int echo_rms, playback_rms, started_ms, candidate_ms, candidate_gaps_ms, candidate_peak;
     int silence_ms, render_quiet_ms, confirmed_ms, silent_mic_ms, retry_ms;
 } barge_in_t;
@@ -27,6 +28,9 @@ static inline void barge_in_reference(barge_in_t *state, int rms, int block_ms)
 
 static inline bool barge_in_near_mic(const barge_in_t *state)
 {
+    // Up to 96 ms can already be queued to TX. A soft wake-reply probe
+    // must hear near-end speech after the queued audio and acoustic tail.
+    if (state->wake_reply) return state->silence_ms >= 216 && state->render_quiet_ms >= 120;
     return state->silence_ms >= BARGE_ECHO_SETTLE_MS && state->render_quiet_ms >= BARGE_RENDER_QUIET_MS;
 }
 
@@ -56,13 +60,18 @@ static inline bool barge_in_step(barge_in_t *state, int rms, bool speech, int th
     // Learn residual playback energy between speech candidates. A transient
     // alone must never end playback. Confirm it with the speaker paused.
     int echo_margin = state->echo_rms / 2 + threshold / 8;
-    int onset_floor = threshold + 2 * state->playback_rms;
-    bool candidate = state->started_ms >= BARGE_ECHO_LEARN_MS && state->retry_ms <= 0 &&
-                     speech && rms >= onset_floor && rms >= state->echo_rms + echo_margin;
+    // After an explicit wake a soft AEC onset can pause its acknowledgement.
+    // Only speech confirmed with the speaker quiet can start recognition.
+    bool onset = state->wake_reply ? rms >= threshold :
+        state->started_ms >= BARGE_ECHO_LEARN_MS && rms >= threshold + 2 * state->playback_rms &&
+        rms >= state->echo_rms + echo_margin;
+    bool candidate = state->retry_ms <= 0 && speech && onset;
     if (candidate) {
         state->candidate_ms += block_ms;
         if (rms > state->candidate_peak) state->candidate_peak = rms;
-        if (state->candidate_ms >= BARGE_VOICE_START_MS) state->silence_ms = block_ms;
+        if (state->candidate_ms >= (state->wake_reply ? 64 : BARGE_VOICE_START_MS)) {
+            state->silence_ms = block_ms;
+        }
     } else {
         if (state->started_ms < BARGE_ECHO_LEARN_MS) state->started_ms += block_ms;
         state->retry_ms -= state->retry_ms > 0 ? block_ms : 0;

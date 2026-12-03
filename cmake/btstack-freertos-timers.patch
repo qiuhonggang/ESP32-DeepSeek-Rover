@@ -1,0 +1,29 @@
+--- a/platform/freertos/btstack_run_loop_freertos.c
++++ b/platform/freertos/btstack_run_loop_freertos.c
+@@ -192,16 +192,20 @@
+         // wait for timeout or event group/task notification
+         int32_t timeout_next_timer_ms = btstack_run_loop_base_get_time_until_timeout(now);
+ 
+-        uint32_t timeout_ms = portMAX_DELAY;
++        TickType_t timeout_ticks = portMAX_DELAY;
+         if (timeout_next_timer_ms >= 0){
+-            timeout_ms = (uint32_t) timeout_next_timer_ms;
++            timeout_ticks = pdMS_TO_TICKS((uint32_t) timeout_next_timer_ms);
++            // A sub-tick timer must give lower-priority tasks a chance to run.
++            if ((timeout_next_timer_ms > 0) && (timeout_ticks == 0)){
++                timeout_ticks = 1;
++            }
+         }
+ 
+-        log_debug("RL: wait with timeout %u", (int) timeout_ms);
++        log_debug("RL: wait with timeout %u ticks", (unsigned int) timeout_ticks);
+ #ifdef HAVE_FREERTOS_TASK_NOTIFICATIONS
+-        xTaskNotifyWait(pdFALSE, 0xffffffff, NULL, pdMS_TO_TICKS(timeout_ms));
+-#else
+-        xEventGroupWaitBits(btstack_run_loop_event_group, EVENT_GROUP_FLAG_RUN_LOOP, 1, 0, pdMS_TO_TICKS(timeout_ms));
++        xTaskNotifyWait(pdFALSE, 0xffffffff, NULL, timeout_ticks);
++#else
++        xEventGroupWaitBits(btstack_run_loop_event_group, EVENT_GROUP_FLAG_RUN_LOOP, 1, 0, timeout_ticks);
+ #endif
+     }
+ }

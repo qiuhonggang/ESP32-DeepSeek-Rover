@@ -6,8 +6,11 @@
 #include "nav.h"
 #include "rover_control.h"
 #include "robot.h"
+#include "recording_pcm.h"
+#include "tts_pcm_queue.h"
 #include "tts_text.h"
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,6 +24,7 @@
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
@@ -28,9 +32,11 @@
 #define FLASH_URL "https://api.deepseek.com/chat/completions"
 #define TTS_URL "https://api.deepseek.com/v1/tools/tts"
 #define TTS_WS_URL "wss://api.deepseek.com/v1/tools/tts"
-#define MAX_RECORD_BYTES (SAMPLE_RATE * 2 * 12)
 #define JSON_CAPACITY 8192
-#define TTS_MAX_BYTES (PCM_TTS_INPUT_RATE * 2 * 25)
+#define TTS_MAX_BYTES (PCM_TTS_INPUT_RATE * 2 * 90)
+#define TTS_QUEUE_LIMIT (PCM_TTS_INPUT_RATE * 2 * 25)
+#define TTS_QUEUE_TARGET (PCM_TTS_INPUT_RATE * 2 * 4)
+#define TTS_WS_STACK_BYTES 6144
 #define HTTP_POST_TIMEOUT_MS 7000
 #define ASR_WRITE_TIMEOUT_MS 3000
 #define HTTP_BODY_POLL_MS 250
@@ -49,20 +55,37 @@ typedef struct {
     int64_t captured_at;
     uint32_t speech_end_ms;
     uint16_t wake_at_ms;
+    int noise_rms;
     direction_t direction;
     job_type_t type;
-    bool wake_detected, has_unseparated, used_separation, stop_only, compare_asr, acoustic_forward, followup;
-    _Alignas(int16_t) uint8_t data[];
+    bool wake_detected, stop_only, compare_asr, acoustic_forward, followup;
+    recording_raw_t raw;
+    uint8_t *data;
 } utterance_t;
 
 typedef struct { const void *data; size_t length; } part_t;
 typedef struct { esp_http_client_handle_t client; int http_status; bool upload_failed; } post_t;
 
-static utterance_t *recording;
+static utterance_t recording;
 static QueueHandle_t jobs, retired_tts;
+static SemaphoreHandle_t jobs_lock;
 static atomic_bool tts_reaper_ready, tts_ws_busy;
 static SemaphoreHandle_t status_lock;
-static char phase[32] = "idle", last_text[243], last_reply[301];
+static TaskHandle_t cloud_worker;
+static char phase[32] = "idle", last_text[243], short_preview[301];
+static char *long_preview;
+static bool preview_truncated;
+static uint32_t memory_failures;
+static const char *last_memory_failure = "";
+static void memory_error(const char *stage)
+{
+    xSemaphoreTake(status_lock, portMAX_DELAY);
+    ++memory_failures;
+    last_memory_failure = stage;
+    strlcpy(phase, "no_memory", sizeof(phase));
+    xSemaphoreGive(status_lock);
+}
+
 static char last_intent[32];
 static bool last_intent_local;
 static int last_http;
@@ -103,10 +126,29 @@ static void record_usage(const cJSON *body)
 static void status(const char *state, int http, const char *text, const char *answer)
 {
     xSemaphoreTake(status_lock, portMAX_DELAY);
-    strlcpy(phase, state, sizeof(phase));
+    bool keep_memory_error = !strcmp(phase, "no_memory") &&
+        (!strcmp(state, "audio_abort") || !strcmp(state, "asr_response") || !strcmp(state, "asr_error") ||
+         !strcmp(state, "flash_error") || !strcmp(state, "tts_error"));
+    if (!keep_memory_error) strlcpy(phase, state, sizeof(phase));
     last_http = http;
     if (text) text_copy(last_text, sizeof(last_text), text);
-    if (answer) text_copy(last_reply, sizeof(last_reply), answer);
+    if (answer) {
+        size_t bytes = strlen(answer);
+        if (bytes < sizeof(short_preview)) {
+            free(long_preview);
+            long_preview = NULL;
+            preview_truncated = false;
+        } else if (!long_preview && !preview_truncated) {
+            long_preview = heap_caps_malloc(ROVER_REPLY_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!long_preview) {
+                preview_truncated = true;
+                ++memory_failures;
+                last_memory_failure = "reply_preview";
+            }
+        }
+        text_copy(long_preview ? long_preview : short_preview,
+                  long_preview ? ROVER_REPLY_BYTES : sizeof(short_preview), answer);
+    }
     xSemaphoreGive(status_lock);
 }
 
@@ -123,7 +165,24 @@ static hardware_context_t snapshot_hardware(direction_t direction)
     return hardware;
 }
 
-cJSON *cloud_json(void)
+static void add_memory_status_locked(cJSON *json)
+{
+    cJSON_AddNumberToObject(json, "memory_failures", memory_failures);
+    cJSON_AddStringToObject(json, "last_memory_failure", last_memory_failure);
+}
+
+cJSON *cloud_memory_json(void)
+{
+    cJSON *json = cJSON_CreateObject();
+    if (json) {
+        xSemaphoreTake(status_lock, portMAX_DELAY);
+        add_memory_status_locked(json);
+        xSemaphoreGive(status_lock);
+    }
+    return json;
+}
+
+static cJSON *cloud_status_json(bool diagnostics, bool details)
 {
     cJSON *json = cJSON_CreateObject();
     if (!json) return NULL;
@@ -131,25 +190,35 @@ cJSON *cloud_json(void)
     cJSON_AddStringToObject(json, "phase", phase);
     cJSON_AddNumberToObject(json, "http", last_http);
     cJSON_AddStringToObject(json, "transcript", last_text);
-    cJSON_AddStringToObject(json, "reply", last_reply);
+    cJSON_AddStringToObject(json, "reply", long_preview ? long_preview : short_preview);
+    cJSON_AddBoolToObject(json, "reply_preview_truncated", preview_truncated);
     cJSON_AddStringToObject(json, "intent", last_intent);
     cJSON_AddBoolToObject(json, "intent_local", last_intent_local);
+    bool include_hardware = has_hardware;
+    hardware_context_t hardware_snapshot = last_hardware;
+    if (diagnostics) add_memory_status_locked(json);
+    xSemaphoreGive(status_lock);
+    cJSON_AddBoolToObject(json, "worker_ready", atomic_load(&initialized));
     cJSON_AddBoolToObject(json, "ready", network_ready() && atomic_load(&initialized));
     cJSON_AddBoolToObject(json, "debug_busy", atomic_load(&text_debug_busy));
-    cJSON_AddNumberToObject(json, "flash_first_ms", atomic_load(&flash_first_ms));
-    cJSON_AddNumberToObject(json, "flash_complete_ms", atomic_load(&flash_complete_ms));
-    cJSON_AddNumberToObject(json, "tts_first_ms", atomic_load(&tts_first_ms));
     const char *paths[] = {"", "deepseek_ws", "deepseek_http", "local"};
     cJSON_AddStringToObject(json, "tts_path", paths[atomic_load(&tts_path)]);
     cJSON_AddBoolToObject(json, "tts_local", robot_config.tts_local);
+    if (!details) return json;
+    cJSON_AddNumberToObject(json, "flash_first_ms", atomic_load(&flash_first_ms));
+    cJSON_AddNumberToObject(json, "flash_complete_ms", atomic_load(&flash_complete_ms));
+    cJSON_AddNumberToObject(json, "tts_first_ms", atomic_load(&tts_first_ms));
     cJSON_AddNumberToObject(json, "asr_ms", atomic_load(&asr_ms));
-    cJSON_AddNumberToObject(json, "asr_preprocess_ms", atomic_load(&asr_preprocess_ms));
-    cJSON_AddNumberToObject(json, "asr_audio_bytes", atomic_load(&asr_audio_bytes));
-    cJSON_AddNumberToObject(json, "asr_audio_hz", atomic_load(&asr_audio_hz));
-    cJSON_AddNumberToObject(json, "asr_requests", atomic_load(&asr_requests));
-    cJSON_AddNumberToObject(json, "asr_connect_ms", atomic_load(&asr_connect_ms));
-    cJSON_AddNumberToObject(json, "asr_upload_ms", atomic_load(&asr_upload_ms));
-    cJSON_AddNumberToObject(json, "asr_headers_ms", atomic_load(&asr_headers_ms));
+    if (diagnostics) {
+        if (cloud_worker) cJSON_AddNumberToObject(json, "worker_stack_free", uxTaskGetStackHighWaterMark(cloud_worker));
+        cJSON_AddNumberToObject(json, "asr_preprocess_ms", atomic_load(&asr_preprocess_ms));
+        cJSON_AddNumberToObject(json, "asr_audio_bytes", atomic_load(&asr_audio_bytes));
+        cJSON_AddNumberToObject(json, "asr_audio_hz", atomic_load(&asr_audio_hz));
+        cJSON_AddNumberToObject(json, "asr_requests", atomic_load(&asr_requests));
+        cJSON_AddNumberToObject(json, "asr_connect_ms", atomic_load(&asr_connect_ms));
+        cJSON_AddNumberToObject(json, "asr_upload_ms", atomic_load(&asr_upload_ms));
+        cJSON_AddNumberToObject(json, "asr_headers_ms", atomic_load(&asr_headers_ms));
+    }
     cJSON_AddNumberToObject(json, "first_play_ms", atomic_load(&first_play_ms));
     cJSON_AddNumberToObject(json, "tts_ws_ms", atomic_load(&tts_ws_ms));
     cJSON_AddBoolToObject(json, "http_reused", atomic_load(&http_reused));
@@ -157,43 +226,83 @@ cJSON *cloud_json(void)
     cJSON_AddNumberToObject(json, "completion_tokens", atomic_load(&completion_tokens));
     cJSON_AddNumberToObject(json, "cached_tokens", atomic_load(&cached_tokens));
     cJSON_AddStringToObject(json, "voice_pace", voice_pace_name(atomic_load(&voice_pace)));
-    if (has_hardware) cJSON_AddItemToObject(json, "hardware", harness_hardware_json(&last_hardware));
-    xSemaphoreGive(status_lock);
+    if (include_hardware) {
+        cJSON *hardware = harness_hardware_json(&hardware_snapshot);
+        if (!hardware || !cJSON_AddItemToObjectCS(json, "hardware", hardware)) {
+            cJSON_Delete(hardware);
+            cJSON_Delete(json);
+            json = NULL;
+        }
+    }
     return json;
+}
+
+cJSON *cloud_json(bool diagnostics)
+{
+    return cloud_status_json(diagnostics, true);
+}
+
+cJSON *cloud_voice_json(bool details)
+{
+    return cloud_status_json(false, details);
+}
+
+static void release_payload(utterance_t *job)
+{
+    recording_raw_clear(&job->raw);
+    free(job->data);
+    job->data = NULL;
+    job->bytes = 0;
 }
 
 static void release_job(utterance_t *job)
 {
     if (job->type >= JOB_TEXT_CHAT) {
+        audio_end_dialog(job->id);
         atomic_store(&text_debug_busy, false);
     }
-    free(job);
+    release_payload(job);
+}
+
+// Only producers take jobs_lock. The worker either takes the queued job first
+// or leaves it for cancellation. A newer producer cannot replace it mid-check.
+static void discard_stale_job_locked(uint32_t cancelled)
+{
+    utterance_t queued;
+    if (xQueuePeek(jobs, &queued, 0) == pdTRUE &&
+        (queued.id == cancelled || !audio_turn_is_current(queued.id)) &&
+        xQueueReceive(jobs, &queued, 0) == pdTRUE) release_job(&queued);
 }
 
 bool cloud_debug_text(const char *text, const char *command)
 {
     bool speak_only = !strcmp(command, "debug_tts");
+    bool intent_test = !strcmp(command, "debug_intent");
     if (!text || !text[0] || !atomic_load(&initialized) ||
-        (!network_ready() && !(speak_only && robot_config.tts_local))) return false;
+        (!network_ready() && !intent_test && !(speak_only && robot_config.tts_local))) return false;
     size_t bytes = strlen(text);
-    if (bytes > (speak_only ? sizeof(last_reply) - 1 : sizeof(last_text) - 1) ||
+    if (bytes > (speak_only ? 300 : sizeof(last_text) - 1) ||
         atomic_exchange(&text_debug_busy, true)) return false;
-    utterance_t *job = malloc(sizeof(*job) + bytes + 1);
-    if (!job) {
+    utterance_t job = {.type = speak_only ? JOB_TEXT_TTS :
+        !strcmp(command, "debug_stream") ? JOB_TEXT_STREAM :
+        !strcmp(command, "debug_intent") ? JOB_TEXT_INTENT : JOB_TEXT_CHAT,
+        .data = (uint8_t *)strdup(text)};
+    if (!job.data) {
+        memory_error("debug_text");
         atomic_store(&text_debug_busy, false);
         return false;
     }
-    *job = (utterance_t){.type = speak_only ? JOB_TEXT_TTS :
-        !strcmp(command, "debug_stream") ? JOB_TEXT_STREAM :
-        !strcmp(command, "debug_intent") ? JOB_TEXT_INTENT : JOB_TEXT_CHAT};
-    memcpy(job->data, text, bytes + 1);
+    bool queued = false;
+    xSemaphoreTake(jobs_lock, portMAX_DELAY);
+    discard_stale_job_locked(0);
     if (uxQueueSpacesAvailable(jobs)) {
-        job->id = audio_begin_debug_turn();
-        if (job->id && xQueueSend(jobs, &job, 0) == pdTRUE) return true;
-        if (job->id) audio_cancel_turn(job->id);
+        job.id = audio_begin_debug_turn();
+        queued = job.id && xQueueSend(jobs, &job, 0) == pdTRUE;
+        if (job.id && !queued) audio_cancel_turn(job.id);
     }
-    release_job(job);
-    return false;
+    xSemaphoreGive(jobs_lock);
+    if (!queued) release_job(&job);
+    return queued;
 }
 
 bool cloud_uplink(const uplink_t *packet)
@@ -213,19 +322,16 @@ bool cloud_uplink(const uplink_t *packet)
     // Recording ownership is confined to the I2S/audio task. The job transfers
     // ownership to the HTTPS task only after its audio_end.
     if (packet->type == UP_WAKE) {
-        free(recording);
-        recording = NULL;
+        release_payload(&recording);
+        xSemaphoreTake(jobs_lock, portMAX_DELAY);
+        discard_stale_job_locked(0);
+        xSemaphoreGive(jobs_lock);
         if (!network_ready()) return false;
-        size_t capacity = packet->keep_unseparated ? 2 * MAX_RECORD_BYTES : MAX_RECORD_BYTES;
-        recording = heap_caps_malloc(sizeof(*recording) + capacity, MALLOC_CAP_SPIRAM);
-        if (!recording && capacity > MAX_RECORD_BYTES) {
-            capacity = MAX_RECORD_BYTES;
-            recording = heap_caps_malloc(sizeof(*recording) + capacity, MALLOC_CAP_SPIRAM);
-        }
-        if (!recording) return false;
-        *recording = (utterance_t){.id = packet->id, .type = packet->asr_only ? JOB_ASR_ONLY : JOB_VOICE,
+        uint8_t *pcm = heap_caps_malloc(RECORDING_MAX_BYTES, MALLOC_CAP_SPIRAM);
+        if (!pcm) { memory_error("recording"); return false; }
+        recording = (utterance_t){.data = pcm, .id = packet->id, .type = packet->asr_only ? JOB_ASR_ONLY : JOB_VOICE,
                                    .compare_asr = packet->asr_only && packet->compare_asr,
-                                   .has_unseparated = capacity > MAX_RECORD_BYTES};
+                                   .raw.enabled = packet->keep_unseparated};
         xSemaphoreTake(status_lock, portMAX_DELAY);
         has_hardware = false;
         xSemaphoreGive(status_lock);
@@ -233,10 +339,10 @@ bool cloud_uplink(const uplink_t *packet)
         return true;
     }
     if (packet->type == UP_INTERRUPT || packet->type == UP_ABORT || packet->type == UP_LOCAL_REWAKE) {
-        if (recording && (packet->id == 0 || packet->id == recording->id)) {
-            free(recording);
-            recording = NULL;
-        }
+        if (packet->id == 0 || packet->id == recording.id) release_payload(&recording);
+        xSemaphoreTake(jobs_lock, portMAX_DELAY);
+        discard_stale_job_locked(packet->id);
+        xSemaphoreGive(jobs_lock);
         if (packet->type == UP_LOCAL_REWAKE) {
             atomic_store(&asr_failures, 0);
             status("rewake", 0, "", "");
@@ -244,43 +350,45 @@ bool cloud_uplink(const uplink_t *packet)
         else status(packet->type == UP_INTERRUPT ? "interrupted" : "audio_abort", 0, NULL, NULL);
         return true;
     }
-    if (!recording || packet->id != recording->id) return false;
+    if (!recording.data || packet->id != recording.id) return false;
     if (packet->type == UP_AUDIO) {
-        if (!packet->pcm || !packet->bytes || recording->bytes + packet->bytes > MAX_RECORD_BYTES) return false;
-        memcpy(recording->data + recording->bytes, packet->pcm, packet->bytes);
-        if (recording->has_unseparated) {
-            const int16_t *raw = packet->unseparated_pcm ? packet->unseparated_pcm : packet->pcm;
-            memcpy(recording->data + MAX_RECORD_BYTES + recording->bytes, raw, packet->bytes);
-            if (!recording->used_separation) {
-                recording->used_separation = memcmp(raw, packet->pcm, packet->bytes) != 0;
-            }
-        }
-        recording->bytes += packet->bytes;
+        if (!packet->pcm || !packet->bytes || packet->bytes > RECORDING_MAX_BYTES - recording.bytes) return false;
+        uint8_t *stored = recording.data + recording.bytes;
+        memcpy(stored, packet->pcm, packet->bytes);
+        const uint8_t *raw = packet->unseparated_pcm && packet->unseparated_pcm != packet->pcm
+            ? (const uint8_t *)packet->unseparated_pcm : stored;
+        recording_raw_append(&recording.raw, recording.data, recording.bytes, raw, packet->bytes);
+        recording.bytes += packet->bytes;
         return true;
     }
     if (packet->type == UP_END) {
-        utterance_t *new_job = recording;
-        recording = NULL;
-        new_job->captured_at = esp_timer_get_time();
-        new_job->speech_end_ms = packet->at_ms;
-        new_job->direction = packet->direction;
-        new_job->wake_detected = packet->wake_detected;
-        new_job->stop_only = packet->stop_only;
-        new_job->acoustic_forward = packet->acoustic_forward;
-        new_job->followup = packet->followup;
-        new_job->wake_at_ms = packet->wake_at_ms;
+        utterance_t job = recording;
+        recording = (utterance_t){0};
+        job.captured_at = esp_timer_get_time();
+        job.speech_end_ms = packet->at_ms;
+        job.direction = packet->direction;
+        job.wake_detected = packet->wake_detected;
+        job.stop_only = packet->stop_only;
+        job.acoustic_forward = packet->acoustic_forward;
+        job.followup = packet->followup;
+        job.wake_at_ms = packet->wake_at_ms;
+        job.noise_rms = audio_status(false).noise_rms;
         size_t tail = (size_t)packet->tail_ms * (SAMPLE_RATE / 1000) * sizeof(int16_t);
-        if (tail < new_job->bytes && new_job->bytes - tail >= 4800) new_job->bytes -= tail;
-        if (new_job->bytes < 4800 || !network_ready()) {
-            free(new_job);
+        if (tail && tail < job.bytes && job.bytes - tail >= 4800) {
+            job.bytes -= tail;
+            recording_raw_trim(&job.raw, job.data, job.bytes);
+        }
+        if (job.bytes < 4800 || !network_ready()) {
+            release_job(&job);
             status("audio_abort", 0, NULL, NULL);
             return false;
         }
-        if (xQueueSend(jobs, &new_job, 0) == pdTRUE) return true;
-        utterance_t *stale;
-        if (xQueueReceive(jobs, &stale, 0) == pdTRUE) release_job(stale);
-        if (xQueueSend(jobs, &new_job, 0) == pdTRUE) return true;
-        free(new_job);
+        xSemaphoreTake(jobs_lock, portMAX_DELAY);
+        discard_stale_job_locked(0);
+        bool queued = audio_turn_is_current(job.id) && xQueueSend(jobs, &job, 0) == pdTRUE;
+        xSemaphoreGive(jobs_lock);
+        if (!queued) release_job(&job);
+        return queued;
     }
     return false;
 }
@@ -385,6 +493,7 @@ static cJSON *read_json(post_t post, uint32_t id, bool keep_connection)
     if (!post.client) return NULL;
     char *response = heap_caps_malloc(JSON_CAPACITY, MALLOC_CAP_SPIRAM);
     cJSON *answer = NULL;
+    if (!response) memory_error("http_json");
     if (response) {
         size_t offset = 0;
         int64_t deadline = esp_timer_get_time() + 12000000;
@@ -450,7 +559,7 @@ static int request_transcript(const utterance_t *job, const uint8_t *pcm, size_t
     return post.http_status;
 }
 
-static void normalize_asr_pcm(int16_t *pcm, size_t samples, size_t speech_start)
+static int asr_gain(const int16_t *pcm, size_t samples, size_t speech_start)
 {
     int loudest = 0, peak = 0;
     for (size_t i = speech_start; i < samples; i += 320) {
@@ -468,8 +577,34 @@ static void normalize_asr_pcm(int16_t *pcm, size_t samples, size_t speech_start)
         // Scale the recording uniformly and keep its largest sample in range.
         if (gain > 8 * 256) gain = 8 * 256;
         if (peak && gain > INT16_MAX * 256 / peak) gain = INT16_MAX * 256 / peak;
-        for (size_t i = 0; i < samples; ++i) pcm[i] = (int32_t)pcm[i] * gain / 256;
+        return gain;
     }
+    return 256;
+}
+
+static void apply_asr_gain(int16_t *pcm, size_t samples, int gain)
+{
+    if (gain == 256) return;
+    for (size_t i = 0; i < samples; ++i) pcm[i] = (int32_t)pcm[i] * gain / 256;
+}
+
+static void normalize_asr_pcm(int16_t *pcm, size_t samples, size_t speech_start)
+{
+    apply_asr_gain(pcm, samples, asr_gain(pcm, samples, speech_start));
+}
+
+static asr_window_t capture_window(const utterance_t *job, size_t samples)
+{
+    asr_window_t window = job->compare_asr ? (asr_window_t){.end = samples} :
+        recording_window(&job->raw, job->data, samples, job->noise_rms);
+    if (job->wake_detected) {
+        // Keep at least one second before WakeNet's hit for joined wake and command syllables.
+        size_t hit = (size_t)job->wake_at_ms * (SAMPLE_RATE / 1000);
+        size_t earliest = hit > SAMPLE_RATE ? hit - SAMPLE_RATE : 0;
+        if (window.first > earliest) window.first = earliest;
+        if (window.end < hit && hit <= samples) window.end = samples;
+    }
+    return window;
 }
 
 static bool transcribe(utterance_t *job, char *text, size_t size)
@@ -482,13 +617,36 @@ static bool transcribe(utterance_t *job, char *text, size_t size)
                          samples <= SAMPLE_RATE * 2;
     bool short_wake = job->wake_detected && samples <= SAMPLE_RATE * 3;
     // Preserve consonants in short controls, including stop while roaming.
-    bool raw_first = short_control && job->used_separation;
-    uint8_t *primary = job->data + (raw_first ? MAX_RECORD_BYTES : 0);
-    normalize_asr_pcm((int16_t *)primary, samples, wake_trim / sizeof(int16_t));
-    ns_handle_t denoiser = short_wake || short_control ? NULL : ns_pro_create(10, 0, SAMPLE_RATE);
+    bool raw_first = short_control && !job->compare_asr && job->raw.pages;
+    if (raw_first) recording_raw_swap(&job->raw, job->data, job->bytes);
+    asr_window_t window;
+    ns_handle_t denoiser;
+    uint8_t *primary;
+    size_t selected;
+    int gain;
+    bool clean_separated;
+    for (;;) {
+        window = capture_window(job, samples);
+        selected = window.end - window.first;
+        primary = job->data + window.first * sizeof(int16_t);
+        size_t post_wake = wake_trim / sizeof(int16_t);
+        size_t speech_start = post_wake > window.first ? post_wake - window.first : 0;
+        gain = asr_gain((const int16_t *)primary, selected, speech_start < selected ? speech_start : 0);
+        clean_separated = job->raw.pages && !raw_first && window.clear_voice;
+        denoiser = short_wake || short_control || clean_separated ? NULL : ns_pro_create(10, 0, SAMPLE_RATE);
+        if ((gain == 256 && !denoiser) || recording_raw_protect(&job->raw, job->data, job->bytes,
+                window.first * sizeof(int16_t), window.end * sizeof(int16_t))) break;
+        // Still unmodified here. If preserving a second view failed, retry DSP once
+        // with the intact processed recording, exactly like a single-track capture.
+        if (denoiser) ns_destroy(denoiser);
+        if (raw_first) recording_raw_swap(&job->raw, job->data, job->bytes);
+        recording_raw_clear(&job->raw);
+        raw_first = false;
+    }
+    apply_asr_gain((int16_t *)primary, selected, gain);
     if (denoiser) {
         int16_t input[160], output[160];
-        for (size_t i = 0; i + sizeof(input) <= job->bytes && current(job->id); i += sizeof(input)) {
+        for (size_t i = 0; i + sizeof(input) <= selected * sizeof(int16_t) && current(job->id); i += sizeof(input)) {
             memcpy(input, primary + i, sizeof(input));
             ns_process(denoiser, input, output);
             memcpy(primary + i, output, sizeof(output));
@@ -498,22 +656,29 @@ static bool transcribe(utterance_t *job, char *text, size_t size)
     atomic_store(&asr_preprocess_ms, elapsed_ms(clean_started));
 
     bool has_text_field;
-    int http = request_transcript(job, primary, job->bytes, text, size, true, &has_text_field);
+    ESP_LOGI(TAG, "ASR input %u/%u ms, leading trim %u ms, clear separated=%d",
+             (unsigned)(selected / (SAMPLE_RATE / 1000)), (unsigned)(samples / (SAMPLE_RATE / 1000)),
+             (unsigned)(window.first / (SAMPLE_RATE / 1000)), clean_separated);
+    int http = request_transcript(job, primary, selected * sizeof(int16_t), text, size, true, &has_text_field);
     bool only_wake = *text && wake_trim &&
         intent_from_heard_wake(text, audio_selected_wake()).type == INTENT_REPEAT_WAKE;
-    if (!job->compare_asr && http == 200 && (job->used_separation || wake_trim) &&
+    bool alternate_track = job->raw.pages != NULL;
+    if (!job->compare_asr && http == 200 && (alternate_track || wake_trim) &&
         (!*text || only_wake) && current(job->id)) {
         // The first request retains the complete utterance. If it only
         // recognized the wake word, emphasize the remaining speech in the
         // retry, keeping the overlap before WakeNet's hit in pcm_wake_trim.
-        uint8_t *data = job->data + (job->used_separation && !raw_first ? MAX_RECORD_BYTES : 0);
-        if (job->used_separation) normalize_asr_pcm((int16_t *)data, samples, wake_trim / sizeof(int16_t));
+        uint8_t *data = job->data;
+        if (alternate_track) {
+            recording_raw_restore(&job->raw, data, job->bytes);
+            normalize_asr_pcm((int16_t *)data, samples, wake_trim / sizeof(int16_t));
+        }
         char alternate[243] = {0};
         bool alternate_has_text;
         int alternate_http = request_transcript(job, data + wake_trim, job->bytes - wake_trim,
                                                 alternate, sizeof(alternate), false, &alternate_has_text);
         ESP_LOGI(TAG, "ASR fallback %s, skipped %u ms, returned HTTP %d, %s",
-                 raw_first ? "separated" : job->used_separation ? "unseparated" : "original channel",
+                 raw_first ? "separated" : alternate_track ? "unseparated" : "original channel",
                  (unsigned)(wake_trim * 1000 / (SAMPLE_RATE * sizeof(int16_t))),
                  alternate_http, *alternate ? "text" : "no text");
         if (*alternate && (!only_wake ||
@@ -532,13 +697,22 @@ static bool transcribe(utterance_t *job, char *text, size_t size)
     return text[0] != 0;
 }
 
+static int compare_original(utterance_t *job, char *text, size_t capacity)
+{
+    if (!job->raw.pages) return 0;
+    recording_raw_restore(&job->raw, job->data, job->bytes);
+    normalize_asr_pcm((int16_t *)job->data, job->bytes / sizeof(int16_t), 0);
+    bool has_text;
+    return request_transcript(job, job->data, job->bytes, text, capacity, false, &has_text);
+}
+
 static bool chat(const char *text, bool action_only, uint32_t id,
                  const hardware_context_t *hardware, char *reply, size_t reply_size,
                  char *action, size_t action_size, char *pace, size_t pace_size)
 {
     uint32_t flash_at = esp_timer_get_time() / 1000;
     char *payload = harness_request(text, action_only, false, false, hardware);
-    if (!payload) return false;
+    if (!payload) { memory_error("request_json"); return false; }
     part_t part = {payload, strlen(payload)};
     post_t post = open_post(FLASH_URL, "application/json", &part, 1, id);
     cJSON_free(payload);
@@ -549,6 +723,8 @@ static bool chat(const char *text, bool action_only, uint32_t id,
     cJSON *message = cJSON_GetObjectItemCaseSensitive(item, "message");
     const char *content = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(message, "content"));
     cJSON *result = content ? cJSON_ParseWithOpts(content, NULL, true) : NULL;
+    const char *reason = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(item, "finish_reason"));
+    const char *failure = "flash_error";
     bool valid = false;
     if (action_only && cJSON_IsObject(result)) {
         const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "action"));
@@ -563,13 +739,21 @@ static bool chat(const char *text, bool action_only, uint32_t id,
             text_copy(pace, pace_size, speed);
         }
     } else if (!action_only) {
-        text_copy(reply, reply_size, cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "reply")));
-        valid = reply[0] != 0;
+        const char *answer = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(result, "reply"));
+        if (answer && strlen(answer) >= reply_size) failure = "reply_too_long";
+        else if (answer && *answer) {
+            strcpy(reply, answer);
+            valid = true;
+        }
+    }
+    if (reason && strcmp(reason, "stop")) {
+        valid = false;
+        failure = "reply_incomplete";
     }
     cJSON_Delete(result);
     cJSON_Delete(body);
     if (valid) atomic_store(&flash_complete_ms, elapsed_ms(flash_at));
-    if (!valid && current(id)) status("flash_error", post.http_status, NULL, NULL);
+    if (!valid && current(id)) status(failure, post.http_status, NULL, NULL);
     return valid;
 }
 
@@ -600,13 +784,13 @@ static bool speak_http(const char *reply, uint32_t id)
     atomic_store(&tts_path, TTS_DEEPSEEK_HTTP);
     uint32_t tts_at = esp_timer_get_time() / 1000;
     cJSON *payload = cJSON_CreateObject();
-    if (!payload) return false;
+    if (!payload) { memory_error("request_json"); return false; }
     cJSON_AddStringToObject(payload, "text", reply);
     cJSON_AddStringToObject(payload, "voice_id", robot_config.voice);
     cJSON_AddStringToObject(payload, "format", "pcm");
     char *encoded = cJSON_PrintUnformatted(payload);
     cJSON_Delete(payload);
-    if (!encoded) return false;
+    if (!encoded) { memory_error("tts_request"); return false; }
     part_t part = {encoded, strlen(encoded)};
     post_t post = open_post(TTS_URL, "application/json", &part, 1, id);
     cJSON_free(encoded);
@@ -627,7 +811,7 @@ static bool speak_http(const char *reply, uint32_t id)
         int16_t output[(sizeof(input) + 2) / 3];
         pcm_resampler_t resampler = {0};
         failure = "receive or queue PCM";
-        int64_t deadline = esp_timer_get_time() + 33000000;
+        int64_t deadline = esp_timer_get_time() + 95000000;
         while (ok && current(id) && esp_timer_get_time() < deadline) {
             int bytes = esp_http_client_read(post.client, (char *)input, sizeof(input));
             read_result = bytes;
@@ -646,6 +830,9 @@ static bool speak_http(const char *reply, uint32_t id)
         complete = esp_http_client_is_complete_data_received(post.client);
         ok = ok && current(id) && total >= 6 && !resampler.has_partial && complete;
         if (ok) ok = enqueue_pcm(id, output, pcm_resampler_finish_16(&resampler, output));
+        // TLS teardown may block. Let the speaker drain the last partial frame
+        // as soon as all PCM has been queued.
+        if (ok) audio_end_play(id);
     }
     esp_http_client_cleanup(post.client);
     if (ok) {
@@ -661,12 +848,20 @@ static bool speak_http(const char *reply, uint32_t id)
     return false;
 }
 
-static bool begin_local_tts(local_tts_t *stream, uint32_t id, const char *reply)
+static local_tts_t *begin_local_tts(uint32_t id, size_t capacity, const char **failure)
 {
     atomic_store(&tts_path, TTS_LOCAL);
     atomic_store(&playback_done, 0);
     atomic_store(&playback_failed, 0);
-    return local_tts_start(stream, id, reply);
+    local_tts_t *stream;
+    esp_err_t err = local_tts_start(&stream, id, capacity);
+    if (err == ESP_ERR_NO_MEM) {
+        memory_error("local_tts_task");
+        *failure = "no_memory";
+    } else if (err == ESP_ERR_INVALID_STATE) {
+        *failure = "tts_busy";
+    }
+    return stream;
 }
 
 static void report_local_playback(const local_tts_t *stream)
@@ -678,33 +873,62 @@ static void report_local_playback(const local_tts_t *stream)
     }
 }
 
-static bool drain_local_tts(local_tts_t *stream, size_t length, bool valid)
+static bool drain_local_tts(local_tts_t *stream, const char *text, size_t length, bool valid,
+                            const char **failure)
 {
-    if (valid) local_tts_publish(stream, length, true);
-    else atomic_store(&stream->cancelled, true);
-    while (!atomic_load(&stream->done)) {
+    const int64_t stall_us = 12000000, limit_us = 95000000;
+    int64_t start = esp_timer_get_time(), progressed_at = start;
+    unsigned progress = atomic_load(&stream->progress);
+    bool waiting = valid && local_tts_publish(stream, text, length, true);
+    while (waiting && !atomic_load(&stream->done) && audio_turn_is_current(stream->id)) {
         report_local_playback(stream);
-        vTaskDelay(1);
+        int64_t now = esp_timer_get_time();
+        unsigned updated = atomic_load(&stream->progress);
+        if (updated != progress) {
+            progress = updated;
+            progressed_at = now;
+        }
+        if (now - progressed_at >= stall_us || now - start >= limit_us) {
+            *failure = "tts_timeout";
+            ESP_LOGW(TAG, "Local TTS timed out (turn %" PRIu32 ")", stream->id);
+            waiting = false;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
     }
-    report_local_playback(stream);
-    return valid && stream->success && finish_playback(stream->id);
+    bool completed = waiting && atomic_load(&stream->done);
+    if (!completed) atomic_store(&stream->cancelled, true);
+    if (completed) report_local_playback(stream);
+    bool played = completed && stream->success && finish_playback(stream->id);
+    local_tts_release(stream);
+    return played;
 }
 
-static bool speak(const char *reply, uint32_t id)
+static bool speak_local(const char *reply, uint32_t id)
 {
-    if (!robot_config.tts_local) return speak_http(reply, id);
-    local_tts_t stream;
-    if (begin_local_tts(&stream, id, reply) && drain_local_tts(&stream, strlen(reply), true)) return true;
+    size_t length = strlen(reply);
+    const char *failure = "tts_error";
+    local_tts_t *stream = begin_local_tts(id, length, &failure);
+    if (stream && drain_local_tts(stream, reply, length, true, &failure)) return true;
     if (audio_turn_is_current(id)) {
-        status("tts_error", 0, NULL, NULL);
+        status(failure, 0, NULL, NULL);
         audio_recover_playback(id);
     }
     return false;
 }
 
+static bool speak(const char *reply, uint32_t id)
+{
+    return robot_config.tts_local ? speak_local(reply, id) : speak_http(reply, id);
+}
+
 typedef struct {
     esp_websocket_client_handle_t client;
-    uint8_t *pcm;
+    tts_pcm_queue_t pcm;
+    SemaphoreHandle_t pcm_lock;
+    bool pcm_closed;
+    size_t queued_bytes;
+    atomic_bool input_finished;
     atomic_uint pcm_bytes;
     atomic_uint first_pcm_at;
     uint32_t open_at, first_text_at;
@@ -718,6 +942,12 @@ static void tts_stream_event(void *context, esp_event_base_t base, int32_t event
 {
     (void)base;
     tts_stream_t *stream = context;
+    if (event == WEBSOCKET_EVENT_CONNECTED || event == WEBSOCKET_EVENT_FINISH) {
+        // These two events are dispatched synchronously from the socket task.
+        ESP_LOGI(TAG, "TTS WebSocket %s; minimum free stack %u/%u bytes",
+                 event == WEBSOCKET_EVENT_CONNECTED ? "connected" : "finished",
+                 (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)TTS_WS_STACK_BYTES);
+    }
     if (event == WEBSOCKET_EVENT_CONNECTED) {
         atomic_store(&tts_ws_ms, elapsed_ms(stream->open_at));
         atomic_store(&stream->connected, true);
@@ -734,14 +964,31 @@ static void tts_stream_event(void *context, esp_event_base_t base, int32_t event
     if (data->data_len < 0) return;
     size_t bytes = data->data_len;
     if (stream->opcode == 2) {
-        size_t offset = atomic_load(&stream->pcm_bytes);
-        if (bytes > TTS_MAX_BYTES - offset) {
-            atomic_store(&stream->failed, true);
-        } else if (bytes) {
-            memcpy(stream->pcm + offset, data->data_ptr, bytes);
-            if (!offset) atomic_store(&stream->first_pcm_at, esp_timer_get_time() / 1000);
-            atomic_store(&stream->pcm_bytes, offset + bytes);
+        xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
+        // After finish_text the cloud worker only drains PCM. Propagate
+        // backpressure to the socket without holding our queue lock. Before
+        // finish_text this callback shares the driver's receive/send mutex:
+        // retain a hard bound and never block a pending text send on itself.
+        while (!stream->pcm_closed && !atomic_load(&stream->failed) &&
+               atomic_load(&stream->input_finished) && stream->queued_bytes + bytes > TTS_QUEUE_TARGET) {
+            xSemaphoreGive(stream->pcm_lock);
+            vTaskDelay(pdMS_TO_TICKS(15));
+            xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
         }
+        if (!stream->pcm_closed && !atomic_load(&stream->failed) && bytes) {
+            size_t offset = atomic_load(&stream->pcm_bytes);
+            if (bytes > TTS_MAX_BYTES - offset || bytes > TTS_QUEUE_LIMIT - stream->queued_bytes) {
+                atomic_store(&stream->failed, true);
+            } else if (!tts_pcm_append(&stream->pcm, (const uint8_t *)data->data_ptr, bytes)) {
+                memory_error("tts_audio_queue");
+                atomic_store(&stream->failed, true);
+            } else {
+                stream->queued_bytes += bytes;
+                if (!offset) atomic_store(&stream->first_pcm_at, esp_timer_get_time() / 1000);
+                atomic_store(&stream->pcm_bytes, offset + bytes);
+            }
+        }
+        xSemaphoreGive(stream->pcm_lock);
     } else if (stream->opcode == 1) {
         if (bytes >= sizeof(stream->notice) - stream->notice_bytes) {
             atomic_store(&stream->failed, true);
@@ -768,7 +1015,10 @@ static tts_stream_t *tts_stream_open(void)
 {
     if (!atomic_load(&tts_reaper_ready) || atomic_exchange(&tts_ws_busy, true)) return NULL;
     tts_stream_t *stream = calloc(1, sizeof(*stream));
-    if (!stream) {
+    if (stream) stream->pcm_lock = xSemaphoreCreateMutex();
+    if (!stream || !stream->pcm_lock) {
+        memory_error("tts_websocket");
+        free(stream);
         atomic_store(&tts_ws_busy, false);
         return NULL;
     }
@@ -780,14 +1030,20 @@ static tts_stream_t *tts_stream_open(void)
     esp_websocket_client_config_t config = {
         .uri = uri, .headers = headers, .crt_bundle_attach = esp_crt_bundle_attach,
         .network_timeout_ms = 5500, .disable_auto_reconnect = true,
-        .task_stack = 8192, .buffer_size = 2048,
+        .task_stack = TTS_WS_STACK_BYTES, .buffer_size = 2048,
     };
-    stream->pcm = heap_caps_malloc(TTS_MAX_BYTES, MALLOC_CAP_SPIRAM);
-    if (stream->pcm) stream->client = esp_websocket_client_init(&config);
+    stream->client = esp_websocket_client_init(&config);
     memset(headers, 0, sizeof(headers));
-    if (!stream->client ||
-        esp_websocket_register_events(stream->client, WEBSOCKET_EVENT_ANY, tts_stream_event, stream) != ESP_OK ||
-        esp_websocket_client_start(stream->client) != ESP_OK) atomic_store(&stream->failed, true);
+    esp_err_t error = stream->client ? esp_websocket_register_events(stream->client, WEBSOCKET_EVENT_ANY,
+                                                                      tts_stream_event, stream) : ESP_ERR_NO_MEM;
+    if (error == ESP_OK) error = esp_websocket_client_start(stream->client);
+    if (error != ESP_OK) {
+        const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+        ESP_LOGW(TAG, "TTS WebSocket startup failed (%s); internal heap free=%u largest=%u (stack=%d)",
+                 esp_err_to_name(error), (unsigned)heap_caps_get_free_size(caps),
+                 (unsigned)heap_caps_get_largest_free_block(caps), config.task_stack);
+        atomic_store(&stream->failed, true);
+    }
     return stream;
 }
 
@@ -800,7 +1056,7 @@ static void tts_reap(void *unused)
         // esp_websocket_client_destroy waits for the socket task to exit.
         // A stalled socket must not block ASR and Flash for the next turn.
         if (stream->client) esp_websocket_client_destroy(stream->client);
-        free(stream->pcm);
+        vSemaphoreDelete(stream->pcm_lock);
         free(stream);
         atomic_store(&tts_ws_busy, false);
     }
@@ -814,7 +1070,7 @@ static bool tts_stream_send(tts_stream_t *stream, const char *text)
     if (text) cJSON_AddStringToObject(body, "text", text);
     char *encoded = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
-    if (!encoded) return false;
+    if (!encoded) { memory_error("tts_request"); return false; }
     if (text && !stream->first_text_at) stream->first_text_at = esp_timer_get_time() / 1000;
     int bytes = strlen(encoded);
     bool ok = esp_websocket_client_send_text(stream->client, encoded, bytes, pdMS_TO_TICKS(650)) == bytes;
@@ -837,13 +1093,22 @@ static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started,
     }
     enum { CHUNK_BYTES = 1024 };
     while (*consumed < available && current(id)) {
-        size_t bytes = available - *consumed;
+        const uint8_t *data;
+        xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
+        size_t bytes = tts_pcm_peek(&stream->pcm, &data);
+        xSemaphoreGive(stream->pcm_lock);
+        if (!bytes) return false;
+        if (bytes > available - *consumed) bytes = available - *consumed;
         if (bytes > CHUNK_BYTES) bytes = CHUNK_BYTES;
         int16_t output[(CHUNK_BYTES + 2) / 3];
         pcm_resampler_t next = *resampler;
-        size_t count = pcm_resample_24_to_16(&next, stream->pcm + *consumed, bytes,
+        size_t count = pcm_resample_24_to_16(&next, data, bytes,
                                               output, sizeof(output) / sizeof(output[0]));
         if (count && !audio_push_play(id, output, count * sizeof(int16_t))) break;
+        xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
+        tts_pcm_consume(&stream->pcm, bytes);
+        stream->queued_bytes -= bytes;
+        xSemaphoreGive(stream->pcm_lock);
         *resampler = next;
         *consumed += bytes;
     }
@@ -868,11 +1133,14 @@ static bool flush_stream_text(tts_stream_t *stream, char *reply, size_t *sent, s
         if (!sent_now) return false;
         *sent = ready;
     }
-    return !final || (*sent == length && tts_stream_send(stream, NULL));
+    if (!final) return true;
+    if (*sent != length || !tts_stream_send(stream, NULL)) return false;
+    atomic_store(&stream->input_finished, true);
+    return true;
 }
 
 static bool flash_stream_event(char *line, char *reply, size_t capacity, size_t *length,
-                               bool *done, bool *stopped)
+                               bool *done, bool *stopped, const char **failure)
 {
     if (strncmp(line, "data:", 5)) return true;
     const char *event = line + 5;
@@ -891,14 +1159,74 @@ static bool flash_stream_event(char *line, char *reply, size_t capacity, size_t 
     const char *finish = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(choice, "finish_reason"));
     const char *content = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(
         cJSON_GetObjectItemCaseSensitive(choice, "delta"), "content"));
-    if (content && *length < capacity - 1) {
-        text_copy(reply + *length, capacity - *length, content);
-        *length += strlen(reply + *length);
+    bool ok = true;
+    if (content) {
+        size_t bytes = strlen(content);
+        if (bytes >= capacity - *length) {
+            *failure = "reply_too_long";
+            ok = false;
+        } else {
+            memcpy(reply + *length, content, bytes + 1);
+            *length += bytes;
+        }
     }
-    if (finish) *stopped = !strcmp(finish, "stop") || !strcmp(finish, "length");
-    bool ok = !finish || *stopped;
+    if (finish) {
+        *stopped = !strcmp(finish, "stop");
+        if (!*stopped) {
+            *failure = "reply_incomplete";
+            ok = false;
+        }
+    }
     cJSON_Delete(body);
     return ok;
+}
+
+enum { FLASH_LINE_BYTES = 2048, FLASH_MAX_LINE_BYTES = 8192 };
+typedef struct {
+    char small[FLASH_LINE_BYTES];
+    char *large;
+    size_t used;
+    bool skipping;
+} flash_line_t;
+
+static bool flash_line_append(flash_line_t *line, char byte, const char **failure)
+{
+    if (line->skipping) return true;
+    if (line->used < sizeof(line->small) - 1) {
+        line->small[line->used++] = byte;
+        return true;
+    }
+    if (memcmp(line->small, "data:", 5)) {
+        line->skipping = true;
+        return true;
+    }
+    if (line->used == sizeof(line->small) - 1) {
+        if (!line->large) line->large = heap_caps_malloc(FLASH_MAX_LINE_BYTES, MALLOC_CAP_SPIRAM);
+        if (!line->large) {
+            memory_error("sse_line");
+            *failure = "no_memory";
+            return false;
+        }
+        memcpy(line->large, line->small, line->used);
+    }
+    if (line->used == FLASH_MAX_LINE_BYTES - 1) {
+        *failure = "sse_line_too_long";
+        return false;
+    }
+    line->large[line->used++] = byte;
+    return true;
+}
+
+static char *flash_line_end(flash_line_t *line)
+{
+    char *event = NULL;
+    if (!line->skipping) {
+        event = line->used < sizeof(line->small) ? line->small : line->large;
+        event[line->used] = 0;
+    }
+    line->used = 0;
+    line->skipping = false;
+    return event;
 }
 
 static bool stream_chat(const char *text, uint32_t id, bool include_context,
@@ -911,10 +1239,11 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
     atomic_store(&playback_done, 0);
     atomic_store(&playback_failed, 0);
     char *request = harness_request(text, false, include_context, true, hardware);
-    if (!request) return false;
+    if (!request) { memory_error("chat_request"); return false; }
     bool local = robot_config.tts_local;
-    local_tts_t local_stream = {0};
-    bool local_open = false, local_failed = false;
+    local_tts_t *local_stream = NULL;
+    bool local_failed = false;
+    const char *local_error = "tts_error";
     tts_stream_t *stream = local ? NULL : tts_stream_open();
     if (stream) atomic_store(&tts_path, TTS_DEEPSEEK_WS);
     part_t part = {request, strlen(request)};
@@ -922,14 +1251,15 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
     cJSON_free(request);
 
     bool started = false, done = false, stopped = false, valid = post.client != NULL;
+    const char *response_error = "flash_error";
     size_t length = 0, sent = 0, consumed = 0;
     pcm_resampler_t resampler = {0};
     if (post.client) {
         // The IDF read waits for its requested size or a timeout. Bound how
         // long partial SSE text and ready WebSocket audio can sit unprocessed.
         esp_http_client_set_timeout_ms(post.client, FLASH_STREAM_READ_MS);
-        char line[2048], input[192];
-        size_t used = 0;
+        flash_line_t line = {0};
+        char input[192];
         int64_t last_preview = 0;
         int64_t deadline = esp_timer_get_time() + 14000000;
         while (valid && !done && current(id) && esp_timer_get_time() < deadline) {
@@ -939,13 +1269,10 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
             for (int i = 0; i < bytes && valid && !done; ++i) {
                 if (input[i] == '\r') continue;
                 if (input[i] == '\n') {
-                    line[used] = 0;
-                    valid = flash_stream_event(line, reply, capacity, &length, &done, &stopped);
-                    used = 0;
-                } else if (used < sizeof(line) - 1) {
-                    line[used++] = input[i];
+                    char *event = flash_line_end(&line);
+                    if (event) valid = flash_stream_event(event, reply, capacity, &length, &done, &stopped, &response_error);
                 } else {
-                    valid = false;
+                    valid = flash_line_append(&line, input[i], &response_error);
                 }
             }
             if (length != before) {
@@ -958,16 +1285,13 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
             }
             if (local) {
                 if (valid && length != before && !local_failed) {
-                    if (!local_open && tts_text_segment(reply, length, false)) {
-                        local_open = begin_local_tts(&local_stream, id, reply);
-                        local_failed = !local_open;
-                    }
-                    if (local_open) local_tts_publish(&local_stream, length, false);
+                    if (!local_stream) local_stream = begin_local_tts(id, capacity, &local_error);
+                    local_failed = !local_stream || !local_tts_publish(local_stream, reply, length, false);
                 }
-                if (local_open) {
-                    report_local_playback(&local_stream);
-                    started = atomic_load(&local_stream.started);
-                    if (atomic_load(&local_stream.done)) local_failed = true;
+                if (local_stream) {
+                    report_local_playback(local_stream);
+                    started = atomic_load(&local_stream->started);
+                    if (atomic_load(&local_stream->done)) local_failed = true;
                 }
             } else if (stream) {
                 if (valid && atomic_load(&stream->connected) && !atomic_load(&stream->failed) &&
@@ -978,15 +1302,20 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
                 }
             }
         }
+        free(line.large);
         esp_http_client_cleanup(post.client);
     }
     valid = valid && done && stopped && length && current(id);
-    if (valid) atomic_store(&flash_complete_ms, (int)((esp_timer_get_time() - start) / 1000));
+    if (valid) {
+        atomic_store(&flash_complete_ms, (int)((esp_timer_get_time() - start) / 1000));
+        status(started ? "speaking" : "flash", 200, NULL, reply);
+    }
     if (local) {
-        if (valid && !local_open && !local_failed) local_open = begin_local_tts(&local_stream, id, reply);
-        bool played = local_open && drain_local_tts(&local_stream, length, valid && !local_failed);
+        if (valid && !local_stream && !local_failed) local_stream = begin_local_tts(id, capacity, &local_error);
+        const char *failure = valid ? local_error : response_error;
+        bool played = local_stream && drain_local_tts(local_stream, reply, length, valid && !local_failed, &failure);
         if (!played && current(id)) {
-            status(valid ? "tts_error" : "flash_error", post.http_status, NULL, NULL);
+            status(failure, post.http_status, NULL, reply);
             audio_recover_playback(id);
         }
         return played;
@@ -1000,7 +1329,7 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         valid = current(id);
     }
     if (stream && valid && flush_stream_text(stream, reply, &sent, length, true)) {
-        int64_t deadline = esp_timer_get_time() + 35000000;
+        int64_t deadline = esp_timer_get_time() + 95000000;
         while (esp_timer_get_time() < deadline &&
                tts_stream_pump(stream, id, &started, &consumed, &resampler)) {
             if (atomic_load(&stream->finished) && consumed == atomic_load(&stream->pcm_bytes)) {
@@ -1014,6 +1343,11 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
     }
     if (spoken) audio_end_play(id);
     if (stream) {
+        // Drop unplayed bytes on cancellation, even if TLS teardown is delayed.
+        xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
+        stream->pcm_closed = true;
+        tts_pcm_clear(&stream->pcm);
+        xSemaphoreGive(stream->pcm_lock);
         // Only one allocated WebSocket exists until the reaper relinquishes
         // its slot. No other producer can fill this one-entry queue.
         BaseType_t queued = xQueueSend(retired_tts, &stream, 0);
@@ -1026,13 +1360,22 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         status("tts", 0, NULL, reply);
         return speak_http(reply, id);
     }
-    status(valid ? "tts_error" : "flash_error", post.http_status, NULL, NULL);
+    status(valid ? "tts_error" : response_error, post.http_status, NULL, reply);
     audio_recover_playback(id);
     return false;
 }
 
+static const char *motion_feedback_reply(motion_feedback_t feedback)
+{
+    if (feedback == MOTION_FEEDBACK_DIRECTION) return "往哪个方向走？";
+    if (feedback == MOTION_FEEDBACK_DECLINED) return "好，不做这个动作。";
+    return NULL;
+}
+
 static const char *intent_name(intent_t intent)
 {
+    if (intent.feedback == MOTION_FEEDBACK_DIRECTION) return "clarify_direction";
+    if (intent.feedback == MOTION_FEEDBACK_DECLINED) return "declined";
     switch (intent.type) {
         case INTENT_DRIVE: return action_name(intent.action);
         case INTENT_STOP: return "stop";
@@ -1046,11 +1389,11 @@ static const char *intent_name(intent_t intent)
         case INTENT_ROAM: return "roam";
         case INTENT_REPEAT_WAKE: return "wake";
         case INTENT_VOLUME_SET:
-        case INTENT_VOLUME_CHANGE:
-        case INTENT_VOICE_PACE:
-        case INTENT_MOTOR_LOCK:
-        case INTENT_MOTOR_ENABLE:
-        case INTENT_END_DIALOG:
+        case INTENT_VOLUME_CHANGE: return "volume";
+        case INTENT_VOICE_PACE: return "voice_pace";
+        case INTENT_MOTOR_LOCK: return "emergency";
+        case INTENT_MOTOR_ENABLE: return "motor_enable";
+        case INTENT_END_DIALOG: return "end_dialog";
         case INTENT_CHAT: return "none";
     }
     return "none";
@@ -1059,15 +1402,17 @@ static const char *intent_name(intent_t intent)
 static int voice_pwm(voice_pace_t pace)
 {
     if (pace == PACE_CURRENT) pace = atomic_load(&voice_pace);
-    if (pace == PACE_SLOW) return 130;
-    if (pace == PACE_FAST) return 185;
-    return 160;
+    if (pace == PACE_SLOW) return 160;
+    if (pace == PACE_FAST) return MOTOR_MAX_PWM;
+    return 200;
 }
 
 static const char *drive_block_reason(action_t action)
 {
     motion_status_t chassis = motion_status();
     if (chassis.output_fault) return "轮子的驱动出了点问题，请大人帮我看看。";
+    if (action != BACK && chassis.blocked && !sonar_can_guard(chassis.sonar))
+        return "车头还没量清前方距离，我先停在这儿。";
     if (!chassis.armed) {
         return chassis.blocked ? "前面有东西挡着，轮子还锁着呢。" :
             "我的轮子还锁着呢，请大人在网页上启用。";
@@ -1186,10 +1531,19 @@ static const char *perform_local(intent_t intent, uint32_t id, const local_clip_
     return (*clip)->text;
 }
 
+static const char *start_approach(direction_t direction, uint32_t turn)
+{
+    const char *blocked = drive_block_reason(FORWARD);
+    if (blocked) return blocked;
+    if (!nav_approach_for_turn(direction, voice_pwm(PACE_SLOW), turn)) return "车轮正忙，等停稳再叫我。";
+    return direction == DIR_UNKNOWN ? "再叫一声，我在听方向。" : "我朝你这边来，再叫我就继续走。";
+}
+
 static const char *perform(intent_t intent, const char *text, direction_t direction, uint32_t turn)
 {
     bool accepted;
-    if (intent.type != INTENT_REMEMBER && intent.type != INTENT_MARK && nav_stop_continuous()) {
+    if (intent.type != INTENT_REMEMBER && intent.type != INTENT_MARK &&
+        (intent.type == INTENT_SUSTAIN_FORWARD ? nav_stop_other_continuous() : nav_stop_continuous())) {
         int64_t deadline = esp_timer_get_time() + 250000;
         while (current(turn) && esp_timer_get_time() < deadline && motion_status().braking) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -1210,17 +1564,8 @@ static const char *perform(intent_t intent, const char *text, direction_t direct
             return nav_roam_for_turn(voice_pwm(intent.pace), turn)
                 ? "我去附近转转。你说停，我就停。"
                 : "轮子还没准备好，等我停稳再试吧。";
-        case INTENT_APPROACH: {
-            const char *blocked = drive_block_reason(FORWARD);
-            if (blocked) return blocked;
-            direction = intent_approach_direction(text, direction);
-            if (direction == DIR_UNKNOWN) {
-                return "我还没听清你在哪边。站在车头前说：我在你前面，过来。";
-            }
-            return nav_approach_for_turn(direction, voice_pwm(PACE_SLOW), turn)
-                ? "我朝你这边来。再说几句话，我好继续找你的方向。"
-                : "我现在还不能过去，等我停稳再叫我吧。";
-        }
+        case INTENT_APPROACH:
+            return start_approach(intent_approach_direction(text, direction), turn);
         case INTENT_EXPLORE:
             return nav_explore_for_turn(turn) ? "好呀，我慢慢看看周围。" : "我还没准备好。请大人帮我准备一下吧。";
         case INTENT_GOTO:
@@ -1232,6 +1577,7 @@ static const char *perform(intent_t intent, const char *text, direction_t direct
         case INTENT_REMEMBER:
             return harness_remember(intent.argument) ? "好呀，我记住啦。" : "我现在没记下来。我们等会儿再试吧。";
         case INTENT_FACE_SOUND:
+            if (direction == DIR_CENTER) return "你的声音在车身中线上，我听不出是在前面还是后面。";
             if (direction != DIR_LEFT && direction != DIR_RIGHT) return "我还没听出你在哪边。可以再叫我一声吗？";
             accepted = nav_voice_motion(direction == DIR_LEFT ? LEFT : RIGHT, voice_pwm(PACE_CURRENT), 170, turn) != 0;
             return accepted ? "好呀，我试着转过来。" : "我现在还不能转。我们等一等吧。";
@@ -1283,9 +1629,9 @@ static void reset_timing(uint32_t id, uint32_t origin_ms)
     atomic_store(&tts_path, TTS_NONE);
 }
 
-static bool basic_motion(intent_t intent)
+static bool local_motion(intent_t intent)
 {
-    return intent.type == INTENT_STOP || (intent.type == INTENT_DRIVE &&
+    return intent.type == INTENT_APPROACH || intent.type == INTENT_STOP || (intent.type == INTENT_DRIVE &&
         intent.action >= FORWARD && intent.action <= RIGHT);
 }
 
@@ -1294,9 +1640,15 @@ static void execute_silent_motion(intent_t intent, uint32_t id, const char *text
 {
     if (!audio_turn_is_current(id)) return;
     const char *result;
-    if (intent.type == INTENT_STOP) {
-        control_stop(SRC_VOICE, false);
-        result = "已停车";
+    if (intent.type == INTENT_STOP || intent.type == INTENT_MOTOR_LOCK) {
+        control_stop(SRC_VOICE, intent.type == INTENT_MOTOR_LOCK);
+        result = intent.type == INTENT_MOTOR_LOCK ? "已急停并锁定电机" : "已停车";
+    } else if (intent.type == INTENT_SUSTAIN_FORWARD) {
+        nav_stop_other_continuous();
+        result = nav_forward_for_turn(voice_pwm(intent.pace), id) ? "已持续前进" : "车轮未就绪，持续前进未启动";
+    } else if (intent.type == INTENT_APPROACH) {
+        nav_stop_continuous();
+        result = start_approach(intent_approach_direction(text, direction), id);
     } else {
         nav_stop_continuous();
         result = drive_block_reason(intent.action);
@@ -1317,31 +1669,31 @@ static void execute_silent_motion(intent_t intent, uint32_t id, const char *text
 
 void cloud_local_voice_command(uint32_t id, voice_command_t command, direction_t direction)
 {
-    static const struct { action_t action; const char *text; } basic[] = {
-        [VOICE_CMD_FORWARD] = {FORWARD, "前进"},
-        [VOICE_CMD_BACK] = {BACK, "后退"},
-        [VOICE_CMD_LEFT] = {LEFT, "左转"},
-        [VOICE_CMD_RIGHT] = {RIGHT, "右转"},
-        [VOICE_CMD_STOP] = {STOP, "停车"},
+    static const struct { action_t action; const char *text; intent_type_t type; } basic[] = {
+        [VOICE_CMD_FORWARD] = {FORWARD, "前进", INTENT_DRIVE},
+        [VOICE_CMD_BACK] = {BACK, "后退", INTENT_DRIVE},
+        [VOICE_CMD_LEFT] = {LEFT, "左转", INTENT_DRIVE},
+        [VOICE_CMD_RIGHT] = {RIGHT, "右转", INTENT_DRIVE},
+        [VOICE_CMD_STOP] = {STOP, "停车", INTENT_STOP},
+        [VOICE_CMD_EMERGENCY] = {STOP, "急停", INTENT_MOTOR_LOCK},
+        [VOICE_CMD_SUSTAIN] = {FORWARD, "一直往前走", INTENT_SUSTAIN_FORWARD},
+        [VOICE_CMD_APPROACH] = {STOP, "往我这边走", INTENT_APPROACH},
     };
-    if (command < VOICE_CMD_FORWARD || command > VOICE_CMD_STOP) return;
+    if (command < VOICE_CMD_FORWARD || command == VOICE_CMD_NON_MOTION || command > VOICE_CMD_SUSTAIN) return;
     // This capture may have a RAM buffer for cloud fallback. Release it without
     // handing it to HTTPS, and leave no timing values from the previous turn.
-    if (recording && recording->id == id) {
-        free(recording);
-        recording = NULL;
-    }
+    if (recording.id == id) release_payload(&recording);
     reset_timing(id, esp_timer_get_time() / 1000);
     atomic_store(&asr_failures, 0);
     execute_silent_motion((intent_t){
-        .type = command == VOICE_CMD_STOP ? INTENT_STOP : INTENT_DRIVE,
+        .type = basic[command].type,
         .action = basic[command].action, .pace = PACE_CURRENT, .direct = true,
     }, id, basic[command].text, direction, true, true);
 }
 
 static void finish_silent_motion(intent_t intent, utterance_t *job, const char *text, bool parsed_locally)
 {
-    if (intent.type == INTENT_STOP || esp_timer_get_time() - job->captured_at <= 12000000) {
+    if (intent.type == INTENT_STOP || intent.type == INTENT_MOTOR_LOCK || esp_timer_get_time() - job->captured_at <= 12000000) {
         execute_silent_motion(intent, job->id, text, job->direction, false, parsed_locally);
     } else {
         report_intent(intent, parsed_locally);
@@ -1350,18 +1702,39 @@ static void finish_silent_motion(intent_t intent, utterance_t *job, const char *
     }
 }
 
-static void handle(utterance_t *job)
+static intent_t parse_command(const char *text, bool confirmed_wake)
+{
+    intent_t intent = confirmed_wake ? intent_from_heard_wake(text, audio_selected_wake()) :
+                                     intent_from_transcript(text, audio_selected_wake());
+    if (intent.feedback == MOTION_FEEDBACK_DECLINED && intent.action != STOP) {
+        motion_status_t chassis = motion_status();
+        if ((chassis.moving || chassis.result == MOTION_RUNNING) && chassis.action == intent.action)
+            return (intent_t){.type = INTENT_STOP};
+    }
+    return intent;
+}
+
+static bool firmware_intent(intent_t parsed)
+{
+    return parsed.direct || parsed.feedback || parsed.type == INTENT_REPEAT_WAKE || parsed.type == INTENT_STOP ||
+        parsed.type == INTENT_MOTOR_LOCK || parsed.type == INTENT_MOTOR_ENABLE || parsed.type == INTENT_END_DIALOG ||
+        parsed.type == INTENT_VOICE_PACE || parsed.type == INTENT_VOLUME_CHANGE || parsed.type == INTENT_VOLUME_SET;
+}
+
+static void handle(utterance_t *job, char *reply)
 {
     uint32_t id = job->id;
     bool local_test = job->type == JOB_TEXT_TTS && robot_config.tts_local;
-    if (!(local_test ? audio_turn_is_current(id) : current(id))) return;
-    char text[243] = {0}, reply[301] = {0}, action[32] = {0}, pace[8] = {0};
+    bool offline_allowed = local_test || job->type == JOB_TEXT_INTENT;
+    if (!(offline_allowed ? audio_turn_is_current(id) : current(id))) return;
+    char text[243] = {0}, action[32] = {0}, pace[8] = {0};
+    reply[0] = 0;
     reset_timing(id, job->type <= JOB_ASR_ONLY ? job->speech_end_ms : esp_timer_get_time() / 1000);
     if (job->type == JOB_TEXT_STREAM) {
         const char *prompt = (const char *)job->data;
         hardware_context_t hardware = snapshot_hardware(DIR_UNKNOWN);
         status("flash", 0, prompt, "");
-        if (stream_chat(prompt, id, false, &hardware, reply, sizeof(reply)) && current(id)) {
+        if (stream_chat(prompt, id, false, &hardware, reply, ROVER_REPLY_BYTES) && current(id)) {
             status("tts_done", 200, NULL, reply);
         }
         return;
@@ -1370,23 +1743,41 @@ static void handle(utterance_t *job)
         const char *prompt = (const char *)job->data;
         hardware_context_t hardware = snapshot_hardware(DIR_UNKNOWN);
         status("flash", 0, prompt, "");
-        if (chat(prompt, false, id, &hardware, reply, sizeof(reply), action, sizeof(action), pace, sizeof(pace)) && current(id)) {
+        if (chat(prompt, false, id, &hardware, reply, ROVER_REPLY_BYTES, action, sizeof(action), pace, sizeof(pace)) && current(id)) {
             status("flash_done", 200, NULL, reply);
         }
         return;
     }
     if (job->type == JOB_TEXT_INTENT) {
         const char *prompt = (const char *)job->data;
-        intent_t parsed = intent_from_transcript(prompt, audio_selected_wake());
-        if (parsed.direct || parsed.type == INTENT_REPEAT_WAKE) {
-            snprintf(reply, sizeof(reply), "固件直接识别 %s", intent_name(parsed));
+        report_intent((intent_t){.type = INTENT_CHAT}, true);
+        intent_t parsed = parse_command(prompt, false);
+        const char *feedback = motion_feedback_reply(parsed.feedback);
+        if (feedback) {
+            report_intent(parsed, true);
+            status("intent_done", 200, prompt, feedback);
+            return;
+        }
+        if (firmware_intent(parsed)) {
+            report_intent(parsed, true);
+            snprintf(reply, ROVER_REPLY_BYTES, "固件直接识别 %s%s", intent_name(parsed),
+                     parsed.needs_acoustic_forward ? "；实际行驶还需 MultiNet 同时确认" : "");
             status("intent_done", 200, prompt, reply);
             return;
         }
+        if (!intent_model_candidate(prompt, parsed)) {
+            status("intent_done", 200, prompt, "普通对话，无行驶指令");
+            return;
+        }
+        if (!network_ready()) {
+            status("intent_offline", 0, prompt, "这句需要联网后用 Flash 校验");
+            return;
+        }
         status("flash", 0, prompt, "");
-        if (chat(prompt, true, id, NULL, reply, sizeof(reply), action, sizeof(action), pace, sizeof(pace)) && current(id)) {
+        if (chat(prompt, true, id, NULL, reply, ROVER_REPLY_BYTES, action, sizeof(action), pace, sizeof(pace)) && current(id)) {
             intent_t checked = intent_from_model(prompt, parsed, action, pace);
-            snprintf(reply, sizeof(reply), "Flash 判定 %s · 固件校验 %s", action, intent_name(checked));
+            report_intent(checked, false);
+            snprintf(reply, ROVER_REPLY_BYTES, "Flash 判定 %s · 固件校验 %s", action, intent_name(checked));
             status("intent_done", 200, NULL, reply);
         }
         return;
@@ -1406,19 +1797,16 @@ static void handle(utterance_t *job)
     if (job->compare_asr) {
         // This manual debug action compares the two buffers from the same
         // recording. Neither transcript is passed to the motion controller.
-        int raw_http = 0;
-        if (job->used_separation) {
-            uint8_t *raw = job->data + MAX_RECORD_BYTES;
-            normalize_asr_pcm((int16_t *)raw, job->bytes / sizeof(int16_t), 0);
-            bool raw_has_text;
-            raw_http = request_transcript(job, raw, job->bytes, reply, sizeof(reply), false, &raw_has_text);
-        }
+        int raw_http = compare_original(job, reply, ROVER_REPLY_BYTES);
         if (current(id)) {
             atomic_store(&asr_ms, elapsed_ms(asr_at));
             status("asr_compare_done", raw_http, text, reply);
         }
         return;
     }
+    // Retries and the manual A/B comparison above are the last PCM readers.
+    // Keep only the command metadata during classification, driving and TTS.
+    release_payload(job);
     if (!transcribed) {
         if (job->stop_only) {
             audio_end_dialog(id);
@@ -1440,10 +1828,9 @@ static void handle(utterance_t *job)
         status("asr_done", 200, text, "");
         return;
     }
-    intent_t parsed = job->wake_detected ? intent_from_heard_wake(text, audio_selected_wake()) :
-                                          intent_from_transcript(text, audio_selected_wake());
+    intent_t parsed = parse_command(text, job->wake_detected);
     if (job->stop_only) {
-        if (parsed.type == INTENT_STOP) finish_silent_motion(parsed, job, text, true);
+        if (parsed.type == INTENT_STOP || parsed.type == INTENT_MOTOR_LOCK) finish_silent_motion(parsed, job, text, true);
         audio_end_dialog(id);
         return;
     }
@@ -1453,7 +1840,7 @@ static void handle(utterance_t *job)
         if (!audio_rewake_for_turn(id)) audio_offer_followup(id);
         return;
     }
-    const char *local = NULL;
+    const char *local = motion_feedback_reply(parsed.feedback);
     if (parsed.needs_acoustic_forward && !job->acoustic_forward) {
         parsed = (intent_t){.type = INTENT_CHAT};
         local = robot_config.require_wake ? "没听清，请唤醒我后说往前走。" : "没听清，请再说一次往前走。";
@@ -1461,7 +1848,7 @@ static void handle(utterance_t *job)
         parsed = (intent_t){.type = INTENT_CHAT};
         local = "方向没听清，请再说一次。";
     }
-    if (!local && basic_motion(parsed) && (parsed.direct || parsed.type == INTENT_STOP)) {
+    if (!local && local_motion(parsed) && (parsed.direct || parsed.type == INTENT_STOP)) {
         finish_silent_motion(parsed, job, text, true);
         return;
     }
@@ -1475,14 +1862,14 @@ static void handle(utterance_t *job)
     }
     if (!local && intent_model_candidate(text, parsed)) {
         status("flash", 0, text, "");
-        bool classified = chat(text, true, id, NULL, reply, sizeof(reply), action, sizeof(action), pace, sizeof(pace));
+        bool classified = chat(text, true, id, NULL, reply, ROVER_REPLY_BYTES, action, sizeof(action), pace, sizeof(pace));
         if (!current(id)) return;
         if (!classified) {
             local = "刚才没听明白。你可以再说一次。";
         } else {
             intent = intent_from_model(text, parsed, action, pace);
             report_intent(intent, false);
-            if (basic_motion(intent)) {
+            if (local_motion(intent)) {
                 finish_silent_motion(intent, job, text, false);
                 return;
             }
@@ -1504,15 +1891,16 @@ static void handle(utterance_t *job)
             if (speak_clip(clip, id)) finish_dialog(id);
         } else {
             status("tts", 0, text, local);
-            if (speak(local, id)) finish_dialog(id);
+            bool played = parsed.feedback ? speak_local(local, id) : speak(local, id);
+            if (played) finish_dialog(id);
             else audio_recover_playback(id);
         }
         return;
     }
     status("flash", 0, text, "");
-    if (stream_chat(text, id, true, &hardware, reply, sizeof(reply))) {
-        harness_add_turn(text, reply);
-        finish_dialog(id);
+    if (stream_chat(text, id, true, &hardware, reply, ROVER_REPLY_BYTES)) {
+        if (harness_add_turn(text, reply)) finish_dialog(id);
+        else if (current(id)) status("history_error", 200, text, reply);
     } else {
         audio_recover_playback(id);
     }
@@ -1522,27 +1910,43 @@ static void cloud_task(void *unused)
 {
     (void)unused;
     while (true) {
-        utterance_t *job;
+        utterance_t job;
         if (xQueueReceive(jobs, &job, portMAX_DELAY) == pdTRUE) {
-            handle(job);
+            char *reply = heap_caps_malloc_prefer(ROVER_REPLY_BYTES, 2,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+            if (reply) {
+                handle(&job, reply);
+                free(reply);
+            } else {
+                if (audio_turn_is_current(job.id)) {
+                    memory_error("turn_reply");
+                    audio_recover_playback(job.id);
+                }
+            }
+            release_job(&job);
             close_asr_connection();
-            release_job(job);
         }
     }
 }
 
 void cloud_start(void)
 {
-    status_lock = xSemaphoreCreateMutex();
-    jobs = xQueueCreate(1, sizeof(utterance_t *));
-    assert(status_lock && jobs);
+    static StaticSemaphore_t status_storage, jobs_storage;
+    static StaticQueue_t queue_storage;
+    static uint8_t job_buffer[sizeof(utterance_t)];
+    status_lock = xSemaphoreCreateMutexStatic(&status_storage);
+    jobs_lock = xSemaphoreCreateMutexStatic(&jobs_storage);
+    jobs = xQueueCreateStatic(1, sizeof(utterance_t), job_buffer, &queue_storage);
     retired_tts = xQueueCreate(1, sizeof(tts_stream_t *));
-    if (retired_tts && xTaskCreate(tts_reap, "tts_close", 4096, NULL, 4, NULL) == pdPASS) {
+    if (retired_tts && xTaskCreateWithCaps(tts_reap, "tts_close", 4096, NULL, 4, NULL,
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS) {
         atomic_store(&tts_reaper_ready, true);
     }
-    if (xTaskCreate(cloud_task, "deepseek", 11776, NULL, 4, NULL) == pdPASS) {
+    // The cloud task also writes NVS. Its stack must be available with flash cache disabled.
+    if (xTaskCreate(cloud_task, "deepseek", 11776, NULL, 4, &cloud_worker) == pdPASS) {
         atomic_store(&initialized, true);
     } else {
+        memory_error("cloud_worker");
         ESP_LOGE(TAG, "Cloud worker unavailable");
     }
 }

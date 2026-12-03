@@ -21,8 +21,11 @@ heading_t grid_bearing(cell_pos_t from, cell_pos_t toward);
 cell_t grid_get(const grid_t *grid, cell_pos_t cell);
 void grid_set(grid_t *grid, cell_pos_t cell, cell_t state);
 uint8_t grid_scans(const grid_t *grid, cell_pos_t cell);
+void grid_revalidate_scans(grid_t *grid);
 void grid_mark_scanned(grid_t *grid, cell_pos_t cell, heading_t heading);
 void grid_observe(grid_t *grid, cell_pos_t start, heading_t heading, int cm, int cell_cm,
                   int clearance_cm);
+bool grid_next_step_with_skips(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
+                               const uint8_t *skipped, cell_pos_t *step, cell_pos_t *target);
 bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
                     cell_pos_t *step, cell_pos_t *target);

@@ -1,0 +1,268 @@
+--- a/src/components/bluepad32/CMakeLists.txt
++++ b/src/components/bluepad32/CMakeLists.txt
+@@ -147,7 +147,7 @@
+ 
+ # Valid for ESP-IDF only
+ if(IDF_TARGET)
+-    set(requires "nvs_flash" "btstack" "app_update" "esp_timer" "driver"
++    set(requires "switch2_bond" "nvs_flash" "btstack" "app_update" "esp_timer" "driver"
+                  "cmd_nvs" "cmd_system" "esp_driver_ledc" "esp_driver_spi"
+                  "esp_driver_gptimer" "esp_driver_gpio" "esp_driver_uart")
+ 
+--- a/src/components/bluepad32/bt/uni_bt_le.c
++++ b/src/components/bluepad32/bt/uni_bt_le.c
+@@ -564,7 +564,9 @@
+                     type = sm_event_reencryption_complete_get_addr_type(packet);
+                     gap_delete_bonding(type, addr);
+                     if (device && uni_hid_parser_switch2_is_device(device)) {
+-                        sm_set_authentication_requirements(0);
++                        loge("Switch2: controller lost its bond; SYNC is required\n");
++                        hog_disconnect(con_handle);
++                        break;
+                     }
+                     sm_request_pairing(sm_event_reencryption_complete_get_handle(packet));
+                     break;
+@@ -895,6 +897,20 @@
+     }
+ }
+ 
++static bool sw2_peer_has_key(int addr_type, bd_addr_t addr) {
++    for (int i = 0; i < le_device_db_max_count(); ++i) {
++        bd_addr_t peer;
++        int type;
++        le_device_db_info(i, &type, peer, NULL);
++        if (type == addr_type && bd_addr_cmp(peer, addr) == 0) {
++            int key_size = 0;
++            le_device_db_encryption_get(i, NULL, NULL, NULL, &key_size, NULL, NULL, NULL);
++            return key_size == 16;
++        }
++    }
++    return false;
++}
++
+ void uni_bt_le_on_hci_event_le_meta(const uint8_t* packet, uint16_t size) {
+     uni_hid_device_t* device;
+     hci_con_handle_t con_handle;
+@@ -946,7 +962,7 @@
+                     gap_delete_bonding(
+                         (bd_addr_type_t)hci_subevent_le_connection_complete_get_peer_address_type(packet), event_addr);
+                 }
+-                if (uni_hid_parser_switch2_needs_pair(device) || !gap_bonded(con_handle)) {
++                if (uni_hid_parser_switch2_needs_pair(device)) {
+                     // Unbonded Switch 2 controllers reject SMP Pairing Requests until the
+                     // proprietary 4-step 0x15 pairing sequence completes over GATT. Enter
+                     // the Switch 2 GATT state machine immediately without calling sm_request_pairing().
+@@ -955,8 +971,17 @@
+                 } else {
+                     // Bonded Switch 2 reconnect: re-encrypt the link via SMP with auth_req=0;
+                     // HCI_EVENT_ENCRYPTION_CHANGE then triggers uni_hid_parser_switch2_on_encrypted().
+-                    sm_set_authentication_requirements(0);
+-                    sm_request_pairing(con_handle);
++                    // The HCI event can precede SM identity resolution, so gap_bonded()
++                    // alone races the database lookup. Request encryption only for a
++                    // known LTK; sm_request_pairing then waits for resolution if needed.
++                    if (sw2_peer_has_key(hci_subevent_le_connection_complete_get_peer_address_type(packet), event_addr)) {
++                        logi("Switch2: reconnecting with stored controller key\n");
++                        sm_set_authentication_requirements(0);
++                        sm_request_pairing(con_handle);
++                    } else {
++                        loge("Switch2: saved address has no link key; SYNC is required\n");
++                        gap_disconnect(con_handle);
++                    }
+                 }
+                 break;
+             }
+--- a/src/components/bluepad32/parser/uni_hid_parser_switch2.c
++++ b/src/components/bluepad32/parser/uni_hid_parser_switch2.c
+@@ -62,6 +62,8 @@
+  */
+ 
+ #include "parser/uni_hid_parser_switch2.h"
++#include "switch2_bond.h"
++#include "ble/le_device_db.h"
+ 
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -174,6 +176,7 @@
+     bool notify_registered;
+     bool setup_timer_active;
+     bool keepalive_active;
++    switch2_bond_t bond;
+     bool calibrated;
+     bool paired_from_bond;
+     bool needs_pair;
+@@ -238,13 +241,6 @@
+     return true;
+ }
+ 
+-// Switch 2 Pairing Long-Term Keys exchanged during SW2_STATE_PAIRING (subcommands 0x04 and 0x02)
+-static const uint8_t sw2_ltk1[17] = {0x00, 0xea, 0xbd, 0x47, 0x13, 0x89, 0x35, 0x42, 0xc6,
+-                                     0x79, 0xee, 0x07, 0xf2, 0x53, 0x2c, 0x6c, 0x31};
+-
+-static const uint8_t sw2_ltk2[17] = {0x00, 0x40, 0xb0, 0x8a, 0x5f, 0xcd, 0x1f, 0x9b, 0x41,
+-                                     0x12, 0x5c, 0xac, 0xc6, 0x3f, 0x38, 0xa0, 0x73};
+-
+ typedef struct {
+     uint8_t cmd;
+     uint8_t subcmd;
+@@ -253,7 +249,6 @@
+ } sw2_init_cmd_t;
+ 
+ static const uint8_t sw2_init_p03_0d[] = {0x01, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+-static const uint8_t sw2_init_p15_03[] = {0x00};
+ // Feature flags bitmask: 0x01 (Buttons) | 0x02 (Analog sticks) | 0x04 (IMU) | 0x20 (Rumble) = 0x27.
+ // Matches SDL_hidapi_switch2.c; avoids setting unused bit 3 (0x08) which can suppress IMU on Joy-Con 2.
+ static const uint8_t sw2_init_p0c_02[] = {0x27, 0x00, 0x00, 0x00};
+@@ -270,7 +265,6 @@
+     {0x03, 0x0d, sizeof(sw2_init_p03_0d), sw2_init_p03_0d},
+     {0x07, 0x01, 0, NULL},
+     {0x16, 0x01, 0, NULL},
+-    {0x15, 0x03, sizeof(sw2_init_p15_03), sw2_init_p15_03},
+     {0x0c, 0x02, sizeof(sw2_init_p0c_02), sw2_init_p0c_02},
+     {0x11, 0x03, 0, NULL},
+     {0x0a, 0x08, sizeof(sw2_init_p0a_08), sw2_init_p0a_08},
+@@ -634,17 +628,21 @@
+             memset(buf, 0, sizeof(buf));
+             buf[0] = 0x00;
+             buf[1] = 0x02;
+-            memcpy(&buf[2], local_addr, 6);
+-            memcpy(&buf[8], local_addr, 6);
++            reverse_bd_addr(local_addr, &buf[2]);
++            reverse_bd_addr(local_addr, &buf[8]);
++            switch2_bond_begin(&ins->bond);
+             sw2_send_command(d, SW2_CMD_PAIRING, SW2_SUBCMD_PAIR_SET_MAC, buf, sizeof(buf));
+             break;
+         }
+         case 1:
+-            sw2_send_command(d, SW2_CMD_PAIRING, SW2_SUBCMD_PAIR_LTK1, sw2_ltk1, sizeof(sw2_ltk1));
+-            break;
+-        case 2:
+-            sw2_send_command(d, SW2_CMD_PAIRING, SW2_SUBCMD_PAIR_LTK2, sw2_ltk2, sizeof(sw2_ltk2));
+-            break;
++        case 2: {
++            uint8_t payload[17] = {0};
++            const bool exchange = ins->pairing_step == 1;
++            memcpy(&payload[1], exchange ? ins->bond.key : ins->bond.challenge, 16);
++            sw2_send_command(d, SW2_CMD_PAIRING, exchange ? SW2_SUBCMD_PAIR_LTK1 : SW2_SUBCMD_PAIR_LTK2,
++                             payload, sizeof(payload));
++            break;
++        }
+         case 3: {
+             uint8_t fin[1] = {0x00};
+             sw2_send_command(d, SW2_CMD_PAIRING, SW2_SUBCMD_PAIR_FINISH, fin, sizeof(fin));
+@@ -660,6 +658,12 @@
+     if (ins->init_step >= ARRAY_SIZE(sw2_init_sequence))
+         return;
+     const sw2_init_cmd_t* step = &sw2_init_sequence[ins->init_step];
++    // The console's Pro Controller BLE startup trace omits this optional
++    // NFC command. A real Pro does not ACK it, delaying every connection.
++    if (d->product_id == UNI_SW2_PRO_PID && step->cmd == 0x01 && step->subcmd == 0x01) {
++        sw2_advance_command_state(d, NULL, 0);
++        return;
++    }
+     sw2_arm_cmd_timer(d, SW2_CMD_TIMEOUT_MS);
+     sw2_send_command(d, step->cmd, step->subcmd, step->payload, step->len);
+ }
+@@ -815,12 +819,29 @@
+     return true;
+ }
+ 
++// Nintendo negotiates a link key through command 0x15, outside standard BLE SMP.
++static bool sw2_store_bond(uni_hid_device_t* d, uint8_t key[16]) {
++    hci_connection_t* conn = hci_connection_for_handle(d->conn.handle);
++    if (!conn)
++        return false;
++    uint8_t irk[16] = {0}, rand[8] = {0}, saved[16] = {0};
++    int index = le_device_db_add(conn->address_type, d->conn.btaddr, irk);
++    if (index < 0)
++        return false;
++    le_device_db_encryption_set(index, 0, rand, key, 16, 0, 0, 0);
++    int size = 0;
++    le_device_db_encryption_get(index, NULL, NULL, saved, &size, NULL, NULL, NULL);
++    return size == 16 && memcmp(key, saved, 16) == 0;
++}
++
+ static void sw2_advance_command_state(uni_hid_device_t* d, const uint8_t* value, uint16_t value_len) {
+     sw2_instance_t* ins = get_sw2_instance(d);
+     sw2_kick_connection_timeout(d);
+ 
+     switch (ins->state) {
+         case SW2_STATE_INIT_SEQUENCE:
++            if (value && (value_len < 4 || value[0] != sw2_init_sequence[ins->init_step].cmd ||
++                          value[3] != sw2_init_sequence[ins->init_step].subcmd)) return;
+             ins->init_step++;
+             if (ins->init_step < ARRAY_SIZE(sw2_init_sequence)) {
+                 sw2_send_init_step(d);
+@@ -831,9 +852,7 @@
+             break;
+ 
+         case SW2_STATE_READ_CALIBRATION:
+-            if (value != NULL) {
+-                (void)sw2_parse_spi_calibration(d, value, value_len);
+-            }
++            if (value && !sw2_parse_spi_calibration(d, value, value_len)) return;
+             if (ins->needs_pair) {
+                 ins->state = SW2_STATE_PAIRING;
+                 ins->pairing_step = 0;
+@@ -843,7 +862,29 @@
+             }
+             break;
+ 
+-        case SW2_STATE_PAIRING:
++        case SW2_STATE_PAIRING: {
++            static const uint8_t commands[] = {SW2_SUBCMD_PAIR_SET_MAC, SW2_SUBCMD_PAIR_LTK1,
++                                               SW2_SUBCMD_PAIR_LTK2, SW2_SUBCMD_PAIR_FINISH};
++            if (value && (value_len < 4 || value[0] != SW2_CMD_PAIRING ||
++                          value[3] != commands[ins->pairing_step])) return;
++            if (!value || value_len < 9 || value[8] != 1 ||
++                ((ins->pairing_step == 1 || ins->pairing_step == 2) && value_len < 25)) {
++                loge("Switch2: pairing step %u not acknowledged (length %u)\n", ins->pairing_step, value_len);
++                uni_hid_device_disconnect(d);
++                return;
++            }
++            if (ins->pairing_step == 1) switch2_bond_derive(&ins->bond, &value[9]);
++            if (ins->pairing_step == 2 && !switch2_bond_verify(&ins->bond, &value[9])) {
++                loge("Switch2: controller did not confirm the negotiated link key\n");
++                uni_hid_device_disconnect(d);
++                return;
++            }
++            if (ins->pairing_step == 3 && !sw2_store_bond(d, ins->bond.key)) {
++                loge("Switch2: failed to persist controller link key\n");
++                uni_hid_device_disconnect(d);
++                return;
++            }
++            if (ins->pairing_step == 3) logi("Switch2: verified controller bond stored\n");
+             ins->pairing_step++;
+             if (ins->pairing_step < 4) {
+                 sw2_send_pairing_step(d);
+@@ -852,6 +893,7 @@
+             }
+             break;
+ 
++        }
+         default:
+             break;
+     }
+@@ -911,7 +953,7 @@
+     if (mfg_len >= 18 && little_endian_read_16(mfg, 0) == UNI_SW2_MFG_COMPANY_ID &&
+         little_endian_read_16(mfg, 5) == UNI_SW2_NINTENDO_VID) {
+         pid = little_endian_read_16(mfg, 7);
+-        memcpy(reconnect_mac, &mfg[12], 6);
++        reverse_bd_addr(&mfg[12], reconnect_mac);
+         bool all_zero = true;
+         for (int i = 0; i < 6; i++) {
+             if (reconnect_mac[i] != 0) {
+@@ -1076,7 +1118,12 @@
+     }
+ 
+     gap_stop_scan();
+-    gap_connect(addr, (bd_addr_type_t)addr_type);
++    uint8_t connect_status = gap_connect(addr, (bd_addr_type_t)addr_type);
++    if (connect_status != ERROR_CODE_SUCCESS) {
++        loge("Switch2: could not start connection (0x%02x)\n", connect_status);
++        uni_hid_device_delete(d);
++        gap_start_scan();
++    }
+     return true;
+ }
+ 

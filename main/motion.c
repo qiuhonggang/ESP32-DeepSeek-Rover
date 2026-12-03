@@ -16,6 +16,7 @@ static const char *const ACTIONS[] = {
 static const int MOTOR_PINS[] = {
     PIN_LF_A, PIN_LF_B, PIN_RF_A, PIN_RF_B, PIN_LR_A, PIN_LR_B, PIN_RR_A, PIN_RR_B,
 };
+enum { MOTOR_CHANNEL_COUNT = sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]) };
 static portMUX_TYPE guard = portMUX_INITIALIZER_UNLOCKED;
 static motion_status_t status = {.cm = -1, .sample_age_ms = -1, .wheel = -1, .blocked = true};
 static struct {
@@ -26,7 +27,7 @@ static struct {
     drive_target_t target;
     bool driving;
 } command;
-static int64_t brake_until, armed_until, last_measurement;
+static int64_t brake_until, last_measurement;
 static int brake_wheel;
 static int64_t echo_rise, echo_width;
 static bool echo_open, initialized;
@@ -46,6 +47,7 @@ static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
 {
     if (action == BACK) return true;
     sonar_state_t sonar = current_sonar(now);
+    if (!sonar_can_guard(sonar)) return false;
     if (action == FORWARD && source == SRC_NAV && sonar != SONAR_DISTANCE) return false;
     int minimum = robot_config.stop_cm;
     if (source == SRC_ROAM) {
@@ -53,7 +55,7 @@ static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
         minimum = sonar_roam_clearance(minimum);
     }
     if (action == FORWARD && source == SRC_APPROACH) minimum = sonar_approach_clearance(minimum);
-    return !sonar_obstacle(sonar, status.cm, minimum);
+    return !drive_front_blocked(sonar, status.cm, minimum);
 }
 
 action_t action_from_name(const char *name)
@@ -83,8 +85,7 @@ motion_status_t motion_status(void)
     copy.sonar = current_sonar(now);
     copy.valid = copy.sonar == SONAR_DISTANCE;
     if (!copy.valid) copy.cm = -1;
-    copy.blocked = sonar_obstacle(copy.sonar, copy.cm, robot_config.stop_cm);
-    copy.drive_blocked = drive_front_blocked(copy.sonar, copy.cm, robot_config.stop_cm);
+    copy.blocked = copy.drive_blocked = drive_front_blocked(copy.sonar, copy.cm, robot_config.stop_cm);
     taskEXIT_CRITICAL(&guard);
     return copy;
 }
@@ -114,30 +115,24 @@ void motion_stop(bool disarm)
 {
     taskENTER_CRITICAL(&guard);
     abort_locked(disarm ? "lock" : "stop", esp_timer_get_time());
-    if (disarm) {
-        status.armed = false;
-        armed_until = 0;
-    }
+    if (disarm) status.armed = false;
     taskEXIT_CRITICAL(&guard);
     if (motor_handle) xTaskNotifyGive(motor_handle);
 }
 
-static bool arm_allowed_locked(int64_t now)
+static bool arm_allowed_locked(int64_t now, bool startup)
 {
     return initialized && !status.output_fault && !status.moving &&
            status.result != MOTION_RUNNING && now >= brake_until &&
-           shift_allowed(FORWARD, SRC_WEB, now);
+           (!startup || shift_allowed(FORWARD, SRC_WEB, now));
 }
 
 bool motion_arm(bool startup)
 {
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
-    bool allowed = arm_allowed_locked(now);
-    if (allowed) {
-        status.armed = true;
-        armed_until = startup ? 0 : now + 30LL * 60 * 1000000;
-    }
+    bool allowed = arm_allowed_locked(now, startup);
+    if (allowed) status.armed = true;
     taskEXIT_CRITICAL(&guard);
     return allowed;
 }
@@ -146,8 +141,8 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
 {
     if (action < FORWARD || action > WIGGLE || wheel < -1 || wheel > 3 ||
         (wheel >= 0 && source != SRC_WEB) || source == SRC_REMOTE || source == SRC_GAMEPAD) return 0;
-    bool leased = action == FORWARD &&
-        (source == SRC_CONTINUOUS || (source == SRC_ROAM && duration_ms == 0));
+    bool sustained = action == FORWARD && source == SRC_CONTINUOUS;
+    bool leased = action == FORWARD && source == SRC_ROAM && duration_ms == 0;
     int maximum = action == FORWARD ? 700 : 390;
     if (source == SRC_NAV) maximum = action == FORWARD ? 1800 : 1700;
     if (source == SRC_APPROACH || source == SRC_CONTINUOUS || source == SRC_ROAM) {
@@ -167,14 +162,19 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     if (duration_ms > maximum) duration_ms = maximum;
     enum { DRIVE_LEASE_MS = 400 };
     if (leased) duration_ms = DRIVE_LEASE_MS;
+    // A spoken "keep going" is owned by the chassis. An HTTP/TTS or planner
+    // stall must not turn it into a pulse. Stop, lock, Wi-Fi loss and sonar
+    // still interrupt this ticket directly, irrespective of planner timing.
+    if (sustained) duration_ms = 0;
     int64_t now = esp_timer_get_time();
     uint32_t ticket = 0;
 
     taskENTER_CRITICAL(&guard);
     bool stopped = !status.moving && now >= brake_until;
     // A replacement can wait behind the active brake pulse.
-    bool waiting_for_brake = source == SRC_VOICE && command.action == STOP && now < brake_until;
-    if (status.armed && (!armed_until || now < armed_until) && status.result != MOTION_RUNNING &&
+    bool waiting_for_brake = (source == SRC_VOICE || source == SRC_CONTINUOUS) &&
+                             command.action == STOP && now < brake_until;
+    if (status.armed && status.result != MOTION_RUNNING &&
         (stopped || waiting_for_brake) && shift_allowed(action, source, now)) {
         command.action = action;
         command.source = source;
@@ -223,21 +223,27 @@ static bool drive_allowed_locked(drive_target_t target, int64_t now)
 static bool drive_active_locked(uint32_t ticket, int64_t now)
 {
     return ticket && status.ticket == ticket && command.driving && status.armed &&
-           (!armed_until || now < armed_until) && drive_input_fresh(now, command.until);
+           drive_input_fresh(now, command.until);
 }
 
-uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline)
+uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline, motion_source_t source)
 {
-    target = drive_limit(target, robot_config.speed);
+    if (source == SRC_GAMEPAD) {
+        target = drive_limit(target, DRIVE_PAD_MAX_PWM, DRIVE_PAD_MAX_PWM);
+    } else {
+        target = drive_limit(target, robot_config.speed, DRIVE_REVERSE_MAX);
+    }
     if (!drive_has_input(target)) return 0;
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
     bool active = drive_active_locked(ticket, now);
     bool starting = !ticket && status.result != MOTION_RUNNING &&
                     (!status.moving || now < brake_until);
-    bool accepted = (active || starting) && status.armed && (!armed_until || now < armed_until) &&
+    bool accepted = (active || starting) && status.armed &&
                     drive_input_fresh(now, deadline) && drive_allowed_locked(target, now);
+    bool changed = false;
     if (accepted) {
+        changed = starting || command.target.left != target.left || command.target.right != target.right;
         if (starting) {
             if (++status.ticket == 0) ++status.ticket;
             command.started = 0;
@@ -246,8 +252,9 @@ uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline)
             status.result = MOTION_RUNNING;
             status.stop_reason = NULL;
         }
-        int total = target.left + target.right;
-        command.action = total > 0 ? FORWARD : total < 0 ? BACK : target.left > 0 ? RIGHT : LEFT;
+        if (target.left < 0 && target.right > 0) command.action = LEFT;
+        else if (target.left > 0 && target.right < 0) command.action = RIGHT;
+        else command.action = target.left + target.right > 0 ? FORWARD : BACK;
         command.target = target;
         command.driving = true;
         command.until = deadline;
@@ -257,8 +264,10 @@ uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline)
         ticket = status.ticket;
     } else if (active && !drive_allowed_locked(target, now)) {
         abort_locked(current_sonar(now) == SONAR_DISTANCE ? "obstacle" : "echo", now);
+        changed = true;
     }
     taskEXIT_CRITICAL(&guard);
+    if (changed && motor_handle) xTaskNotifyGive(motor_handle);
     return accepted ? ticket : 0;
 }
 
@@ -339,6 +348,22 @@ static esp_err_t set_motor_duty(ledc_channel_t channel, uint32_t duty)
     return ledc_update_duty(LEDC_LOW_SPEED_MODE, channel);
 }
 
+static int motor_channel(int motor)
+{
+    int physical = robot_config.swap_rear && motor >= 2 ? (motor ^ 1) : motor;
+    return physical * 2;
+}
+
+void motion_read_wheel_pwm(int pwm[4])
+{
+    for (int i = 0; i < 4; ++i) {
+        int channel = motor_channel(i);
+        int a = ledc_get_duty(LEDC_LOW_SPEED_MODE, channel);
+        int b = ledc_get_duty(LEDC_LOW_SPEED_MODE, channel + 1);
+        pwm[i] = a - b;
+    }
+}
+
 static esp_err_t pair(int motor, int speed, bool brake)
 {
     int first = speed > 0 ? speed : 0;
@@ -351,8 +376,7 @@ static esp_err_t pair(int motor, int speed, bool brake)
         first = 256 - second;
         second = speed > 0 ? 256 - speed : 256;
     }
-    int physical_motor = (robot_config.swap_rear && motor >= 2) ? (motor ^ 1) : motor;
-    int channel = physical_motor * 2;
+    int channel = motor_channel(motor);
     esp_err_t error = set_motor_duty(channel, first);
     if (error != ESP_OK) return error;
     return set_motor_duty(channel + 1, second);
@@ -367,10 +391,10 @@ static void motor_output_failed(int motor, esp_err_t error)
     status.output_fault = true;
     status.stop_reason = "pwm";
     status.result = MOTION_ABORTED;
-    brake_until = armed_until = 0;
+    brake_until = 0;
     taskEXIT_CRITICAL(&guard);
 
-    for (int channel = 0; channel < sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]); ++channel) {
+    for (int channel = 0; channel < MOTOR_CHANNEL_COUNT; ++channel) {
         esp_err_t stop_error = ledc_stop(LEDC_LOW_SPEED_MODE, channel, 0);
         if (stop_error != ESP_OK) {
             ESP_LOGE("motion", "Failed to stop PWM channel %d (%s)", channel, esp_err_to_name(stop_error));
@@ -391,7 +415,6 @@ static void motor_task(void *unused)
         uint32_t finished_ticket = 0;
         taskENTER_CRITICAL(&guard);
         int64_t now = esp_timer_get_time();
-        if (status.armed && armed_until && now >= armed_until) status.armed = false;
         if (command.action != STOP) {
             bool clear = command.driving ? drive_allowed_locked(command.target, now) :
                                            shift_allowed(command.action, command.source, now);
@@ -407,7 +430,7 @@ static void motor_task(void *unused)
                     command.started = now;
                     command.until = now + (int64_t)command.duration_ms * 1000;
                 }
-                if (now >= command.until) {
+                if (command.duration_ms && now >= command.until) {
                     if (command.lease_ms) {
                         abort_locked("lease", now);
                     } else {
@@ -493,7 +516,7 @@ void motion_start(void)
         .timer_num = LEDC_TIMER_0, .freq_hz = robot_config.quiet_pwm ? 24000 : 1000, .clk_cfg = LEDC_AUTO_CLK,
     };
     ESP_ERROR_CHECK(ledc_timer_config(&timer));
-    for (int i = 0; i < sizeof(MOTOR_PINS) / sizeof(MOTOR_PINS[0]); ++i) {
+    for (int i = 0; i < MOTOR_CHANNEL_COUNT; ++i) {
         const ledc_channel_config_t channel = {
             .gpio_num = MOTOR_PINS[i], .speed_mode = LEDC_LOW_SPEED_MODE,
             .channel = i, .timer_sel = LEDC_TIMER_0,

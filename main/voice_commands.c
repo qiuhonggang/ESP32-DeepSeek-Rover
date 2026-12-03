@@ -3,72 +3,108 @@
 #include "esp_mn_speech_commands.h"
 #include "esp_log.h"
 #include <string.h>
+#include <stddef.h>
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
+#include "freertos/queue.h"
+#include "freertos/task.h"
 
 static const struct {
     voice_command_t command;
     const char *pinyin;
+    action_t refused;
 } phrases[] = {
-    {VOICE_CMD_FORWARD, "qian jin"},
-    {VOICE_CMD_FORWARD, "wang qian zou"},
-    {VOICE_CMD_FORWARD, "xiang qian zou"},
-    {VOICE_CMD_FORWARD, "wang qian kai"},
-    {VOICE_CMD_BACK, "hou tui"},
-    {VOICE_CMD_BACK, "wang hou tui"},
-    {VOICE_CMD_BACK, "xiang hou tui"},
-    {VOICE_CMD_BACK, "wang hou zou"},
-    {VOICE_CMD_BACK, "dao che"},
-    {VOICE_CMD_LEFT, "zuo zhuan"},
-    {VOICE_CMD_LEFT, "wang zuo zhuan"},
-    {VOICE_CMD_LEFT, "xiang zuo zhuan"},
-    {VOICE_CMD_LEFT, "chao zuo zhuan"},
-    {VOICE_CMD_RIGHT, "you zhuan"},
-    {VOICE_CMD_RIGHT, "wang you zhuan"},
-    {VOICE_CMD_RIGHT, "xiang you zhuan"},
-    {VOICE_CMD_RIGHT, "chao you zhuan"},
-    {VOICE_CMD_STOP, "ting che"},
-    {VOICE_CMD_STOP, "ting zhi"},
-    {VOICE_CMD_STOP, "ting xia"},
-    {VOICE_CMD_STOP, "ting xia lai"},
-    {VOICE_CMD_STOP, "ting zhi tan suo"},
-    {VOICE_CMD_STOP, "jie shu tan suo"},
-    {VOICE_CMD_STOP, "bie zou le"},
+    {VOICE_CMD_FORWARD, "qian jin", STOP},
+    {VOICE_CMD_FORWARD, "wang qian zou", STOP},
+    {VOICE_CMD_FORWARD, "xiang qian zou", STOP},
+    {VOICE_CMD_FORWARD, "wang qian kai", STOP},
+    {VOICE_CMD_BACK, "hou tui", STOP},
+    {VOICE_CMD_BACK, "wang hou tui", STOP},
+    {VOICE_CMD_BACK, "xiang hou tui", STOP},
+    {VOICE_CMD_BACK, "wang hou zou", STOP},
+    {VOICE_CMD_BACK, "dao che", STOP},
+    {VOICE_CMD_LEFT, "zuo zhuan", STOP},
+    {VOICE_CMD_LEFT, "wang zuo zhuan", STOP},
+    {VOICE_CMD_LEFT, "xiang zuo zhuan", STOP},
+    {VOICE_CMD_LEFT, "chao zuo zhuan", STOP},
+    {VOICE_CMD_RIGHT, "you zhuan", STOP},
+    {VOICE_CMD_RIGHT, "wang you zhuan", STOP},
+    {VOICE_CMD_RIGHT, "xiang you zhuan", STOP},
+    {VOICE_CMD_RIGHT, "chao you zhuan", STOP},
+    {VOICE_CMD_STOP, "ting che", STOP},
+    {VOICE_CMD_STOP, "ting zhi", STOP},
+    {VOICE_CMD_STOP, "ting xia", STOP},
+    {VOICE_CMD_STOP, "ting xia lai", STOP},
+    {VOICE_CMD_STOP, "ting zhi tan suo", STOP},
+    {VOICE_CMD_STOP, "jie shu tan suo", STOP},
+    {VOICE_CMD_STOP, "bie zou le", STOP},
+    {VOICE_CMD_STOP, "bie zai kai le", STOP},
+    {VOICE_CMD_STOP, "bu yao zai wang qian zou", STOP},
+    {VOICE_CMD_EMERGENCY, "ji ting", STOP},
+    {VOICE_CMD_EMERGENCY, "jin ji ting che", STOP},
+    {VOICE_CMD_SUSTAIN, "yi zhi wang qian zou", STOP},
+    {VOICE_CMD_SUSTAIN, "yi zhi wang qian", STOP},
+    {VOICE_CMD_SUSTAIN, "yi zhi qian jin", STOP},
+    {VOICE_CMD_SUSTAIN, "chi xu qian jin", STOP},
+    {VOICE_CMD_SUSTAIN, "yi zhi zou", STOP},
+    {VOICE_CMD_APPROACH, "wang wo zhe bian zou", STOP},
+    {VOICE_CMD_APPROACH, "xiang wo zhe bian zou", STOP},
+    {VOICE_CMD_APPROACH, "chao wo zhe bian zou", STOP},
+    {VOICE_CMD_APPROACH, "lai wo zhe bian", STOP},
+    {VOICE_CMD_APPROACH, "dao wo zhe bian lai", STOP},
     // Let common questions and negations compete with short motor phrases.
     // These hits go through ordinary speech recognition, without moving.
-    {VOICE_CMD_NON_MOTION, "qian jing"},
-    {VOICE_CMD_NON_MOTION, "zuo bian"},
-    {VOICE_CMD_NON_MOTION, "you bian"},
-    {VOICE_CMD_NON_MOTION, "qian mian you duo yuan"},
-    {VOICE_CMD_NON_MOTION, "qian fang you duo yuan"},
-    {VOICE_CMD_NON_MOTION, "qian mian you shen me"},
-    {VOICE_CMD_NON_MOTION, "qian mian you dong xi ma"},
-    {VOICE_CMD_NON_MOTION, "wo zai na ge fang xiang"},
-    {VOICE_CMD_NON_MOTION, "wo zai na bian"},
-    {VOICE_CMD_NON_MOTION, "bu yao qian jin"},
-    {VOICE_CMD_NON_MOTION, "bie wang qian zou"},
-    {VOICE_CMD_NON_MOTION, "bu yao hou tui"},
-    {VOICE_CMD_NON_MOTION, "bu yao zuo zhuan"},
-    {VOICE_CMD_NON_MOTION, "bu yao you zhuan"},
+    {VOICE_CMD_NON_MOTION, "qian jing", STOP},
+    {VOICE_CMD_NON_MOTION, "zuo bian", STOP},
+    {VOICE_CMD_NON_MOTION, "you bian", STOP},
+    {VOICE_CMD_NON_MOTION, "qian mian you duo yuan", STOP},
+    {VOICE_CMD_NON_MOTION, "qian fang you duo yuan", STOP},
+    {VOICE_CMD_NON_MOTION, "qian mian you shen me", STOP},
+    {VOICE_CMD_NON_MOTION, "qian mian you dong xi ma", STOP},
+    {VOICE_CMD_NON_MOTION, "wo zai na ge fang xiang", STOP},
+    {VOICE_CMD_NON_MOTION, "wo zai na bian", STOP},
+    {VOICE_CMD_NON_MOTION, "bu yao qian jin", FORWARD},
+    {VOICE_CMD_NON_MOTION, "bu yao wang qian zou", FORWARD},
+    {VOICE_CMD_NON_MOTION, "bie wang qian zou", FORWARD},
+    {VOICE_CMD_NON_MOTION, "bu yao hou tui", BACK},
+    {VOICE_CMD_NON_MOTION, "bu yao zuo zhuan", LEFT},
+    {VOICE_CMD_NON_MOTION, "bu yao you zhuan", RIGHT},
+    {VOICE_CMD_NON_MOTION, "bu yao guo lai", STOP},
+    {VOICE_CMD_NON_MOTION, "bie wang wo zhe bian zou", STOP},
 };
 
 static const esp_mn_iface_t *model;
 static model_iface_data_t *data;
 static int chunk, used;
 static int16_t input[1024] __attribute__((aligned(16)));
-static voice_command_t result;
-static int score, syllables;
-static voice_command_t graph_result;
-static int graph_score;
-static bool done;
+typedef struct {
+    unsigned generation, sequence, voiced_ms;
+    bool quiet_focus;
+    int16_t pcm[MAX_FRAME];
+} command_frame_t;
 
-bool voice_commands_init(srmodel_list_t *models)
+static QueueHandle_t frames;
+static TaskHandle_t worker;
+static portMUX_TYPE result_lock = portMUX_INITIALIZER_UNLOCKED;
+static voice_match_t decoding, published;
+static unsigned generation = 1;
+static uint32_t overruns;
+static int frame_samples;
+// Only the microphone task changes the submitted counters.
+static unsigned submitted, submitted_voiced_ms;
+static void command_worker(void *unused);
+
+bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames)
 {
+    if (samples <= 0 || samples > MAX_FRAME || !history_frames) return false;
     char *name = models ? esp_srmodel_filter(models, ESP_MN_PREFIX, "mn7_cn") : NULL;
     model = name ? esp_mn_handle_from_name(name) : NULL;
     if (!model) return false;
     data = model->create(name, 3600);
     if (!data) return false;
     chunk = model->get_samp_chunksize(data);
-    if (chunk <= 0 || chunk > sizeof(input) / sizeof(input[0]) ||
+    if (chunk <= 0 || (size_t)chunk > sizeof(input) / sizeof(input[0]) ||
         model->get_samp_rate(data) != SAMPLE_RATE || esp_mn_commands_alloc(model, data) != ESP_OK) {
         goto fail;
     }
@@ -76,6 +112,20 @@ bool voice_commands_init(srmodel_list_t *models)
         if (esp_mn_commands_add(phrases[i].command, phrases[i].pinyin) != ESP_OK) goto fail_commands;
     }
     if (esp_mn_commands_update()) goto fail_commands;
+    frame_samples = samples;
+    // Hold a full retained window plus 384 ms of live speech. The queue
+    // copies each frame, so the microphone can immediately reuse its buffers.
+    unsigned live_frames = (SAMPLE_RATE * 384 / 1000 + samples - 1) / samples;
+    frames = xQueueCreateWithCaps(history_frames + live_frames,
+                                  offsetof(command_frame_t, pcm) + samples * sizeof(int16_t),
+                                  MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!frames) goto fail_commands;
+    if (xTaskCreatePinnedToCoreWithCaps(command_worker, "voice_cmd", 12288, NULL, 5, &worker,
+                                        1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        vQueueDeleteWithCaps(frames);
+        frames = NULL;
+        goto fail_commands;
+    }
     ESP_LOGI("voice_cmd", "MultiNet ready: %s, %d samples per frame", name, chunk);
     return true;
 
@@ -85,6 +135,19 @@ fail:
     model->destroy(data);
     data = NULL;
     return false;
+}
+
+void voice_commands_deinit(void)
+{
+    if (worker) vTaskDeleteWithCaps(worker);
+    if (frames) vQueueDeleteWithCaps(frames);
+    worker = NULL;
+    frames = NULL;
+    if (!data) return;
+    esp_mn_commands_free();
+    model->destroy(data);
+    data = NULL;
+    model = NULL;
 }
 
 static bool phrase_matches(const char *recognized, const char *pinyin)
@@ -98,21 +161,11 @@ static bool phrase_matches(const char *recognized, const char *pinyin)
     return *recognized == 0;
 }
 
-void voice_commands_reset(void)
+static void decode_frame(const command_frame_t *packet)
 {
-    if (data) model->clean(data);
-    used = 0;
-    result = VOICE_CMD_NONE;
-    graph_result = VOICE_CMD_NONE;
-    graph_score = 0;
-    score = syllables = 0;
-    done = false;
-}
-
-void voice_commands_feed(const int16_t *pcm, int samples, bool quiet_focus)
-{
-    if (!data) return;
-    while (!done && samples > 0) {
+    const int16_t *pcm = packet->pcm;
+    int samples = frame_samples;
+    while (!decoding.done && samples > 0) {
         int count = chunk - used;
         if (count > samples) count = samples;
         memcpy(input + used, pcm, count * sizeof(*pcm));
@@ -123,57 +176,138 @@ void voice_commands_feed(const int16_t *pcm, int samples, bool quiet_focus)
         used = 0;
         // Raise weak syllables from the established speaker. The idle stop
         // probe keeps its normal floor and gain to avoid boosting room noise.
-        pcm_raise_quiet(input, chunk, quiet_focus ? 120 : 280,
-                       quiet_focus ? 640 : PCM_GAIN_DEFAULT_Q8);
+        pcm_raise_quiet(input, chunk, packet->quiet_focus ? 120 : 280,
+                       packet->quiet_focus ? 640 : PCM_GAIN_DEFAULT_Q8);
         esp_mn_state_t state = model->detect(data, input);
         if (state == ESP_MN_STATE_DETECTING) continue;
-        done = true;
+        decoding.done = true;
         if (state != ESP_MN_STATE_DETECTED) continue;
         const esp_mn_results_t *match = model->get_results(data);
         if (!match || !match->num) continue;
         int id = match->command_id[0];
         float confidence = match->prob[0];
-        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_NON_MOTION) {
-            graph_result = (voice_command_t)id;
-            graph_score = confidence > 0.0f && confidence <= 1.0f ? (int)(confidence * 100.0f + 0.5f) : 0;
+        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_SUSTAIN) {
+            decoding.graph_command = (voice_command_t)id;
+            decoding.graph_score = confidence > 0.0f && confidence <= 1.0f ? (int)(confidence * 100.0f + 0.5f) : 0;
         }
         // MultiNet 7 reports the graph phrase immediately. Its unconstrained
         // string can be empty on a command hit.
         for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
-            if (match->command_id[0] == phrases[i].command &&
+            if (match->command_id[0] == (int)phrases[i].command &&
                 phrase_matches(match->string, phrases[i].pinyin) &&
                 (!match->raw_string[0] || phrase_matches(match->raw_string, phrases[i].pinyin))) {
-                score = graph_score;
-                syllables = 1;
+                decoding.raw_match = match->raw_string[0] != 0;
+                decoding.refused_action = phrases[i].refused;
+                decoding.score = decoding.graph_score;
+                decoding.syllables = 1;
                 for (const char *token = phrases[i].pinyin; *token; ++token) {
-                    if (*token == ' ') ++syllables;
+                    if (*token == ' ') ++decoding.syllables;
                 }
-                result = phrases[i].command;
+                decoding.command = phrases[i].command;
+                decoding.voiced_at_match_ms = packet->voiced_ms;
                 break;
             }
         }
         ESP_LOGD("voice_cmd", "Result command=%d confidence=%.2f matched=%d",
-                 match->command_id[0], match->prob[0], result != VOICE_CMD_NONE);
+                 match->command_id[0], match->prob[0], decoding.command != VOICE_CMD_NONE);
     }
 }
 
-voice_command_t voice_commands_result(void)
+
+static void process_frame(const command_frame_t *packet, unsigned *decoder_generation)
 {
-    return result;
+    taskENTER_CRITICAL(&result_lock);
+    bool current = packet->generation == generation;
+    taskEXIT_CRITICAL(&result_lock);
+    if (!current) return;
+    if (*decoder_generation != packet->generation) {
+        model->clean(data);
+        used = 0;
+        decoding = (voice_match_t){0};
+        *decoder_generation = packet->generation;
+    }
+    decode_frame(packet);
+    decoding.processed = packet->sequence;
+    taskENTER_CRITICAL(&result_lock);
+    if (generation == packet->generation) published = decoding;
+    taskEXIT_CRITICAL(&result_lock);
 }
 
-int voice_commands_score(void)
+static void command_worker(void *unused)
 {
-    return score;
+    (void)unused;
+    unsigned decoder_generation = 0;
+    command_frame_t packet;
+    for (;;) {
+        if (xQueueReceive(frames, &packet, portMAX_DELAY) == pdTRUE) {
+            process_frame(&packet, &decoder_generation);
+        }
+    }
 }
 
-voice_command_t voice_commands_graph_result(int *confidence)
+void voice_commands_reset(void)
 {
-    *confidence = graph_score;
-    return graph_result;
+    if (!frames) return;
+    // A worker may already own the old frame. It may finish its inference,
+    // but cannot publish into this generation. Only this producer can enqueue.
+    taskENTER_CRITICAL(&result_lock);
+    if (!++generation) ++generation;
+    published = (voice_match_t){0};
+    taskEXIT_CRITICAL(&result_lock);
+    xQueueReset(frames);
+    submitted = submitted_voiced_ms = 0;
 }
 
-int voice_commands_syllables(void)
+void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced)
 {
-    return syllables;
+    if (!frames) return;
+    if (voiced) submitted_voiced_ms += frame_samples * 1000 / SAMPLE_RATE;
+    taskENTER_CRITICAL(&result_lock);
+    bool done = published.done;
+    taskEXIT_CRITICAL(&result_lock);
+    if (done) return;
+
+    command_frame_t packet;
+    packet.generation = generation;
+    packet.sequence = submitted + 1;
+    packet.voiced_ms = submitted_voiced_ms;
+    packet.quiet_focus = quiet_focus;
+    memcpy(packet.pcm, pcm, frame_samples * sizeof(*pcm));
+    if (xQueueSend(frames, &packet, 0) == pdTRUE) {
+        ++submitted;
+        return;
+    }
+    // Never act on a broken phrase. ASR still owns its separate recording.
+    // New probes/turns start with an empty queue, including offline stops.
+    voice_commands_reset();
+    taskENTER_CRITICAL(&result_lock);
+    published.done = true;
+    ++overruns;
+    taskEXIT_CRITICAL(&result_lock);
+}
+
+voice_match_t voice_commands_snapshot(void)
+{
+    taskENTER_CRITICAL(&result_lock);
+    voice_match_t match = published;
+    taskEXIT_CRITICAL(&result_lock);
+    match.submitted = submitted;
+    if (match.command != VOICE_CMD_NONE) {
+        match.voiced_after_match_ms = submitted_voiced_ms - match.voiced_at_match_ms;
+    }
+    return match;
+}
+
+uint32_t voice_commands_overruns(void)
+{
+    taskENTER_CRITICAL(&result_lock);
+    uint32_t count = overruns;
+    taskEXIT_CRITICAL(&result_lock);
+    return count;
+}
+
+bool voice_commands_settled(voice_match_t match, unsigned *checkpoint)
+{
+    if (!*checkpoint) *checkpoint = match.submitted;
+    return match.done || match.processed >= *checkpoint;
 }

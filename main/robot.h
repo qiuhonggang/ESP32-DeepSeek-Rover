@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include "wifi_order.h"
@@ -36,7 +37,7 @@ typedef struct {
     int polarity[4];
     int vad_rms, barge_rms, mic_spacing_mm, volume, ref_delay;
     bool history, barge;
-    uint32_t wake_choice;
+    uint32_t wake_choice;  // Persistent wake word ID, independent of menu order.
     char ap_password[64];
     wifi_profiles_t wifi_profiles;
     uint32_t tts_local;  // Appended to preserve the NVS v4 prefix.
@@ -57,12 +58,14 @@ typedef struct {
 } motion_status_t;
 
 typedef struct {
-    int left_rms, right_rms, speech_rms, focus_rms;
-    uint32_t i2s_rx_errors, i2s_tx_errors, i2s_tx_queue_overruns;
+    int left_rms, right_rms, speech_rms, focus_rms, speaker_pcm_peak;
+    uint32_t i2s_rx_errors, i2s_tx_errors, i2s_tx_queue_overruns, i2s_rx_queue_overruns;
+    uint32_t command_queue_overruns;
+    uint32_t capture_stack_free, array_stack_free;
     uint32_t playback_underruns, barge_checks, wake_cue, focus_rejected;
     uint32_t array_frames, array_eligible_frames, quiet_tail_frames, unseparated_wakes, separated_wakes;
     uint32_t capture_id;
-    int followup_ms;
+    int followup_ms, wake_ack_ms, wake_cue_submit_ms, play_buffer_ms;
     int capture_ms, voiced_ms, capture_peak_rms, noise_rms, voice_gate_rms;
     const char *capture_result;
     int command_candidate, command_score, command_body_ms, command_tail_ms, command_span_ms;
@@ -93,33 +96,38 @@ extern robot_config_t robot_config;
 
 void motion_start(void);
 uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
-uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline);
+uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline, motion_source_t source);
 bool motion_drive_keep(uint32_t ticket, int64_t deadline);
 bool motion_renew(uint32_t ticket);
 bool motion_arm(bool startup);
 void motion_stop(bool disarm);
 motion_status_t motion_status(void);
+void motion_read_wheel_pwm(int pwm[4]);
 action_t action_from_name(const char *name);
 const char *action_name(action_t action);
 
+enum { WAKE_ID_XIAOZHI = 2 };
 typedef struct {
+    uint32_t id;
     const char *model;
     const char *phrase;
     const char *aliases[3];
 } wake_option_t;
 extern const wake_option_t wake_options[];
 extern const unsigned wake_option_count;
+unsigned wake_option_index(uint32_t saved_id);
 const wake_option_t *audio_selected_wake(void);
 void audio_prepare_pins(void);
 bool audio_start(void);
 bool audio_local_commands_ready(void);
-audio_status_t audio_status(void);
+audio_status_t audio_status(bool stack_usage);
 void audio_set_volume(int volume);
 int audio_volume(void);
 bool audio_begin_play(uint32_t id, bool isolated);
 bool audio_begin_stream_play(uint32_t id);
-bool audio_begin_local_play(uint32_t id);
+bool audio_begin_local_play(uint32_t id, const atomic_bool *cancelled);
 bool audio_push_play(uint32_t id, const void *data, size_t size);
+bool audio_push_local_play(uint32_t id, const void *data, size_t size, const atomic_bool *cancelled);
 void audio_end_play(uint32_t id);
 void audio_interrupt(void);
 void audio_network_lost(void);
@@ -131,7 +139,9 @@ void audio_recover_playback(uint32_t id);
 void audio_end_dialog(uint32_t id);
 bool audio_test_tone(void);
 bool audio_wake_feedback(void);
+void audio_gamepad_paired(void);
 bool audio_rewake_for_turn(uint32_t id);
+bool audio_approach_prompt(uint32_t id);
 bool audio_listen_once(bool asr_only, bool compare_asr);
 uint32_t audio_begin_debug_turn(void);
 const char *direction_name(direction_t direction);
@@ -147,6 +157,15 @@ typedef struct {
 void pcm_speaker_render(speaker_output_t *state, const int16_t *pcm, size_t samples,
                         size_t frames, bool starts, bool ends, int volume, int32_t *stereo);
 int pcm_rms(const int16_t *pcm, size_t count);
+typedef struct {
+    size_t first, end;  // Original 16 kHz sample indices; end is exclusive.
+    bool clear_voice;
+} asr_window_t;
+typedef int (*pcm_rms_reader_t)(const void *context, size_t first, size_t count);
+asr_window_t pcm_asr_window_read(const int16_t *pcm, pcm_rms_reader_t other_rms, const void *other,
+                                 size_t samples, int room_rms);
+asr_window_t pcm_asr_window(const int16_t *pcm, const int16_t *other, size_t samples, int room_rms);
+
 enum { PCM_GAIN_DEFAULT_Q8 = 416 };
 void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8);
 bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm, int *lag);

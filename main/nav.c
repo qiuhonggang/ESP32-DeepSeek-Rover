@@ -4,12 +4,14 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
-#include "nvs.h"
+#include "rover_store.h"
 
 #define POINTS 6
 #define LABEL_BYTES 37
@@ -33,7 +35,8 @@ typedef struct {
 static rover_map_t saved_map;
 static SemaphoreHandle_t save_lock;
 static bool map_task_ready;
-static atomic_bool continuous_active, following_sound;
+static atomic_bool continuous_active;
+static atomic_uint following_turn;
 static struct {
     cell_pos_t pos, goal, next, target;
     heading_t heading, desired;
@@ -45,10 +48,14 @@ static struct {
     action_t approach_detour;
     int approach_turns;
     int64_t sound_at, sound_wake_until;
+    int64_t listen_from;
+    uint32_t prompt_turn;
     int approach_speed;
     int roam_turns;
     action_t roam_turn;
     int readings[3], count;
+    uint8_t skipped_scans[GRID_COUNT];
+    bool skipped_open;
     bool pose, scanning;
     int steps;
     int64_t settle, deadline, run_until;
@@ -86,7 +93,7 @@ static void end(const char *message, bool disarm)
     nav.ticket = 0;
     nav.mode = NAV_IDLE;
     atomic_store(&continuous_active, false);
-    atomic_store(&following_sound, false);
+    atomic_store(&following_turn, 0);
     nav.phase = DECIDE;
     nav.message = unmapped || nav.pose ? message : "origin_required";
     motion_stop(disarm);
@@ -148,6 +155,8 @@ static bool begin(nav_mode_t mode, cell_pos_t goal, uint32_t turn)
     nav.phase = DECIDE;
     nav.ticket = 0;
     nav.steps = 0;
+    nav.skipped_open = false;
+    memset(nav.skipped_scans, 0, sizeof(nav.skipped_scans));
     nav.run_until = esp_timer_get_time() + 135000000;
     nav.message = mode == NAV_EXPLORE ? "exploring" : "planning";
     return true;
@@ -165,11 +174,11 @@ bool nav_explore(void) { return nav_explore_for_turn(0); }
 
 bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn)
 {
-    if (!turn || direction < DIR_LEFT || direction > DIR_RIGHT) return false;
+    if (!turn || (unsigned)direction > DIR_RIGHT) return false;
     control_lock();
     motion_status_t chassis = motion_status();
-    bool accepted = control_motion_available_locked() && nav_planner_idle_locked() && turn_valid(turn) &&
-        chassis.armed && !chassis.blocked && !chassis.moving && !chassis.braking;
+    bool accepted = control_motion_available_locked() && nav_planner_idle_locked() && audio_turn_is_current(turn) &&
+        chassis.armed && sonar_can_guard(chassis.sonar) && !chassis.blocked && chassis.result != MOTION_RUNNING;
     if (accepted) {
         nav.mode = NAV_APPROACH;
         nav.pose = false;
@@ -180,25 +189,37 @@ bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn)
         nav.approach_turns = 0;
         nav.sound_at = esp_timer_get_time();
         nav.sound_wake_until = nav.sound_at + SOUND_WAIT_US;
+        nav.prompt_turn = direction == DIR_UNKNOWN && audio_approach_prompt(turn) ? turn : 0;
+        nav.listen_from = nav.prompt_turn ? INT64_MAX : nav.sound_at;
         nav.settle = 0;
-        nav.message = "approach_measuring";
+        nav.message = direction == DIR_UNKNOWN ? "approach_wait_sound" : "approach_measuring";
         atomic_store(&continuous_active, true);
-        atomic_store(&following_sound, true);
+        atomic_store(&following_turn, turn);
     }
     control_unlock();
     return accepted;
 }
 
-bool nav_following_sound(void)
+uint32_t nav_sound_turn(void)
 {
-    return atomic_load(&following_sound);
+    return atomic_load(&following_turn);
 }
 
-void nav_observe_sound(direction_t direction, int64_t now)
+void nav_approach_prompt_done(uint32_t turn, int64_t listen_from_us)
 {
-    if (direction == DIR_UNKNOWN || !nav_following_sound() ||
-        !control_try_lock()) return;
-    if (nav.mode == NAV_APPROACH && !nav.ticket && now >= nav.settle - 100000) {
+    control_lock();
+    if (turn && nav.mode == NAV_APPROACH && nav.prompt_turn == turn) {
+        nav.prompt_turn = 0;
+        nav.listen_from = listen_from_us;
+        nav.sound_wake_until = listen_from_us + SOUND_WAIT_US;
+    }
+    control_unlock();
+}
+
+void nav_observe_sound(uint32_t turn, direction_t direction, int64_t now)
+{
+    if (!turn || direction == DIR_UNKNOWN || !control_try_lock()) return;
+    if (turn == nav_sound_turn() && !nav.ticket && now >= nav.listen_from && now >= nav.settle - 100000) {
         nav.approach_direction = direction;
         nav.sound_at = now;
         nav.sound_wake_until = now + SOUND_WAIT_US;
@@ -211,7 +232,12 @@ bool nav_forward_for_turn(int speed, uint32_t turn)
     if (!turn) return false;
     control_lock();
     uint32_t ticket = 0;
-    if (control_motion_available_locked() && nav_planner_idle_locked() && turn_valid(turn)) {
+    bool valid = control_motion_available_locked() && audio_turn_is_current(turn);
+    if (valid && nav.mode == NAV_FORWARD) {
+        motion_status_t chassis = motion_status();
+        if (chassis.ticket == nav.ticket && chassis.result == MOTION_RUNNING &&
+            sonar_can_guard(chassis.sonar) && !chassis.blocked) ticket = nav.ticket;
+    } else if (valid && nav_planner_idle_locked()) {
         ticket = motion_submit(FORWARD, speed, 0, SRC_CONTINUOUS, -1);
         if (ticket) {
             nav.mode = NAV_FORWARD;
@@ -225,12 +251,11 @@ bool nav_forward_for_turn(int speed, uint32_t turn)
     return ticket != 0;
 }
 
-bool nav_roam_for_turn(int speed, uint32_t turn)
+static bool roam_locked(int speed, uint32_t turn)
 {
-    control_lock();
     motion_status_t chassis = motion_status();
     bool accepted = control_motion_available_locked() && nav_planner_idle_locked() && turn_valid(turn) &&
-                    chassis.armed && !chassis.moving &&
+                    chassis.armed && sonar_can_guard(chassis.sonar) && !chassis.moving &&
                     !chassis.braking && chassis.result != MOTION_RUNNING;
     if (accepted) {
         nav.mode = NAV_ROAM;
@@ -244,6 +269,13 @@ bool nav_roam_for_turn(int speed, uint32_t turn)
         nav.message = "roam_measuring";
         atomic_store(&continuous_active, true);
     }
+    return accepted;
+}
+
+bool nav_roam_for_turn(int speed, uint32_t turn)
+{
+    control_lock();
+    bool accepted = roam_locked(speed, turn);
     control_unlock();
     return accepted;
 }
@@ -266,23 +298,23 @@ bool nav_go(cell_pos_t goal)
     return ok;
 }
 
-bool nav_go_name_for_turn(const char *name, uint32_t turn)
+static bool go_name_locked(const char *name, uint32_t turn)
 {
     if (!name) return false;
-    control_lock();
-    if (!strcmp(name, "起点")) {
-        bool ok = begin(NAV_GOAL, HOME, turn);
-        control_unlock();
-        return ok;
-    }
-    bool ok = false;
+    if (!strcmp(name, "起点")) return begin(NAV_GOAL, HOME, turn);
     for (int i = 0; i < POINTS; ++i) {
         if (saved_map.points[i].name[0] && !strcmp(name, saved_map.points[i].name)) {
             cell_pos_t goal = {saved_map.points[i].x, saved_map.points[i].y};
-            ok = begin(NAV_GOAL, goal, turn);
-            break;
+            return begin(NAV_GOAL, goal, turn);
         }
     }
+    return false;
+}
+
+bool nav_go_name_for_turn(const char *name, uint32_t turn)
+{
+    control_lock();
+    bool ok = go_name_locked(name, turn);
     control_unlock();
     return ok;
 }
@@ -328,18 +360,20 @@ bool nav_continuous_active(void)
     return atomic_load(&continuous_active);
 }
 
-bool nav_stop_continuous(void)
+static bool stop_continuous(bool keep_forward)
 {
     control_lock();
-    bool stopped = nav_continuous_active();
+    bool stopped = nav_continuous_active() && (!keep_forward || nav.mode != NAV_FORWARD);
     if (stopped) end("approach_cancelled", false);
     control_unlock();
     return stopped;
 }
 
-static uint32_t manual(action_t action, int speed, int ms, motion_source_t source, int wheel, uint32_t turn)
+bool nav_stop_continuous(void) { return stop_continuous(false); }
+bool nav_stop_other_continuous(void) { return stop_continuous(true); }
+
+static uint32_t manual_locked(action_t action, int speed, int ms, motion_source_t source, int wheel, uint32_t turn)
 {
-    control_lock();
     uint32_t ticket = 0;
     if (control_motion_available_locked() && nav_idle_locked() && (!turn || audio_turn_is_current(turn))) {
         ticket = motion_submit(action, speed, ms, source, wheel);
@@ -348,6 +382,13 @@ static uint32_t manual(action_t action, int speed, int ms, motion_source_t sourc
             nav.message = "origin_required";
         }
     }
+    return ticket;
+}
+
+static uint32_t manual(action_t action, int speed, int ms, motion_source_t source, int wheel, uint32_t turn)
+{
+    control_lock();
+    uint32_t ticket = manual_locked(action, speed, ms, source, wheel, turn);
     control_unlock();
     return ticket;
 }
@@ -362,7 +403,7 @@ uint32_t nav_voice_motion(action_t action, int speed, int duration_ms, uint32_t 
     return turn ? manual(action, speed, duration_ms, SRC_VOICE, -1, turn) : 0;
 }
 
-bool nav_calibrate(action_t action)
+static bool calibrate_locked(action_t action)
 {
     int ms;
     switch (action) {
@@ -371,7 +412,34 @@ bool nav_calibrate(action_t action)
         case RIGHT: ms = robot_config.turn_right_ms; break;
         default: return false;
     }
-    return manual(action, robot_config.nav_speed, ms, SRC_NAV, -1, 0) != 0;
+    return manual_locked(action, robot_config.nav_speed, ms, SRC_NAV, -1, 0) != 0;
+}
+
+bool nav_calibrate(action_t action)
+{
+    control_lock();
+    bool ok = calibrate_locked(action);
+    control_unlock();
+    return ok;
+}
+
+bool nav_web_command(const char *cmd, action_t action, int speed, int duration_ms, int wheel,
+                     cell_pos_t goal, const char *place, int epoch, int64_t issued_ms)
+{
+    if (!cmd) return false;
+    control_lock();
+    bool ok = false;
+    if (control_web_command_fresh_locked(epoch, issued_ms)) {
+        if (!strcmp(cmd, "arm")) ok = control_web_arm_locked();
+        else if (!strcmp(cmd, "roam")) ok = roam_locked(robot_config.speed, 0);
+        else if (!strcmp(cmd, "explore")) ok = begin(NAV_EXPLORE, HOME, 0);
+        else if (!strcmp(cmd, "goto")) ok = begin(NAV_GOAL, goal, 0);
+        else if (!strcmp(cmd, "goto_name")) ok = go_name_locked(place, 0);
+        else if (!strcmp(cmd, "calibrate")) ok = calibrate_locked(action);
+        else ok = manual_locked(action, speed, duration_ms, SRC_WEB, wheel, 0) != 0;
+    }
+    control_unlock();
+    return ok;
 }
 
 static void start_measure(int64_t now)
@@ -384,30 +452,34 @@ static void start_measure(int64_t now)
     nav.message = "measuring";
 }
 
+enum { SCAN_OPEN = -3, SCAN_WAITING = -2, SCAN_INVALID = -1 };
+
 static int scan_sample(motion_status_t status)
 {
-    if (status.measurement == nav.measure_seq) return -2;
+    if (status.measurement == nav.measure_seq) return SCAN_WAITING;
     nav.measure_seq = status.measurement;
-    nav.readings[nav.count++] = status.valid ? status.cm : -1;
-    if (nav.count < 3) return -2;
-    int low = 10000, high = 0, sum = 0, count = 0;
+    nav.readings[nav.count++] = status.valid ? status.cm : status.sonar == SONAR_OPEN ? SCAN_OPEN : SCAN_INVALID;
+    if (nav.count < 3) return SCAN_WAITING;
+    int low = 10000, high = 0, sum = 0, count = 0, open = 0;
     for (int i = 0; i < 3; ++i) {
         int cm = nav.readings[i];
+        if (cm == SCAN_OPEN) ++open;
         if (cm < 0) continue;
         if (cm < low) low = cm;
         if (cm > high) high = cm;
         sum += cm;
         ++count;
     }
-    if (count < 2) return -1;
+    if (count < 2) return open >= 2 ? SCAN_OPEN : SCAN_INVALID;
     return count == 3 ? sum - low - high : low;
 }
 
 static void choose_next(void)
 {
     nav.scanning = false;
-    if (nav.mode == NAV_EXPLORE && grid_scans(&saved_map.grid, nav.pos) != 15) {
-        uint8_t scans = grid_scans(&saved_map.grid, nav.pos);
+    int index = nav.pos.y * GRID_SIDE + nav.pos.x;
+    uint8_t scans = grid_scans(&saved_map.grid, nav.pos) | nav.skipped_scans[index];
+    if (nav.mode == NAV_EXPLORE && scans != 15) {
         for (int i = 0; i < 4; ++i) {
             heading_t candidate = (nav.heading + i) % 4;
             if (!(scans & (1u << candidate))) {
@@ -419,8 +491,9 @@ static void choose_next(void)
         nav.target = nav.pos;
     } else {
         cell_pos_t *goal = nav.mode == NAV_GOAL ? &nav.goal : NULL;
-        if (!grid_next_step(&saved_map.grid, nav.pos, goal, &nav.next, &nav.target)) {
-            end(nav.mode == NAV_GOAL ? "no_route" : "exploration_done", false);
+        if (!grid_next_step_with_skips(&saved_map.grid, nav.pos, goal, nav.skipped_scans,
+                                       &nav.next, &nav.target)) {
+            end(nav.mode == NAV_GOAL ? "no_route" : nav.skipped_open ? "scan_no_echo" : "exploration_done", false);
             return;
         }
         if (grid_equal(nav.pos, nav.next)) {
@@ -450,7 +523,11 @@ static void voice_drive_tick(int64_t now, motion_status_t chassis)
 {
     const int clearance = sonar_approach_clearance(robot_config.stop_cm);
     if (!chassis.armed || chassis.blocked) {
-        end(chassis.armed ? "approach_obstacle" : "locked", false);
+        end(!chassis.armed ? "locked" : sonar_can_guard(chassis.sonar) ? "approach_obstacle" : "approach_no_echo", false);
+        return;
+    }
+    if (!sonar_can_guard(chassis.sonar)) {
+        end("approach_no_echo", false);
         return;
     }
     if (nav.ticket) {
@@ -475,12 +552,12 @@ static void voice_drive_tick(int64_t now, motion_status_t chassis)
         end("approach_sound_lost", false);
         return;
     }
-    if (now < nav.settle || chassis.braking) return;
+    if (now < nav.settle || chassis.moving || chassis.braking) return;
     if (nav.settle && (chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
                       chassis.sample_age_ms > (now - nav.settle) / 1000)) return;
 
-    bool obstacle = sonar_obstacle(chassis.sonar, chassis.cm, clearance);
-    if (now - nav.sound_at >= SOUND_FRESH_US) {
+    bool obstacle = drive_front_blocked(chassis.sonar, chassis.cm, clearance);
+    if (nav.approach_direction == DIR_UNKNOWN || now - nav.sound_at >= SOUND_FRESH_US) {
         nav.message = "approach_wait_sound";
         return;
     }
@@ -515,12 +592,11 @@ static void voice_drive_tick(int64_t now, motion_status_t chassis)
         nav.approach_direction = DIR_CENTER;
         nav.message = obstacle ? "approach_detour" : "approach_turning";
     } else {
-        if (nav.approach_detour != STOP) {
-            // Heading changed while clearing an obstacle. Reacquire the
-            // speaker after the short detour before continuing.
-            nav.sound_at = now - SOUND_FRESH_US;
-            nav.approach_detour = STOP;
-        }
+        // A lateral microphone pair cannot distinguish front from rear on
+        // the centerline. One bearing permits one short advance. Stop and
+        // obtain new speech before authorizing the next one.
+        nav.approach_direction = DIR_UNKNOWN;
+        nav.approach_detour = STOP;
         nav.approach_turns = 0;
         nav.message = "approach_moving";
     }
@@ -528,11 +604,10 @@ static void voice_drive_tick(int64_t now, motion_status_t chassis)
 
 static void continuous_tick(motion_status_t chassis)
 {
-    if (chassis.ticket == nav.ticket && chassis.result == MOTION_RUNNING) {
-        if (motion_renew(nav.ticket)) return;
-        end("drive_lease_expired", false);
-    } else {
+    if (chassis.ticket != nav.ticket || chassis.result != MOTION_RUNNING) {
         end(approach_abort_reason(chassis.stop_reason), false);
+    } else if (!sonar_can_guard(chassis.sonar)) {
+        end("approach_no_echo", false);
     }
 }
 
@@ -541,6 +616,10 @@ static void roam_tick(int64_t now, motion_status_t chassis)
     const int clearance = sonar_roam_clearance(robot_config.stop_cm);
     if (!chassis.armed) {
         end("locked", false);
+        return;
+    }
+    if (!sonar_can_guard(chassis.sonar)) {
+        end("approach_no_echo", false);
         return;
     }
     if (nav.ticket) {
@@ -578,7 +657,7 @@ static void roam_tick(int64_t now, motion_status_t chassis)
     // before the ultrasonic guard for continuous forward motion kicks in.
     int forward_cm = clearance + (nav.pose ? robot_config.cell_cm : 0);
     cell_pos_t next = grid_offset(nav.pos, nav.heading);
-    bool straight = !sonar_obstacle(chassis.sonar, chassis.cm, forward_cm) &&
+    bool straight = !drive_front_blocked(chassis.sonar, chassis.cm, forward_cm) &&
                     (!nav.pose || grid_contains(next));
     int speed = nav.approach_speed, duration = 0;
     if (straight) {
@@ -680,9 +759,22 @@ static void planner_tick(int64_t now)
     }
 
     int cm = scan_sample(chassis);
-    if (cm == -2 && now < nav.deadline) return;
+    if (cm == SCAN_WAITING && now < nav.deadline) return;
+    if (cm == SCAN_OPEN && nav.scanning) {
+        // An open bearing has no metric distance. Explore other directions
+        // now, and retry this bearing when the user starts a new scan.
+        nav.skipped_scans[nav.pos.y * GRID_SIDE + nav.pos.x] |= (uint8_t)(1u << nav.heading);
+        nav.skipped_open = true;
+        nav.phase = DECIDE;
+        return;
+    }
     int clearance = robot_config.stop_cm + 6;
-    if (cm > 0) grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, clearance);
+    if (cm <= 0) {
+        // Keep this bearing unscanned so the next exploration can retry it.
+        end("scan_no_echo", false);
+        return;
+    }
+    grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, clearance);
     if (nav.scanning) {
         grid_mark_scanned(&saved_map.grid, nav.pos, nav.heading);
         nav.phase = DECIDE;
@@ -722,12 +814,15 @@ static void nav_task(void *unused)
 static void load(void)
 {
     nvs_handle_t nvs;
-    if (nvs_open("rover_map", NVS_READONLY, &nvs) == ESP_OK) {
+    if (rover_store_open(STORE_MAP, NVS_READONLY, &nvs) == ESP_OK) {
         size_t size = sizeof(saved_map);
         esp_err_t result = nvs_get_blob(nvs, "grid", &saved_map, &size);
         nvs_close(nvs);
         if (result == ESP_OK && size == sizeof(saved_map) && saved_map.version == MAP_VERSION &&
-            saved_map.cell_cm == robot_config.cell_cm) return;
+            saved_map.cell_cm == robot_config.cell_cm) {
+            grid_revalidate_scans(&saved_map.grid);
+            return;
+        }
     }
     memset(&saved_map, 0, sizeof(saved_map));
     saved_map.version = MAP_VERSION;
@@ -747,7 +842,7 @@ bool nav_save(void)
 
     bool ok = false;
     nvs_handle_t nvs;
-    if (idle && nvs_open("rover_map", NVS_READWRITE, &nvs) == ESP_OK) {
+    if (idle && rover_store_open(STORE_MAP, NVS_READWRITE, &nvs) == ESP_OK) {
         ok = nvs_set_blob(nvs, "grid", &snapshot, sizeof(snapshot)) == ESP_OK && nvs_commit(nvs) == ESP_OK;
         nvs_close(nvs);
     }
@@ -755,53 +850,82 @@ bool nav_save(void)
     return ok;
 }
 
-cJSON *nav_json(void)
+static cJSON *navigation_status(const char *known_map, bool include_map)
 {
     cJSON *json = cJSON_CreateObject();
     if (!json) return NULL;
     control_lock();
-    rover_map_t snapshot = saved_map;
+    rover_map_t snapshot;
+    if (include_map) snapshot = saved_map;
     motion_source_t source = control_remote_source_locked();
     const char *mode = source ? "remote" : MODE_NAMES[nav.mode];
     const char *message = nav.message;
     const char *remote = source == SRC_GAMEPAD ? "gamepad" : source == SRC_REMOTE ? "web" : "";
-    int remote_epoch = control_remote_epoch_locked();
+    int remote_epoch = control_stop_epoch();
     bool pose = nav.pose;
     cell_pos_t pos = nav.pos, target = nav.target;
     heading_t heading = nav.heading;
     control_unlock();
 
-    cJSON_AddStringToObject(json, "mode", mode);
-    cJSON_AddStringToObject(json, "message", message);
-    cJSON_AddStringToObject(json, "remote", remote);
-    cJSON_AddNumberToObject(json, "remote_epoch", remote_epoch);
-    cJSON_AddBoolToObject(json, "pose", pose);
-    cJSON_AddNumberToObject(json, "x", pos.x);
-    cJSON_AddNumberToObject(json, "y", pos.y);
-    cJSON_AddNumberToObject(json, "heading", heading);
-    cJSON_AddNumberToObject(json, "goal_x", target.x);
-    cJSON_AddNumberToObject(json, "goal_y", target.y);
-    cJSON_AddNumberToObject(json, "cell_cm", snapshot.cell_cm);
+    if (!cJSON_AddStringToObject(json, "mode", mode) ||
+        !cJSON_AddStringToObject(json, "message", message) ||
+        !cJSON_AddStringToObject(json, "remote", remote) ||
+        !cJSON_AddNumberToObject(json, "remote_epoch", remote_epoch)) goto failed;
+    if (!include_map) return json;
+    if (!cJSON_AddBoolToObject(json, "pose", pose) ||
+        !cJSON_AddNumberToObject(json, "x", pos.x) ||
+        !cJSON_AddNumberToObject(json, "y", pos.y) ||
+        !cJSON_AddNumberToObject(json, "heading", heading) ||
+        !cJSON_AddNumberToObject(json, "goal_x", target.x) ||
+        !cJSON_AddNumberToObject(json, "goal_y", target.y) ||
+        !cJSON_AddNumberToObject(json, "cell_cm", snapshot.cell_cm)) goto failed;
+    // Only the cells and named points are cached. Pose and control ownership
+    // are sent on every request, including immediately after a restart.
+    uint32_t hash = 2166136261u;
+    const unsigned char *points_bytes = (const unsigned char *)snapshot.points;
+    for (size_t i = 0; i < sizeof(snapshot.grid.cells); ++i) hash = (hash ^ snapshot.grid.cells[i]) * 16777619u;
+    for (size_t i = 0; i < sizeof(snapshot.points); ++i) hash = (hash ^ points_bytes[i]) * 16777619u;
+    char map_id[9];
+    snprintf(map_id, sizeof(map_id), "%08lx", (unsigned long)hash);
+    if (!cJSON_AddStringToObject(json, "map_id", map_id)) goto failed;
+    if (known_map && !strcmp(map_id, known_map)) return json;
     cJSON *rows = cJSON_AddArrayToObject(json, "cells");
+    if (!rows) goto failed;
     for (int y = 0; y < GRID_SIDE; ++y) {
         char row[GRID_SIDE + 1] = {0};
         for (int x = 0; x < GRID_SIDE; ++x) {
             cell_t kind = snapshot.grid.cells[y * GRID_SIDE + x];
             row[x] = kind == CELL_FREE ? '.' : kind == CELL_BLOCKED ? '#' : '?';
         }
-        cJSON_AddItemToArray(rows, cJSON_CreateString(row));
+        cJSON *encoded = cJSON_CreateString(row);
+        if (!encoded) goto failed;
+        cJSON_AddItemToArray(rows, encoded);
     }
     cJSON *points = cJSON_AddArrayToObject(json, "points");
+    if (!points) goto failed;
     for (int i = 0; i < POINTS; ++i) {
         if (!snapshot.points[i].name[0]) continue;
         cJSON *item = cJSON_CreateObject();
-        if (!item) continue;
-        cJSON_AddStringToObject(item, "name", snapshot.points[i].name);
-        cJSON_AddNumberToObject(item, "x", snapshot.points[i].x);
-        cJSON_AddNumberToObject(item, "y", snapshot.points[i].y);
+        if (!item) goto failed;
         cJSON_AddItemToArray(points, item);
+        if (!cJSON_AddStringToObject(item, "name", snapshot.points[i].name) ||
+            !cJSON_AddNumberToObject(item, "x", snapshot.points[i].x) ||
+            !cJSON_AddNumberToObject(item, "y", snapshot.points[i].y)) goto failed;
     }
     return json;
+failed:
+    cJSON_Delete(json);
+    return NULL;
+}
+
+cJSON *nav_json(const char *known_map)
+{
+    return navigation_status(known_map, true);
+}
+
+cJSON *nav_drive_json(void)
+{
+    return navigation_status(NULL, false);
 }
 
 void nav_prompt_context(char *buffer, size_t length)
@@ -826,6 +950,9 @@ void nav_start(void)
     load();
     nav.pos = HOME;
     nav.target = HOME;
-    map_task_ready = xTaskCreate(nav_task, "planner", 5632, NULL, 4, NULL) == pdPASS;
+    // The planner updates RAM and submits chassis commands. NVS saves run
+    // synchronously on the caller's internal stack.
+    map_task_ready = xTaskCreateWithCaps(nav_task, "planner", 5632, NULL, 4, NULL,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
     if (!map_task_ready) ESP_LOGE("nav", "Navigation task unavailable");
 }

@@ -1,0 +1,7 @@
+file(SIZE "${image}" size)
+math(EXPR available "${capacity} - ${size}")
+if(available LESS 0)
+    math(EXPR overflow "0 - ${available}")
+    message(FATAL_ERROR "${partition}: ${size} bytes, exceeds partition by ${overflow} bytes")
+endif()
+message(STATUS "${partition}: ${size} bytes used, ${available} bytes free")

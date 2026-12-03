@@ -9,6 +9,11 @@ static inline sonar_state_t sonar_classify(bool idle_high, int width_us, bool ec
     return width_us == 0 || width_us > 23500 ? SONAR_OPEN : SONAR_DISTANCE;
 }
 
+static inline bool sonar_can_guard(sonar_state_t state)
+{
+    return state == SONAR_DISTANCE || state == SONAR_OPEN;
+}
+
 static inline bool sonar_obstacle(sonar_state_t state, int cm, int minimum_cm)
 {
     return state == SONAR_DISTANCE && cm < minimum_cm;

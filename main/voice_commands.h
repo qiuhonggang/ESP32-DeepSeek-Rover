@@ -10,12 +10,26 @@ typedef enum {
     VOICE_CMD_RIGHT,
     VOICE_CMD_STOP,
     VOICE_CMD_NON_MOTION,
+    VOICE_CMD_APPROACH,
+    VOICE_CMD_EMERGENCY,
+    VOICE_CMD_SUSTAIN,
 } voice_command_t;
 
-bool voice_commands_init(srmodel_list_t *models);
+typedef struct {
+    voice_command_t command, graph_command;
+    action_t refused_action;
+    int score, graph_score, syllables;
+    bool raw_match, done;
+    unsigned processed, submitted, voiced_at_match_ms, voiced_after_match_ms;
+} voice_match_t;
+
+bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames);
 void voice_commands_reset(void);
-void voice_commands_feed(const int16_t *pcm, int samples, bool quiet_focus);
-voice_command_t voice_commands_result(void);
-int voice_commands_score(void);
-int voice_commands_syllables(void);
-voice_command_t voice_commands_graph_result(int *confidence);
+void voice_commands_deinit(void);
+void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced);
+voice_match_t voice_commands_snapshot(void);
+uint32_t voice_commands_overruns(void);
+
+// Keep acquiring live frames while the worker finishes the first end-of-speech
+// checkpoint. New speech clears the checkpoint in the caller.
+bool voice_commands_settled(voice_match_t match, unsigned *checkpoint);

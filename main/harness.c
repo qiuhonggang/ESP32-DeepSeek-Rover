@@ -3,9 +3,10 @@
 #include "nav.h"
 #include "robot.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
-#include "nvs.h"
+#include "rover_store.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -13,14 +14,23 @@
 
 #define MAX_TURNS 12
 #define SEND_TURNS 3
-#define MEMORY_VERSION 1
+#define MEMORY_VERSION 2
 
-static struct {
+typedef struct {
     uint32_t version, first, count;
     char note[145];
     struct { char user[243], reply[301]; } rows[MAX_TURNS];
-} memory = {.version = MEMORY_VERSION};
+} dialog_v1_t;
+_Static_assert(sizeof(dialog_v1_t) == 6688, "original NVS history layout");
+typedef struct { char user[243], reply[ROVER_REPLY_BYTES]; } dialog_row_t;
+typedef struct {
+    uint32_t first, count;
+    char note[145];
+    dialog_row_t rows[MAX_TURNS];
+} dialog_memory_t;
+static dialog_memory_t *memory;
 static SemaphoreHandle_t lock;
+static StaticSemaphore_t lock_storage;
 
 static const char *PROMPT =
     "你是孩子身边的一辆智能小车，用第一人称说自然的普通话。可以一起玩、聊天、观察车头前方。"
@@ -46,42 +56,114 @@ static const char *ACTION_PROMPT =
     "去已命名地点→navigate，标记地点→mark，记住偏好→remember。"
     "否定动作、转述、引用、讨论能否做到、询问车况、连续动作、跟随移动的人和不确定时→none。"
     "只有物品名称、位置或方向描述时返回 none，例如前景、后腿、左边、右边。"
-    "只返回 JSON {\"action\":\"none\"}。需要时加 pace，值仅 slow、normal、fast。"
+    "只返回含 action 字段的 JSON 对象，例如左转返回 {\"action\":\"turn_left\"}，聊天返回 {\"action\":\"none\"}。需要时加 pace，值仅 slow、normal、fast。"
     "不得输出 GPIO、距离、PWM、动作序列或自行发明动作名。";
 
+// V2 serializes only occupied UTF-8 strings, oldest turn first. A short
+// exchange consumes the same flash space regardless of the longest supported reply.
 static bool save(void)
 {
+    size_t bytes = 2 * sizeof(uint32_t) + strlen(memory->note) + 1;
+    for (unsigned i = 0; i < memory->count; ++i) {
+        const dialog_row_t *row = &memory->rows[(memory->first + i) % MAX_TURNS];
+        bytes += strlen(row->user) + strlen(row->reply) + 2;
+    }
+    char *blob = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!blob) return false;
+    uint32_t header[] = {MEMORY_VERSION, memory->count};
+    memcpy(blob, header, sizeof(header));
+    char *at = stpcpy(blob + sizeof(header), memory->note) + 1;
+    for (unsigned i = 0; i < memory->count; ++i) {
+        const dialog_row_t *row = &memory->rows[(memory->first + i) % MAX_TURNS];
+        at = stpcpy(at, row->user) + 1;
+        at = stpcpy(at, row->reply) + 1;
+    }
     nvs_handle_t nvs;
-    if (nvs_open("rover_memory", NVS_READWRITE, &nvs) != ESP_OK) return false;
-    bool ok = nvs_set_blob(nvs, "dialog", &memory, sizeof(memory)) == ESP_OK &&
-              nvs_commit(nvs) == ESP_OK;
-    nvs_close(nvs);
+    bool ok = rover_store_open(STORE_DIALOG, NVS_READWRITE, &nvs) == ESP_OK;
+    if (ok) {
+        ok = nvs_set_blob(nvs, "dialog", blob, bytes) == ESP_OK && nvs_commit(nvs) == ESP_OK;
+        nvs_close(nvs);
+    }
+    free(blob);
     return ok;
+}
+
+static bool read_string(const char **at, const char *end, char *out, size_t capacity)
+{
+    const char *zero = memchr(*at, 0, end - *at);
+    if (!zero || (size_t)(zero - *at) >= capacity) return false;
+    memcpy(out, *at, zero - *at + 1);
+    *at = zero + 1;
+    return true;
+}
+
+static bool load_history(const void *blob, size_t bytes)
+{
+    uint32_t header[2];
+    if (bytes < sizeof(header)) return false;
+    memcpy(header, blob, sizeof(header));
+    if (header[0] == 1 && bytes == sizeof(dialog_v1_t)) {
+        const dialog_v1_t *old = blob;
+        if (old->count > MAX_TURNS || old->first >= MAX_TURNS || !memchr(old->note, 0, sizeof(old->note))) return false;
+        memcpy(memory->note, old->note, sizeof(old->note));
+        for (unsigned i = 0; i < old->count; ++i) {
+            unsigned index = (old->first + i) % MAX_TURNS;
+            if (!memchr(old->rows[index].user, 0, sizeof(old->rows[index].user)) ||
+                !memchr(old->rows[index].reply, 0, sizeof(old->rows[index].reply))) return false;
+            strcpy(memory->rows[i].user, old->rows[index].user);
+            strcpy(memory->rows[i].reply, old->rows[index].reply);
+        }
+        memory->count = old->count;
+        return true;
+    }
+    if (header[0] != MEMORY_VERSION || header[1] > MAX_TURNS) return false;
+    const char *at = (const char *)blob + sizeof(header), *end = (const char *)blob + bytes;
+    if (!read_string(&at, end, memory->note, sizeof(memory->note))) return false;
+    for (unsigned i = 0; i < header[1]; ++i) {
+        if (!read_string(&at, end, memory->rows[i].user, sizeof(memory->rows[i].user)) ||
+            !read_string(&at, end, memory->rows[i].reply, sizeof(memory->rows[i].reply))) return false;
+    }
+    memory->count = header[1];
+    return at == end;
 }
 
 void harness_start(void)
 {
-    lock = xSemaphoreCreateMutex();
-    assert(lock);
+    lock = xSemaphoreCreateMutexStatic(&lock_storage);
+    memory = heap_caps_calloc(1, sizeof(*memory), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!memory) {
+        ESP_LOGE("harness", "Conversation history unavailable: out of memory");
+        return;
+    }
     nvs_handle_t nvs;
-    if (nvs_open("rover_memory", NVS_READONLY, &nvs) != ESP_OK) return;
-    size_t size = sizeof(memory);
-    esp_err_t result = nvs_get_blob(nvs, "dialog", &memory, &size);
-    nvs_close(nvs);
-    if (result != ESP_OK || size != sizeof(memory) || memory.version != MEMORY_VERSION ||
-        memory.count > MAX_TURNS || memory.first >= MAX_TURNS) {
-        memset(&memory, 0, sizeof(memory));
-        memory.version = MEMORY_VERSION;
+    esp_err_t err = rover_store_open(STORE_DIALOG, NVS_READONLY, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return;
+    if (err == ESP_OK) {
+        size_t size = 0;
+        err = nvs_get_blob(nvs, "dialog", NULL, &size);
+        if (err == ESP_OK) {
+            void *blob = size <= sizeof(*memory) ? heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : NULL;
+            err = blob ? nvs_get_blob(nvs, "dialog", blob, &size) :
+                        size > sizeof(*memory) ? ESP_ERR_INVALID_SIZE : ESP_ERR_NO_MEM;
+            if (err == ESP_OK && !load_history(blob, size)) err = ESP_ERR_INVALID_STATE;
+            free(blob);
+        }
+        nvs_close(nvs);
+    }
+    if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGE("harness", "History unavailable, preserving the on-device copy: %s", esp_err_to_name(err));
+        free(memory);
+        memory = NULL;
     }
 }
 
-static void message(cJSON *array, const char *role, const char *content)
+static bool message(cJSON *array, const char *role, const char *content)
 {
     cJSON *object = cJSON_CreateObject();
-    if (!object) return;
-    cJSON_AddStringToObject(object, "role", role);
-    cJSON_AddStringToObject(object, "content", content);
-    cJSON_AddItemToArray(array, object);
+    if (object && cJSON_AddStringToObject(object, "role", role) &&
+        cJSON_AddStringToObject(object, "content", content) && cJSON_AddItemToArray(array, object)) return true;
+    cJSON_Delete(object);
+    return false;
 }
 
 static bool mentions(const char *text, const char *const words[])
@@ -114,34 +196,31 @@ static bool hardware_question(const char *text)
     return mentions(text, words);
 }
 
-static bool add_context(cJSON *messages, const char *text)
+static bool add_context(cJSON *messages, const char *text, bool *with_hardware)
 {
     const char *const place_words[] = {"地图", "地点", "导航", "起点", "哪里", "在哪", "位置", "标记", NULL};
     const char *const followup_words[] = {"那", "现在", "呢", "这次", "刚才", "还", "再", NULL};
-    bool with_hardware = hardware_question(text);
+    bool ok = true;
     bool refers_back = strlen(text) <= 48 && mentions(text, followup_words);
     if (mentions(text, place_words)) {
         char map[350];
         nav_prompt_context(map, sizeof(map));
-        message(messages, "system", map);
+        if (!message(messages, "system", map)) return false;
     }
     xSemaphoreTake(lock, portMAX_DELAY);
-    if (memory.note[0]) message(messages, "system", memory.note);
-    if (robot_config.profile[0]) message(messages, "system", robot_config.profile);
-    if (robot_config.history) {
-        uint32_t offset = memory.count > SEND_TURNS ? memory.count - SEND_TURNS : 0;
-        for (uint32_t i = offset; i < memory.count; ++i) {
-            uint32_t index = (memory.first + i) % MAX_TURNS;
-            char question[121], answer[181];
-            text_copy(question, sizeof(question), memory.rows[index].user);
-            text_copy(answer, sizeof(answer), memory.rows[index].reply);
-            message(messages, "user", question);
-            message(messages, "assistant", answer);
-            if (refers_back) with_hardware |= hardware_question(question);
+    if (memory && memory->note[0]) ok = message(messages, "system", memory->note);
+    if (ok && robot_config.profile[0]) ok = message(messages, "system", robot_config.profile);
+    if (memory && robot_config.history) {
+        uint32_t offset = memory->count > SEND_TURNS ? memory->count - SEND_TURNS : 0;
+        for (uint32_t i = offset; ok && i < memory->count; ++i) {
+            uint32_t index = (memory->first + i) % MAX_TURNS;
+            const dialog_row_t *row = &memory->rows[index];
+            ok = message(messages, "user", row->user) && message(messages, "assistant", row->reply);
+            if (refers_back) *with_hardware |= hardware_question(row->user);
         }
     }
     xSemaphoreGive(lock);
-    return with_hardware;
+    return ok;
 }
 
 const char *voice_pace_name(voice_pace_t pace)
@@ -159,19 +238,21 @@ cJSON *harness_hardware_json(const hardware_context_t *hardware)
 {
     cJSON *json = cJSON_CreateObject();
     if (!json) return NULL;
-    cJSON_AddStringToObject(json, "speech_direction", direction_name(hardware->speech_direction));
-    if (hardware->chassis.valid && hardware->chassis.cm > 0) {
-        cJSON_AddNumberToObject(json, "front_cm", hardware->chassis.cm);
-    } else {
-        cJSON_AddNullToObject(json, "front_cm");
+    bool ok = hardware->chassis.valid && hardware->chassis.cm > 0 ?
+        cJSON_AddNumberToObject(json, "front_cm", hardware->chassis.cm) != NULL :
+        cJSON_AddNullToObject(json, "front_cm") != NULL;
+    ok = ok && cJSON_AddStringToObject(json, "speech_direction", direction_name(hardware->speech_direction)) &&
+        cJSON_AddBoolToObject(json, "front_blocked", hardware->chassis.blocked) &&
+        cJSON_AddStringToObject(json, "front_sonar", sonar_state_name(hardware->chassis.sonar)) &&
+        cJSON_AddBoolToObject(json, "motors_armed", hardware->chassis.armed) &&
+        cJSON_AddBoolToObject(json, "moving", hardware->chassis.moving) &&
+        cJSON_AddNumberToObject(json, "volume_percent", hardware->volume) &&
+        cJSON_AddNumberToObject(json, "max_motor_pwm", hardware->max_pwm) &&
+        cJSON_AddStringToObject(json, "voice_pace", voice_pace_name(hardware->pace));
+    if (!ok) {
+        cJSON_Delete(json);
+        return NULL;
     }
-    cJSON_AddBoolToObject(json, "front_blocked", hardware->chassis.blocked);
-    cJSON_AddStringToObject(json, "front_sonar", sonar_state_name(hardware->chassis.sonar));
-    cJSON_AddBoolToObject(json, "motors_armed", hardware->chassis.armed);
-    cJSON_AddBoolToObject(json, "moving", hardware->chassis.moving);
-    cJSON_AddNumberToObject(json, "volume_percent", hardware->volume);
-    cJSON_AddNumberToObject(json, "max_motor_pwm", hardware->max_pwm);
-    cJSON_AddStringToObject(json, "voice_pace", voice_pace_name(hardware->pace));
     return json;
 }
 
@@ -180,88 +261,93 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
 {
     cJSON *body = cJSON_CreateObject();
     if (!body) return NULL;
-    cJSON_AddStringToObject(body, "model", "deepseek-flash");
     bool detailed = !action_only && requests_detail(text);
-    cJSON_AddNumberToObject(body, "max_tokens", action_only ? 48 : detailed ? 200 : 56);
-    cJSON_AddBoolToObject(body, "stream", streamed);
-    cJSON_AddStringToObject(cJSON_AddObjectToObject(body, "thinking"), "type", "disabled");
-    if (streamed) {
-        cJSON_AddTrueToObject(cJSON_AddObjectToObject(body, "stream_options"), "include_usage");
-    } else {
-        cJSON_AddStringToObject(cJSON_AddObjectToObject(body, "response_format"), "type", "json_object");
-    }
     cJSON *messages = cJSON_AddArrayToObject(body, "messages");
-    if (action_only) {
-        message(messages, "system", ACTION_PROMPT);
-    } else {
-        message(messages, "system", PROMPT);
-        if (!streamed) message(messages, "system", "用 JSON 返回 {\"reply\":\"要念的话\"}。");
-        bool with_hardware = include_context ? add_context(messages, text) : hardware_question(text);
-        if (with_hardware && hardware) {
+    bool ok = messages && cJSON_AddStringToObject(body, "model", "deepseek-flash") &&
+        cJSON_AddNumberToObject(body, "max_tokens", action_only ? 48 : detailed ? 200 : 56) &&
+        cJSON_AddBoolToObject(body, "stream", streamed) &&
+        cJSON_AddStringToObject(cJSON_AddObjectToObject(body, "thinking"), "type", "disabled");
+    if (ok && streamed) ok = cJSON_AddTrueToObject(cJSON_AddObjectToObject(body, "stream_options"), "include_usage") != NULL;
+    if (ok && !streamed) ok = cJSON_AddStringToObject(cJSON_AddObjectToObject(body, "response_format"), "type", "json_object") != NULL;
+    if (ok) ok = message(messages, "system", action_only ? ACTION_PROMPT : PROMPT);
+    if (ok && !action_only) {
+        if (!streamed) ok = message(messages, "system", "用 JSON 返回 {\"reply\":\"要念的话\"}。");
+        bool with_hardware = hardware_question(text);
+        if (ok && include_context) ok = add_context(messages, text, &with_hardware);
+        if (ok && with_hardware && hardware) {
             cJSON *snapshot = harness_hardware_json(hardware);
             char *reading = snapshot ? cJSON_PrintUnformatted(snapshot) : NULL;
-            if (reading) {
-                message(messages, "system", HARDWARE_PROMPT);
-                message(messages, "system", reading);
-            }
+            ok = reading && message(messages, "system", HARDWARE_PROMPT) && message(messages, "system", reading);
             cJSON_free(reading);
             cJSON_Delete(snapshot);
         }
-        message(messages, "system", detailed ?
+        if (ok) ok = message(messages, "system", detailed ?
             "这轮明确要求展开。多讲几句，把要点说明白，省去客套开场和无关反问。" :
             "只回答这轮的问题。通常一句，约8到25字，确有必要才用两句。故事也先讲一个简短情节。省去客套、复述和结束反问。"
             "这轮只有明确要求详细讲或展开时，才可以多说。");
     }
-    message(messages, "user", text);
-    char *rendered = cJSON_PrintUnformatted(body);
+    char *rendered = ok && message(messages, "user", text) ? cJSON_PrintUnformatted(body) : NULL;
     cJSON_Delete(body);
     return rendered;
 }
 
-void harness_add_turn(const char *user, const char *reply)
+bool harness_add_turn(const char *user, const char *reply)
 {
-    if (!robot_config.history || !user || !user[0] || !reply || !reply[0]) return;
+    if (!robot_config.history) return true;
+    if (!memory || !user || !*user || !reply || !*reply ||
+        strlen(user) >= sizeof(memory->rows[0].user) || strlen(reply) >= ROVER_REPLY_BYTES) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    uint32_t index = (memory.first + memory.count) % MAX_TURNS;
-    if (memory.count == MAX_TURNS) memory.first = (memory.first + 1) % MAX_TURNS;
-    else ++memory.count;
-    text_copy(memory.rows[index].user, sizeof(memory.rows[index].user), user);
-    text_copy(memory.rows[index].reply, sizeof(memory.rows[index].reply), reply);
-    if (!save()) ESP_LOGE("harness", "Conversation persistence failed");
+    unsigned first = memory->first, count = memory->count;
+    unsigned index = (first + count) % MAX_TURNS;
+    dialog_row_t *previous = NULL;
+    if (count == MAX_TURNS) {
+        previous = heap_caps_malloc_prefer(sizeof(*previous), 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_8BIT);
+        if (!previous) { xSemaphoreGive(lock); return false; }
+        *previous = memory->rows[index];
+        memory->first = (first + 1) % MAX_TURNS;
+    } else ++memory->count;
+    strcpy(memory->rows[index].user, user);
+    strcpy(memory->rows[index].reply, reply);
+    bool ok = save();
+    if (!ok) {
+        if (previous) memory->rows[index] = *previous;
+        memory->first = first;
+        memory->count = count;
+    }
+    free(previous);
     xSemaphoreGive(lock);
+    return ok;
 }
 
 bool harness_remember(const char *note)
 {
+    if (!memory) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    char previous[sizeof(memory.note)];
-    memcpy(previous, memory.note, sizeof(previous));
-    text_copy(memory.note, sizeof(memory.note), note);
+    char previous[sizeof(memory->note)];
+    memcpy(previous, memory->note, sizeof(previous));
+    text_copy(memory->note, sizeof(memory->note), note);
     bool ok = save();
-    if (!ok) memcpy(memory.note, previous, sizeof(previous));
+    if (!ok) memcpy(memory->note, previous, sizeof(previous));
     xSemaphoreGive(lock);
     return ok;
 }
 
 bool harness_clear(bool include_note)
 {
+    if (!memory) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    nvs_handle_t nvs;
-    bool ok = false;
-    if (nvs_open("rover_memory", NVS_READWRITE, &nvs) == ESP_OK) {
-        // Replace the blob in one NVS update. Keep the RAM copy coherent on failure.
-        void *previous = malloc(sizeof(memory));
-        if (previous) {
-            memcpy(previous, &memory, sizeof(memory));
-            memory.first = memory.count = 0;
-            memset(memory.rows, 0, sizeof(memory.rows));
-            if (include_note) memory.note[0] = 0;
-            ok = nvs_set_blob(nvs, "dialog", &memory, sizeof(memory)) == ESP_OK &&
-                 nvs_commit(nvs) == ESP_OK;
-            if (!ok) memcpy(&memory, previous, sizeof(memory));
-            free(previous);
-        }
-        nvs_close(nvs);
+    uint32_t first = memory->first, count = memory->count;
+    char saved = memory->note[0];
+    memory->first = memory->count = 0;
+    if (include_note) memory->note[0] = 0;
+    bool ok = save();
+    if (!ok) {
+        memory->first = first;
+        memory->count = count;
+        memory->note[0] = saved;
+    } else {
+        memset(memory->rows, 0, sizeof(memory->rows));
+        if (include_note) memset(memory->note, 0, sizeof(memory->note));
     }
     xSemaphoreGive(lock);
     return ok;
@@ -273,15 +359,19 @@ cJSON *harness_json(void)
     if (!json) return NULL;
     cJSON *turns = cJSON_AddArrayToObject(json, "turns");
     xSemaphoreTake(lock, portMAX_DELAY);
-    cJSON_AddStringToObject(json, "note", memory.note);
-    for (uint32_t i = 0; i < memory.count; ++i) {
-        uint32_t index = (memory.first + i) % MAX_TURNS;
+    bool ok = turns && cJSON_AddStringToObject(json, "note", memory ? memory->note : "") &&
+              cJSON_AddBoolToObject(json, "available", memory != NULL);
+    for (uint32_t i = 0; ok && memory && i < memory->count; ++i) {
+        uint32_t index = (memory->first + i) % MAX_TURNS;
         cJSON *turn = cJSON_CreateObject();
-        if (!turn) continue;
-        cJSON_AddStringToObject(turn, "user", memory.rows[index].user);
-        cJSON_AddStringToObject(turn, "reply", memory.rows[index].reply);
-        cJSON_AddItemToArray(turns, turn);
+        ok = turn && cJSON_AddStringToObject(turn, "user", memory->rows[index].user) &&
+             cJSON_AddStringToObject(turn, "reply", memory->rows[index].reply) && cJSON_AddItemToArray(turns, turn);
+        if (!ok) cJSON_Delete(turn);
     }
     xSemaphoreGive(lock);
+    if (!ok) {
+        cJSON_Delete(json);
+        return NULL;
+    }
     return json;
 }

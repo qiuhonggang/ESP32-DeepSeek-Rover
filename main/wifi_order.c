@@ -25,6 +25,13 @@ bool wifi_profiles_add(wifi_profiles_t *list, const wifi_profiles_t *saved,
     return true;
 }
 
+bool wifi_order_lost_ip(wifi_order_t *order, bool lost_ip, bool has_ip)
+{
+    if (!lost_ip || has_ip) return false;
+    *order = (wifi_order_t){.fallback_ap = order->fallback_ap};
+    return true;
+}
+
 wifi_order_action_t wifi_order_step(wifi_order_t *order, uint32_t count, int64_t now_ms,
                                   bool has_ip, bool got_ip, bool failed)
 {

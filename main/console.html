@@ -5,109 +5,160 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>DeepSeek 四驱小车</title>
 <style>
-:root{color-scheme:dark;--bg:#102021;--panel:#183033;--line:#426065;--fg:#effafa;--muted:#b6cbcd;--mint:#80e0c3;--warn:#ffd19f;--red:#ffc3cb}
-*{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 system-ui,sans-serif}
-main{max-width:1100px;margin:auto;padding:24px 16px 46px} h1{font-size:clamp(25px,5vw,34px);line-height:1.2;margin:0 0 6px}
-h2{font-size:18px;margin:0 0 10px} p{color:var(--muted);margin:5px 0 9px} section,details{min-width:0;padding:15px;background:var(--panel);border:1px solid var(--line);border-radius:12px;margin-top:12px}
-summary{cursor:pointer;min-height:44px;padding:6px 0;font-weight:700} .columns,.row,.fields{display:grid;gap:9px}
-.columns{grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr))} .row,.fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
-button,input,select,textarea{font:inherit;min-height:44px;padding:7px 10px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--fg);width:100%}
-button{cursor:pointer;font-weight:650} button:disabled{opacity:.5;cursor:default}
-.remote-dialog{width:min(100% - 24px,386px);max-height:calc(100dvh - 24px);padding:16px 18px 20px;overflow:auto;background:var(--panel);color:var(--fg);border:1px solid var(--line);border-radius:14px}
-.remote-dialog::backdrop{background:#071517d9}
-.remote-header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
-.remote-header h2{margin:0} .remote-header button{width:auto}
-.remote-pad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". forward ." "left stop right" ". backward .";gap:8px;margin:14px 0}
-.remote-pad button{padding:5px 3px;min-height:60px}
-.remote-pad [data-remote] span{display:block;font-size:21px;line-height:1}
-.remote-pad [data-remote=move_forward]{grid-area:forward}
-.remote-pad [data-remote=move_backward]{grid-area:backward}
-.remote-pad [data-remote=turn_left]{grid-area:left}
-.remote-pad [data-remote=turn_right]{grid-area:right}
-.remote-pad [data-command=stop]{grid-area:stop}
-.remote-error{color:var(--red)}
-[data-remote]{touch-action:none;user-select:none}
-[data-remote][aria-pressed=true]{outline:2px solid var(--mint)}
-.primary{background:var(--mint);border-color:var(--mint);color:#112b28}.danger{background:#773341;color:var(--red);border-color:#ac5360}
-:focus-visible{outline:2px solid var(--mint);outline-offset:3px}
-label{display:grid;gap:4px;color:var(--muted);font-size:14px}
-label.check{display:flex;align-items:center;gap:7px;min-height:44px}
-input[type=checkbox]{width:20px;min-height:20px;accent-color:var(--mint)}
-dl{display:grid;grid-template-columns:minmax(92px,1fr) 2fr;gap:6px;margin:0 0 12px}
-dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
-#notice{min-height:28px;margin:9px 0;color:var(--mint)} #notice.error{color:var(--red)}
-#map{display:block;width:min(100%,420px);height:auto;margin:0 auto;border:1px solid var(--line);border-radius:6px;cursor:crosshair}
-.legend{display:flex;flex-wrap:wrap;gap:6px 12px;font-size:14px;color:var(--muted);margin:8px 0}
-.marker{display:inline-block;width:10px;height:10px;margin-right:4px;border-radius:2px}
-#memory_log{white-space:pre-wrap;margin-top:10px;color:var(--muted);overflow-wrap:anywhere}
-.diagnostic-heading{display:flex;justify-content:space-between;align-items:baseline;gap:8px;flex-wrap:wrap}
-.diagnostic-heading p{margin:0;color:var(--mint);font-size:14px}
-.reading{display:block;font-size:clamp(24px,6vw,36px);font-variant-numeric:tabular-nums;color:var(--mint);margin:0 0 4px}
-.samples{min-height:3em;color:var(--muted);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
-.test-input{margin:10px 0}
-.test-input textarea{resize:vertical}
-.test-group{margin-top:12px}
-.test-group h3{font-size:15px;margin:0 0 7px}
-.mic-test{margin:12px 0;padding:9px 0;border-top:1px solid var(--line)}
-.mic-test meter{width:100%;height:16px;accent-color:var(--mint)}
-.volume-control{margin:10px 0}
-.volume-control input{padding:0;accent-color:var(--mint)}
-.wifi-settings{margin:0 0 12px;padding:10px 12px 12px;min-width:0;border:1px solid var(--line);border-radius:8px}
-.wifi-settings legend{font-weight:700;padding:0 5px}
-.wifi-networks{display:grid;gap:10px;margin:0 0 10px;padding-inline-start:26px}
-.wifi-network{padding:7px 0 10px;border-bottom:1px solid var(--line)}
-.wifi-network::marker{color:var(--mint);font-weight:700}
-.wifi-actions{display:flex;flex-wrap:wrap;gap:6px}
-.wifi-actions button,.wifi-settings>button{width:auto}
-#wifi_error{color:var(--red)}
-.small{font-size:14px}[hidden]{display:none!important}
+:root{color-scheme:light;--bg:#f3f4ef;--paper:#fff;--ink:#1a2c26;--muted:#53675e;--line:#cbd4ca;--green:#23563e;--mint:#c3ef85;--red:#943529;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "DM Sans","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+main,.mast{max-width:1216px;margin:auto;padding-inline:clamp(14px,4vw,52px)}
+.mast{display:flex;justify-content:space-between;align-items:center;min-height:76px;gap:12px;border-bottom:1px solid var(--line)}
+.brand,.brandmark,.mast-meta,.link-state,.safety,.threshold{display:flex;align-items:center}
+.brand{gap:12px;font:600 22px/1 system-ui,sans-serif;letter-spacing:-.8px}
+.brand b{font-weight:400;color:var(--muted)}
+.brandmark{width:32px;height:32px;justify-content:center;background:#214735;border-radius:8px}
+.brandmark i{display:block;width:15px;height:15px;border-radius:3px;border:3px solid var(--mint);transform:rotate(45deg);border-right-color:transparent}
+.mast-meta{gap:18px}.mast-meta span,.mono{font-family:var(--mono)}.mast-meta span{font-size:12px;color:var(--muted)}.mast-meta button{min-height:38px;padding:5px 12px;width:auto}
+#panel{display:grid;grid-template-columns:140px minmax(0,1fr);gap:clamp(16px,3vw,38px);padding-bottom:44px}
+.view-nav{align-self:start;position:sticky;top:0;display:grid;gap:5px;padding-top:33px}.view-nav button{position:relative;text-align:left;padding-left:20px;background:transparent;border-color:transparent;color:var(--muted)}
+.view-nav button[aria-current]{background:#e0e9d9;color:#193d28}.view-nav button[aria-current]::before{content:"";position:absolute;left:0;top:12px;bottom:12px;width:3px;background:#427351;border-radius:2px}
+.workspace{min-width:0}.page-head{display:flex;align-items:center;justify-content:space-between;gap:15px;min-height:112px}
+h1,h2,h3{line-height:1.28}h1{margin:4px 0;font-size:clamp(27px,3vw,38px);letter-spacing:-1px}h2{margin:0 0 13px;font-size:19px}h3,legend{font-size:15px;font-weight:700}h3{margin:20px 0 8px}
+p{margin:4px 0 12px;color:var(--muted)}strong{font-weight:650}.small,.status-label,.link-state,.threshold,.legend{font-size:13px}
+.link-state{gap:7px;color:var(--muted)}.link-state i{display:block;width:8px;height:8px;border-radius:50%;background:#909d94}.link-state i[data-online]{background:#387d48}
+.page-head{position:sticky;top:0;z-index:1;background:var(--bg)}
+.map-layout{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:clamp(16px,3vw,32px)}.map-actions h3{margin-top:0}.map-actions .row{grid-template-columns:repeat(2,minmax(0,1fr))}#route{grid-column:1/-1}
+input,button,details{scroll-margin-block-start:165px}
+button,input,select,textarea{min-height:44px;border:1px solid #b5c2b6;border-radius:7px;font:inherit;color:var(--ink);padding:8px 11px}
+input,select,textarea{width:100%;min-width:0;background:#fff}button{background:#f8faf6;font-weight:620;cursor:pointer}
+button:hover:not(:disabled){border-color:#527a60;background:#e9f0e4}button:disabled{opacity:.5;cursor:default}
+.primary{color:#15351c;background:var(--mint);border-color:#a9d671}.primary:hover:not(:disabled){background:#ade16a}
+#config_warning{padding:12px;border:1px solid #cda66a;background:#fcf3df;border-radius:8px;color:#5c451c}
+.stop{background:#243b2e;color:#fff;border-color:#243b2e}.stop:hover:not(:disabled){background:#365340;color:#fff}
+.danger{border-color:#d9a79c;background:#fff3ef;color:var(--red)}.danger:hover:not(:disabled){background:#f8ddd5;border-color:#ab4d3e}
+.safety{gap:8px}.safety button{white-space:nowrap}
+:focus-visible{outline:3px solid #29825c;outline-offset:2px}[hidden]{display:none!important}
+section,details{min-width:0;margin-bottom:14px;padding:clamp(14px,2vw,25px);border:1px solid var(--line);border-radius:12px;background:var(--paper)}
+details>summary{cursor:pointer;font-weight:650;min-height:40px;padding:6px 0}details:not([open]){padding-block:8px}
+.view section>button,.wifi-settings>button,.test-group>button,.remote-header button{width:auto}
+.columns,.drive-layout,.row,.fields{display:grid;gap:12px}.columns{grid-template-columns:repeat(2,minmax(0,1fr))}.drive-layout{grid-template-columns:1.45fr 1fr}
+.row,.fields{grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr));align-items:end}.row+.row,.fields+.row{margin-top:12px}
+.drive-deck{position:relative;overflow:hidden;isolation:isolate;display:flex;flex-direction:column;background:#213b31;color:#fff;border-color:#213b31}
+.drive-deck h2,.distance-card h2{font-size:15px}.drive-status{display:grid;align-content:center;min-height:110px;max-width:58%;gap:4px}.drive-status strong{font-size:26px;line-height:1.25}.status-label{color:#c1d5c8}
+.deck-actions{margin-top:auto}.deck-actions .primary{display:flex;justify-content:space-between;gap:12px}
+.vehicle{position:absolute;z-index:-1;right:11%;top:13%;width:66px;height:94px;transform:rotate(22deg);color:#9ac99c;opacity:.75}
+.track{position:absolute;top:3px;width:14px;height:32px;border:2px solid currentColor;border-radius:4px;background:repeating-linear-gradient(0deg,transparent 0 4px,#88ae90 4px 5px);box-shadow:0 51px 0 -2px #284536,0 51px 0 0 currentColor}
+.track+.track{right:0}.chassis{position:absolute;inset:0 12px 5px;border:2px solid currentColor;border-radius:10px 10px 7px 7px}
+.chassis:before,.chassis:after{content:"";position:absolute;left:5px;right:5px;border:1px solid currentColor;border-radius:3px}.chassis:before{top:5px;height:12px}.chassis:after{top:26px;bottom:8px;background:repeating-linear-gradient(90deg,transparent 0 6px,#597461 6px 7px)}
+.distance-card{display:flex;flex-direction:column}.reading{display:block;color:var(--green);font-size:clamp(23px,2.8vw,38px);line-height:1.4;font-variant-numeric:tabular-nums}
+meter{width:100%;height:16px;accent-color:#558351}.distance-card meter{margin-block:4px 8px}.threshold{justify-content:space-between;margin-top:auto;padding-top:12px;border-top:1px solid var(--line);color:var(--muted)}.threshold strong{color:var(--ink)}
+label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display:flex;align-items:center;gap:8px;min-height:44px}input[type=checkbox]{width:19px;min-height:19px;accent-color:var(--green)}
+.quick-metrics,dl{margin:0 0 16px}dl{display:grid;grid-template-columns:minmax(105px,25%) 1fr;gap:0 10px}dt,dd{padding:7px 0;border-bottom:1px solid #e7ebe5}dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+#notice:not(:empty){position:fixed;right:16px;bottom:16px;z-index:8;max-width:min(480px,calc(100% - 32px));padding:12px 18px;border-radius:8px;background:#233f32;color:white;box-shadow:0 3px 16px #193d292b}
+#notice.error:not(:empty){background:#86372b}
+#unlock{max-width:450px;margin:clamp(25px,9vh,105px) auto;padding:clamp(20px,4vw,36px)}#unlock h1{font-size:28px}#unlock p{margin:12px 0 20px}#unlock form{display:grid;gap:14px}#unlock details{border:0;border-top:1px solid var(--line);border-radius:0;padding:12px 0 0;margin:20px 0 0}
+#map{display:block;width:min(100%,420px);height:auto;margin:0 auto;border-radius:6px;cursor:crosshair}.legend{display:flex;flex-wrap:wrap;gap:6px 12px;color:var(--muted);margin:10px 0}.marker{display:inline-block;width:10px;height:10px;margin-right:4px;border-radius:2px}
+#memory_log{white-space:pre-wrap;overflow-wrap:anywhere}.samples{color:var(--muted);overflow-wrap:anywhere}.test-input,.test-group,.mic-test,.volume-control{margin:16px 0}.volume-control input{padding:0;accent-color:var(--green)}textarea{resize:vertical}
+#config>h3,#config>label,#config>details,#config>.row,#config>.small,#password_form>.small{margin-top:16px}
+.wifi-settings{min-width:0;margin:0 0 12px;padding:12px;border:1px solid var(--line);border-radius:8px}.wifi-settings legend{padding:0 6px}.wifi-networks{padding-inline-start:23px}.wifi-network{padding:7px 0 12px;border-bottom:1px solid var(--line)}.wifi-actions{display:flex;gap:6px;flex-wrap:wrap}#wifi_error,.remote-error{color:var(--red)}
+.remote-dialog{width:min(100% - 24px,380px);max-height:calc(100dvh - 24px);padding:22px;overflow:auto;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:14px}
+.remote-dialog::backdrop{background:#10251cc9}.remote-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.remote-header h2{margin:0}
+.remote-pad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". forward ." "left stop right" ". backward .";gap:6px;margin:12px 0}
+.remote-pad button{padding:5px 3px;min-height:60px}.remote-pad [data-remote] span{display:block;font-size:21px;line-height:1}.remote-pad [data-remote=move_forward]{grid-area:forward}.remote-pad [data-remote=move_backward]{grid-area:backward}.remote-pad [data-remote=turn_left]{grid-area:left}.remote-pad [data-remote=turn_right]{grid-area:right}.remote-pad [data-command=stop]{grid-area:stop}[data-remote]{touch-action:none;user-select:none}[data-remote][aria-pressed=true]{background:var(--mint)}
+@media(max-width:780px){#panel{grid-template-columns:minmax(0,1fr);gap:0}.view-nav{z-index:2;grid-auto-flow:column;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;background:var(--bg);padding:8px 0;border-bottom:1px solid var(--line)}.view-nav button{text-align:center;padding:5px 0}.view-nav button[aria-current]::before{display:none}.page-head{min-height:92px;top:61px}.mast{min-height:62px}}
+@media(max-width:560px){.map-layout{grid-template-columns:minmax(0,1fr)}.columns,.drive-layout{grid-template-columns:minmax(0,1fr);gap:0}.drive-status{min-height:83px}.drive-deck h2{margin-bottom:4px}.vehicle{right:15%;top:7%;transform:scale(.8) rotate(22deg)}.page-head{gap:5px}.safety{gap:5px}.safety button{padding-inline:9px}.mast-meta{gap:8px}.mast-meta span{font-size:11px}.brand{font-size:19px;gap:7px}.brandmark{width:28px;height:28px}.threshold{margin-top:7px}dl{grid-template-columns:96px minmax(0,1fr)}}
 </style>
 </head>
 <body>
+
+<header class="mast"><div class="brand"><span class="brandmark" aria-hidden="true"><i></i></span><span>DeepSeek <b>Rover</b></span></div><div class="mast-meta"><span>ESP32-S3</span><button type="button" id="logout" hidden>退出登录</button></div></header>
 <main>
-<h1>DeepSeek 四驱小车</h1>
-<p>双麦语音 · 超声波建图 · ESP32-S3 直连</p>
 <section id="unlock">
-  <h2>控制台口令</h2>
-  <form id="login" class="fields">
-    <label>USB 串口显示的口令<input id="key" type="password" autocomplete="current-password" required></label>
-    <button class="primary">解锁</button>
-  </form>
+  <h1>登录小车后台</h1><p>首次登录请使用默认密码 <strong>123456</strong>。</p>
+  <form id="login"><label>后台密码<input id="key" type="password" maxlength="24" autocomplete="current-password" required></label><button class="primary">登录</button></form>
+  <details id="recovery"><summary>忘记密码</summary><p class="small" id="recovery_hint">小车正常启动后长按 BOOT 约 3 秒，连接它的配网热点，再打开此页。</p>
+    <form id="recover_form" hidden><label>新密码（6–24 个半角字符）<input name="new_password" type="password" minlength="6" maxlength="24" autocomplete="new-password" required></label>
+      <label>确认新密码<input name="confirm_password" type="password" minlength="6" maxlength="24" autocomplete="new-password" required></label><button>重设并登录</button></form></details>
 </section>
 <div id="notice" role="status" aria-live="polite"></div>
 <div id="panel" hidden>
-  <div class="columns">
-    <section aria-labelledby="voice_heading">
-      <div class="diagnostic-heading">
-        <h2 id="voice_heading">语音与对话调试</h2>
-        <p id="debug_link">正在读取设备</p>
-      </div>
-      <dl>
-        <dt>局域网</dt><dd id="ip">—</dd>
-        <dt>云端</dt><dd id="cloud">—</dd>
-        <dt>唤醒与回声</dt><dd id="wake">—</dd>
-        <dt>音频诊断</dt><dd id="audio_io">—</dd>
-        <dt>上次播报结束原因</dt><dd id="playback_result">—</dd>
-        <dt>转写或输入</dt><dd id="transcript">—</dd>
-        <dt>最近一次录音</dt><dd id="capture">—</dd>
-        <dt>动作识别</dt><dd id="voice_intent">—</dd>
-        <dt>本轮硬件读数</dt><dd id="turn_hardware">—</dd>
-        <dt>回复或播报文本</dt><dd id="reply">—</dd>
-        <dt>本轮耗时</dt><dd id="stream_timings">—</dd>
-        <dt>Flash Token</dt><dd id="token_usage">—</dd>
-      </dl>
+  <nav class="view-nav" aria-label="后台页面"><button id="tab-drive" type="button" data-view="drive" aria-controls="view-drive" aria-current="page">驾驶</button><button id="tab-map" type="button" data-view="map" aria-controls="view-map">地图</button><button id="tab-voice" type="button" data-view="voice" aria-controls="view-voice">语音</button><button id="tab-diag" type="button" data-view="diag" aria-controls="view-diag">诊断</button><button id="tab-settings" type="button" data-view="settings" aria-controls="view-settings">设置</button></nav>
+  <div class="workspace">
+    <header class="page-head"><div><div class="link-state"><i id="link_dot"></i><span id="debug_link">正在读取设备</span></div><h1 id="view_title">驾驶台</h1></div><div class="safety"><button data-command="stop" class="stop">停车</button><button data-command="emergency" class="danger">急停并锁定</button></div></header>
+<p id="config_warning" role="alert" hidden>设备未能读取已存配置。本次使用默认底盘参数，自动启用已暂停。手动启用前请核对轮向和测距。</p>
+<div id="view-drive" class="view" aria-labelledby="tab-drive">
+
+<div class="drive-layout">
+  <section class="drive-deck" aria-labelledby="motor_heading">
+    <h2 id="motor_heading">底盘控制</h2>
+    <div class="vehicle" aria-hidden="true"><i class="track"></i><i class="track"></i><span class="chassis"></span></div>
+    <div class="drive-status"><span class="status-label">电机状态</span><strong id="motion">等待设备</strong></div>
+    <div class="row deck-actions"><button id="open_remote" class="primary" type="button" aria-haspopup="dialog" aria-controls="remote">打开遥控器 <b aria-hidden="true">↗</b></button><button data-command="arm" disabled>启用电机</button></div>
+  </section>
+  <section class="distance-card"><h2>车头测距</h2><strong id="drive_distance" class="reading">—</strong><meter id="clearance" min="0" max="200" value="0" aria-label="前方距离（厘米，最多显示 200）"></meter><p id="drive_gate">等待读数</p><div class="threshold"><span>前向急停距离</span><strong id="drive_limit">—</strong></div></section>
+</div>
+<div class="columns">
+  <section><h2>手柄驾驶</h2><p id="gamepad_status" role="status">正在读取手柄状态</p><button data-command="gamepad_pair" disabled>配对 Switch 2 Pro</button></section>
+  <section><h2>自由探索</h2><p id="drive_nav">等待导航状态</p><button data-command="roam" disabled>开始自由探索</button></section>
+</div>
+<section><h2>上次电机指令</h2><p id="motor_last" class="mono">暂无指令</p></section>
+
+</div>
+<div id="view-map" class="view" aria-labelledby="tab-map" hidden>
+    <section>
+      <h2>超声波地图</h2>
+      <div class="map-layout"><div><canvas id="map" width="420" height="420" aria-label="超声波地图。也可用下面的目标列、行输入选择终点。"></canvas>
+      <div class="legend"><span><i class="marker" style="background:#5f8e80"></i>可通行</span><span><i class="marker" style="background:#c57d7e"></i>障碍</span><span><i class="marker" style="background:#1c373b"></i>未知</span><span><i class="marker" style="background:#ffe3a3"></i>估计车位</span></div>
+      <p id="nav_state">—</p></div>
+      <div class="map-actions"><h3>路线与地点</h3>
       <div class="row">
-        <button data-command="listen">手动听一句</button>
-        <button data-command="debug_asr">只测语音识别</button>
-        <button data-command="tone">喇叭测试音</button>
-        <button data-command="wake_feedback">测试唤醒应答</button>
-        <button data-command="stop_audio">停止语音</button>
+        <label>目标列（0–20）<input id="gx" type="number" min="0" max="20" value="10"></label>
+        <label>目标行（0–20）<input id="gy" type="number" min="0" max="20" value="10"></label>
+        <button id="route" class="primary">导航到所选格</button>
       </div>
+      <div class="row">
+        <button data-command="explore">开始扫描建图</button>
+        <button data-command="home">返回起点</button>
+        <button data-command="save_map">保存地图</button>
+      </div>
+      <div class="row">
+        <label>当前位置名称<input id="point_name" maxlength="12" placeholder="例如 客厅"></label>
+        <button id="mark">保存为地点</button>
+      </div>
+      <div id="places" class="row"></div></div></div>
+    </section>
+  <details>
+    <summary>底盘校准与地图起点</summary>
+    <p>做格距和转角校准时，把车放到平整地面。</p>
+    <div class="row">
+      <button data-cal="move_forward" data-command="calibrate">标定走一格</button>
+      <button data-cal="turn_left" data-command="calibrate">标定左转 90°</button>
+      <button data-cal="turn_right" data-command="calibrate">标定右转 90°</button>
+    </div>
+    <p>把小车放在标记好的原点，并使车头与地图的起始朝向一致。</p>
+    <div class="row">
+      <label>起点朝向<select id="origin_heading"><option value="0">上</option><option value="1">右</option><option value="2">下</option><option value="3">左</option></select></label>
+      <button data-command="origin">重新对齐起点</button>
+      <button data-command="new_map">清空并设起点</button>
+    </div>
+  </details>
+
+</div>
+<div id="view-voice" class="view" aria-labelledby="tab-voice" hidden>
+<section>
+  <h2>本轮对话</h2>
+  <dl><dt>转写或输入</dt><dd id="transcript">—</dd><dt>回复或播报文本</dt><dd id="reply">—</dd><dt>动作识别</dt><dd id="voice_intent">—</dd><dt>云端状态</dt><dd id="cloud">—</dd></dl>
+  <button id="set_clock" type="button" hidden>用当前手机或电脑时间校时</button>
+  <div class="row"><button data-command="listen" class="primary">手动听一句</button><button data-command="stop_audio">停止语音</button></div>
       <label class="volume-control">播报音量 <output id="volume_display" for="live_volume">—</output>
         <input id="live_volume" type="range" min="0" max="75" value="28">
       </label>
-      <div class="mic-test test-group">
-        <h3>双麦测试</h3>
+</section>
+<details id="voice_details"><summary>录音、耗时与故障详情</summary><dl>
+  <dt>局域网</dt><dd id="ip">—</dd><dt>唤醒与回声</dt><dd id="wake">—</dd>
+  <dt>音频诊断</dt><dd id="audio_io">—</dd><dt>播报结束原因</dt><dd id="playback_result">—</dd>
+  <dt>最近一次录音</dt><dd id="capture">—</dd><dt>本轮硬件读数</dt><dd id="turn_hardware">—</dd>
+  <dt>本轮耗时</dt><dd id="stream_timings">—</dd><dt>Flash Token</dt><dd id="token_usage">—</dd>
+</dl></details>
+<section><h2>麦克风与扬声器</h2>      <div class="mic-test test-group">
+
         <p class="small">站到小车左侧或右侧说一句，观察下面的电平和方位。</p>
         <div class="fields">
           <label>左麦 <span id="mic_left">—</span><meter id="mic_left_meter" min="0" max="4096" value="0"></meter></label>
@@ -115,6 +166,10 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         </div>
         <p>说话方位 <strong id="mic_direction">—</strong></p>
       </div>
+
+  <div class="row"><button data-command="debug_asr">只测语音识别</button><button data-command="tone">喇叭测试音</button><button data-command="wake_feedback">测试唤醒应答</button></div>
+</section>
+<section><h2>文字测试</h2>
       <label class="test-input">测试文字
         <textarea id="debug_text" maxlength="80" rows="2" placeholder="例如 你好，讲一个小兔子的故事"></textarea>
       </label>
@@ -125,30 +180,24 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <button data-command="debug_tts">只测 TTS 播报</button>
       </div>
     </section>
-    <section>
-      <h2>超声波地图</h2>
-      <canvas id="map" width="420" height="420" aria-label="超声波地图。也可用下面的目标列、行输入选择终点。"></canvas>
-      <div class="legend"><span><i class="marker" style="background:#5f8e80"></i>可通行</span><span><i class="marker" style="background:#c57d7e"></i>障碍</span><span><i class="marker" style="background:#1c373b"></i>未知</span><span><i class="marker" style="background:#ffe3a3"></i>估计车位</span></div>
-      <p id="nav_state">—</p>
-      <div class="row">
-        <label>目标列（0–20）<input id="gx" type="number" min="0" max="20" value="10"></label>
-        <label>目标行（0–20）<input id="gy" type="number" min="0" max="20" value="10"></label>
-        <button id="route">导航到所选格</button>
-      </div>
-      <div class="row">
-        <button data-command="explore">开始扫描建图</button>
-        <button data-command="home">返回起点</button>
-        <button data-command="stop">停止</button>
-        <button data-command="save_map">保存地图</button>
-      </div>
-      <div class="row">
-        <label>当前位置名称<input id="point_name" maxlength="12" placeholder="例如 客厅"></label>
-        <button id="mark">保存为地点</button>
-      </div>
-      <div id="places" class="row"></div>
-    </section>
-  </div>
-  <div class="columns">
+  <details>
+    <summary>对话记忆</summary>
+    <div class="row">
+      <button id="read_memory">读取已保存记忆</button>
+      <button id="clear_memory">清空历史</button>
+      <button id="clear_all">清空历史和语音偏好</button>
+    </div>
+    <div id="memory_log"></div>
+  </details>
+
+</div>
+<div id="view-diag" class="view" aria-labelledby="tab-diag" hidden>
+<section><h2>运行内存</h2><dl>
+  <dt>手柄输入（开机以来）</dt><dd id="pad_timing">—</dd>
+  <dt>可用内部内存</dt><dd id="heap_internal">—</dd>
+  <dt>可用 PSRAM</dt><dd id="heap_spiram">—</dd>
+  <dt>语音分配失败</dt><dd id="heap_failures">—</dd>
+</dl><button id="read_resources" type="button">读取诊断快照</button></section>
     <section aria-labelledby="sonar_heading">
       <h2 id="sonar_heading">超声波测距调试</h2>
       <strong id="sonar" class="reading">—</strong>
@@ -164,27 +213,7 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <button id="clear_sonar" type="button">清空采样</button>
       </div>
     </section>
-    <section aria-labelledby="motor_heading">
-      <h2 id="motor_heading">电机调试</h2>
-      <dl>
-        <dt>当前状态</dt><dd id="motion">—</dd>
-        <dt>上次指令</dt><dd id="motor_last">—</dd>
-      </dl>
-      <div class="row">
-        <button data-command="arm" class="primary">启用电机</button>
-        <button data-command="emergency" class="danger">急停并锁定</button>
-      </div>
-      <div class="test-group">
-        <h3>遥控与自由探索</h3>
-        <div class="row">
-          <button id="open_remote" type="button" aria-haspopup="dialog" aria-controls="remote">遥控器</button>
-          <button data-command="gamepad_pair" disabled>配对 Switch 2 Pro</button>
-          <button data-command="roam" disabled>开始自由探索</button>
-          <button data-command="stop" class="danger">停车</button>
-        </div>
-        <p id="gamepad_status" class="small" role="status">正在启动手柄蓝牙</p>
-      </div>
-      <div class="test-group">
+<section><h2>四轮点动测试</h2>      <div class="test-group">
         <h3>点动参数</h3>
         <p class="small">先架空四轮。单轮和整车按钮共用 PWM 和时长。</p>
         <div class="fields">
@@ -208,26 +237,19 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
           <button data-drive data-command="turn_right">短右转</button>
         </div>
       </div>
-    </section>
-  </div>
-  <details>
-    <summary>底盘校准与地图起点</summary>
-    <p>做格距和转角校准时，把车放到平整地面。</p>
-    <div class="row">
-      <button data-cal="move_forward" data-command="calibrate">标定走一格</button>
-      <button data-cal="turn_left" data-command="calibrate">标定左转 90°</button>
-      <button data-cal="turn_right" data-command="calibrate">标定右转 90°</button>
-    </div>
-    <p>把小车放在标记好的原点，并使车头与地图的起始朝向一致。</p>
-    <div class="row">
-      <label>起点朝向<select id="origin_heading"><option value="0">上</option><option value="1">右</option><option value="2">下</option><option value="3">左</option></select></label>
-      <button data-command="origin">重新对齐起点</button>
-      <button data-command="new_map">清空并设起点</button>
-    </div>
-  </details>
-  <details id="settings">
-    <summary>Wi-Fi、DeepSeek 与参数</summary>
-    <form id="config">
+</section>
+</div>
+<div id="view-settings" class="view" aria-labelledby="tab-settings" hidden>
+
+<section id="security"><h2>后台密码</h2><p id="password_hint"></p>
+<form id="password_form">
+<div class="fields">
+  <label>当前密码<input name="current_password" type="password" maxlength="24" autocomplete="current-password" required></label>
+  <label>新密码<input name="new_password" type="password" minlength="6" maxlength="24" autocomplete="new-password" required></label>
+  <label>确认新密码<input name="confirm_password" type="password" minlength="6" maxlength="24" autocomplete="new-password" required></label>
+</div>
+<p class="small">使用 6–24 个可打印的半角字符，首尾不能有空格。保存后立即生效。</p><button type="submit">更改后台密码</button></form></section>
+<section id="settings"><h2>设备配置</h2>    <form id="config">
       <fieldset class="wifi-settings">
         <legend>2.4 GHz Wi-Fi</legend>
         <p id="wifi_current" class="small" role="status"></p>
@@ -253,6 +275,9 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
       </fieldset>
       <div class="fields">
         <label>小车配网热点密码<input name="ap_password" type="password" minlength="8" maxlength="63" autocomplete="new-password" placeholder="留空保留现有密码"></label>
+      </div>
+      <h3>云端与语音</h3>
+      <div class="fields">
         <label>DeepSeek API 密钥<input name="api_key" type="password" maxlength="160" autocomplete="new-password"></label>
         <label>本地唤醒词<select name="wake_choice"></select></label>
         <label>语音合成<select name="tts_engine"><option value="deepseek">DeepSeek（云端）</option><option value="local">乐鑫小乐（本地中文）</option></select></label>
@@ -285,19 +310,12 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
         <label class="check"><input type="checkbox" name="swap_rear">后轮左右互换（后板 A 接右后、B 接左后）</label>
         <div class="fields" id="polarity"></div>
       </details>
-      <p class="small">保存后重启并锁定电机。只有重新确认过的起点才能用于寻路。</p>
+      <p class="small">保存后小车将停车并重启。启动检查通过后，电机可自动进入待命。导航前请重新对齐起点。</p>
       <button class="primary">保存并重启</button>
     </form>
-  </details>
-  <details>
-    <summary>对话记忆</summary>
-    <div class="row">
-      <button id="read_memory">读取已保存记忆</button>
-      <button id="clear_memory">清空历史</button>
-      <button id="clear_all">清空历史和语音偏好</button>
-    </div>
-    <div id="memory_log"></div>
-  </details>
+</section>
+</div>
+</div>
 </div>
 </main>
 <dialog id="remote" class="remote-dialog" aria-labelledby="remote_heading" aria-describedby="remote_hint">
@@ -311,11 +329,11 @@ dt{color:var(--muted)} dd{margin:0;font-weight:600;overflow-wrap:anywhere}
   <div class="remote-pad" role="group" aria-label="行驶方向">
     <button type="button" data-remote="move_forward" disabled><span aria-hidden="true">↑</span>前进</button>
     <button type="button" data-remote="turn_left" disabled><span aria-hidden="true">←</span>左转</button>
-    <button type="button" data-command="stop" class="danger">停车</button>
+    <button type="button" data-command="stop" class="stop">停车</button>
     <button type="button" data-remote="turn_right" disabled><span aria-hidden="true">→</span>右转</button>
     <button type="button" data-remote="move_backward" disabled><span aria-hidden="true">↓</span>后退</button>
   </div>
-  <label>遥控 PWM<input id="remote_pwm" type="number" min="65" max="255" value="160" required></label>
+  <div class="row"><label>遥控 PWM<input id="remote_pwm" type="number" min="65" max="255" value="160" required></label><button type="button" data-command="emergency" class="danger">急停并锁定</button></div>
 </dialog>
 <script>
 const byId = id => document.getElementById(id);
@@ -327,11 +345,15 @@ const wifiList = byId('wifi_networks'), wifiAdd = byId('wifi_add');
 const wifiSaved = new Map();
 const wifiEncoder = new TextEncoder();
 let wifiLimit = 0;
-let key = '', online = false, pending = false, currentMap = null, selected = {x:10,y:10}, placesCache = '';
+const viewTitles = {drive:'驾驶台', map:'地图导航', voice:'语音与对话', diag:'硬件诊断', settings:'设备设置'};
+let key = '', online = false, currentMap = null, selected = {x:10,y:10}, placesCache = '';
+let activeView = 'drive', statusTimer = 0, pending = null, activeUntil = 0;
 let sonarHistory = [], lastMeasurement = null;
 let lastVolume = null, volumePending = false;
 let remoteHold = null, remoteEpoch = 0;
-let remoteStarts = Promise.resolve();
+let remoteClock = null;
+let statusSequence = 0, lastStatusSequence = 0;
+const remoteRequestMs = 240, remoteRenewMs = 55;
 try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
 const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐',stopped:'已停车',exploring:'正在探索',planning:'正在规划',
@@ -339,17 +361,21 @@ const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐
   exploration_done:'可到达区域扫描结束',arrived:'已到达估计目标格',step_limit:'达到本轮步数上限',
   locked:'电机已锁定',motion_timeout:'动作超时',motion_aborted:'动作中断',turn_blocked:'转向被拦截',
   motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限',
+  scan_no_echo:'当前方向未取得有效测距，检查后可重新扫描', sonar_fault:'测距故障，已停车', sonar_stale:'测距采样过期，已停车',
   approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向靠近',
-  forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距无效，已停',
+  forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距异常或采样过期，已停',
   approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
   approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
   roam_moving:'自由探索中',roam_turning:'遇到障碍，原地转向',roam_measuring:'正在重新测距',
   roam_wait_clear:'前方太近或没有通道，等待空间',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
   drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
-  asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_done:'语音意图测试完成',tts_done:'播报测试完成',rewake:'已重新唤醒',
+  asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_offline:'离线，需联网判断这句话',intent_done:'语音意图测试完成',tts_done:'播报测试完成',rewake:'已重新唤醒',
   interrupted:'已打断',audio_abort:'录音未提交',asr_error:'识别请求失败',asr_empty:'识别服务未转出文字',
-  local_command:'本地指令完成',silent_command:'语音指令已处理',asr_response:'识别响应不完整或格式异常',flash_error:'Flash 失败',tts_error:'合成失败'};
+  no_memory:'内存不足，本轮未完成',reply_too_long:'回复超过本机容量',reply_incomplete:'云端回复达到长度上限',history_error:'对话记录保存失败',
+  local_command:'本地指令完成',silent_command:'语音指令已处理',asr_response:'识别响应不完整或格式异常',flash_error:'Flash 失败',
+  sse_line_too_long:'云端流式数据过长，本轮回复未完成',tts_error:'合成失败',
+  tts_timeout:'本地合成超时，可发起下一轮',tts_busy:'上一次本地合成仍在结束，暂时无法播报'};
 const cloudActive = new Set(['listening','asr','flash','tts','speaking']);
 const voiceCommands = new Set(['listen','tone','wake_feedback','stop_audio','debug_asr','debug_chat','debug_tts','debug_stream','debug_intent','volume']);
 const cloudTests = '[data-command=debug_asr],[data-command=debug_chat],[data-command=debug_stream],[data-command=debug_intent]';
@@ -357,13 +383,19 @@ const ttsPaths = {deepseek_ws:'DeepSeek WebSocket',deepseek_http:'DeepSeek HTTP'
 const wheels = ['左前','右前','左后','右后'];
 const actions = {move_forward:'前进',move_backward:'后退',turn_left:'左转',turn_right:'右转',happy_wiggle:'摇摆'};
 const intents = {...actions, forward_until_blocked:'持续前进', roam:'自由探索', stop:'停车',
+  emergency:'急停并锁定',end_dialog:'结束对话',volume:'调整音量',voice_pace:'调整速度',motor_enable:'启用电机',
   approach:'过来', face_sound:'听声转向', explore:'扫描建图', navigate:'地点导航', mark:'标记地点', remember:'记住偏好', wake:'重新唤醒'};
 const motorStops = {echo:'当前动作需要有效测距',echo_range:'回波信号异常',stale:'测距采样过期',obstacle:'前方避障保护',lock:'电机锁定',stop:'停车指令',pwm:'PWM 输出故障',lease:'控制续期结束'};
 const motorResults = {idle:'空闲',running:'执行中',done:'脉冲已发完',aborted:'已中断'};
 const gamepadLabels = {starting:'正在启动手柄蓝牙',unpaired:'手柄未配对',
   pairing:'配对窗口已打开，请长按手柄顶部 SYNC 键',
-  waiting:'等待已配对的手柄连接',connected:'手柄已连接 · 按住 ZR 行驶 · B 急停',
+  waiting:'等待已绑定的手柄，轻按 A 唤醒',connecting:'正在建立手柄连接',
+  repair:'手柄绑定需要恢复，请点击配对后长按 SYNC',connected:'手柄已连接',
   unavailable:'手柄蓝牙不可用'};
+const gamepadDriveLabels = {no_input:'等待第一帧按键数据', stale:'超过 200 毫秒未收到输入，已停止遥控',
+  center:'松开 ZR、松开方向键，让左摇杆回中', ready:'按住 ZR，用左摇杆或方向键行驶，B 停车',
+  driving:'正在遥控，松开 ZR 或按 B 停车', obstacle:'前向测距已拦停，可直接后退；回中后可重新尝试前进',
+  refused:'未接管底盘，可按 B 停止当前动作，再松开 ZR 并回中', arm_refused:'启用未成功，等车停稳后再轻按 +'};
 const colors = {'.':'#5f8e80','#':'#c57d7e','?':'#1c373b'};
 const directions = {left:'左侧',right:'右侧',center:'中线附近'};
 const paces = {slow:'慢',normal:'正常',fast:'快'};
@@ -455,28 +487,68 @@ function wifiPayload() {
   showWifiError('');
   return profiles;
 }
-async function request(path, body, keepalive = false) {
+function updateRemoteClock(epoch, header, receivedAt) {
+  if (remoteClock?.epoch !== epoch) remoteClock = null;
+  if (!Number.isSafeInteger(epoch) || epoch <= 0 || header === null || header === '') return;
+  const stamp = Number(header);
+  if (!Number.isSafeInteger(stamp) || stamp < 0) return;
+  // Keep only recent lower-bound estimates. The browser and ESP clocks drift independently.
+  const samples = (remoteClock?.samples || []).filter(sample => receivedAt - sample.at < 6000);
+  samples.push({at:receivedAt, offset:stamp - receivedAt});
+  remoteClock = {epoch, samples, at:receivedAt, offset:Math.max(...samples.map(sample => sample.offset))};
+}
+async function request(path, body, {keepalive = false, timeoutMs = 5000, signal} = {}) {
+  const sequence = path.split('?')[0] === '/api/status' && path !== '/api/status?view=resources' ? ++statusSequence : 0;
+  const requestKey = key;
   const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), 5000);
+  const cancel = () => timeout.abort();
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener('abort', cancel, {once:true});
+  const timer = setTimeout(cancel, timeoutMs);
   try {
     const result = await fetch(path, {method:body ? 'POST' : 'GET', signal:timeout.signal, keepalive,
-      headers:{'X-Console-Key':key,...(body ? {'Content-Type':'application/json'} : {})},
+      headers:{'X-Console-Key':requestKey,...(body ? {'Content-Type':'application/json'} : {})},
       body:body ? JSON.stringify(body) : undefined, cache:'no-store'});
-    if (result.status === 401) throw new Error('控制台口令不正确。');
+    const receivedAt = performance.now();
+    const timeHeader = result.headers.get('X-Rover-Time');
+    if (result.status === 401) {
+      if (path !== '/api/password' && online && key === requestKey && !timeout.signal.aborted) {
+        lockConsole();
+        notice('后台密码无效，请重新登录。', true);
+      }
+      throw new Error(path === '/api/password' ? '当前密码有误，或热点恢复条件未满足。' : '后台密码无效，请重新登录。');
+    }
     if (!result.ok) {
-      if (path === '/api/config') throw new Error('保存失败，请检查各项参数。');
+      const reason = await result.text();
+      if (reason === 'no_memory' || reason === 'Out of memory') throw new Error('设备内存不足，请稍后重试。');
+      if (path === '/api/password') throw new Error(result.status >= 500 ? '设备未能保存密码。' : '请检查新密码的长度和字符。');
+      if (path === '/api/config') throw new Error(body ? '保存失败，请检查存储状态和参数。' : '未能读取设备配置。');
       if (body?.cmd === 'gamepad_pair') throw new Error('无法打开配对窗口，请检查小车和手柄状态。');
+      if (body?.cmd === 'set_clock') throw new Error('未能校时，请检查小车网络和当前设备的日期与时间。');
       if (body?.cmd === 'remote_start' || body?.cmd === 'remote_update') {
-        const reason = await result.text();
         throw new Error(({remote_locked:'电机已锁定，请先启用。',
-          remote_blocked:'前方有障碍或测距异常，可以后退。',
+          remote_blocked:'前方有近距离障碍，可以后退。',
+          remote_echo:'测距信号异常或采样过期，暂时只能后退。',
           remote_unavailable:'遥控暂不可用，请检查当前模式和 PWM。'})[reason] || '遥控请求未执行。');
       }
       if (voiceCommands.has(body?.cmd)) throw new Error('语音测试未启动，请检查音频和云端状态。');
       throw new Error('请求被拒绝，请检查电机锁定、测距和导航状态。');
     }
-    return path.startsWith('/api/control') || body ? undefined : await result.json();
-  } finally { clearTimeout(timer); }
+    if (path.startsWith('/api/control') || body) {
+      if (body?.epoch && remoteClock?.epoch === body.epoch) updateRemoteClock(body.epoch, timeHeader, receivedAt);
+      return;
+    }
+    const data = await result.json();
+    if (sequence) {
+      if (sequence < lastStatusSequence) return null;
+      lastStatusSequence = sequence;
+      if (data.nav) updateRemoteClock(data.nav.remote_epoch, timeHeader, receivedAt);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  }
 }
 for (const [i,wheel] of wheels.entries()) {
   const label = document.createElement('label');
@@ -491,12 +563,24 @@ for (const [i,wheel] of wheels.entries()) {
 function buttons(selector, disabled) {
   document.querySelectorAll(selector).forEach(button => button.disabled = disabled);
 }
-function renderSonar(s) {
+function renderSonar(s, scope) {
   const reading = s.valid ? s.cm + ' cm' :
     ({open:'量程内无回波',fault:'回波信号异常',stale:'采样已过期',pending:'待首次采样'})[s.sonar_state] || '无有效回波';
+  const gate = s.drive_blocked
+    ? ({distance:'近距离障碍 · 只能后退',fault:'回波信号异常 · 只能后退',
+        stale:'测距过期 · 只能后退',pending:'等待测距 · 只能后退'})[s.sonar_state]
+    : '可前进';
+  if (scope === 'drive') {
+    show('drive_distance', s.valid ? reading : s.sonar_state === 'open' ? '无回波' : reading);
+    show('drive_limit', s.stop_cm + ' cm');
+    byId('clearance').hidden = !s.valid;
+    if (s.valid) byId('clearance').value = Math.min(200, s.cm);
+    show('drive_gate', s.sonar_state === 'open' ? '本轮未收到回波，允许前进' : gate || '等待测距');
+    return;
+  }
   show('sonar', reading);
-  show('sonar_gate', s.blocked ? '近距离障碍 · 禁止前进' : '可前进');
-  show('sonar_echo', s.echo_us > 0 ? s.echo_us + ' µs' : '未收到回波');
+  show('sonar_gate', gate || '测距状态未知');
+  show('sonar_echo', s.echo_us > 0 ? s.echo_us + ' µs' : s.sonar_state === 'fault' ? '回波信号异常' : '未收到回波');
   show('sonar_seq', s.sample_age_ms >= 0 ? '#' + s.measurement + ' · ' + s.sample_age_ms + ' ms 前' : '待首次采样');
   show('sonar_limit', s.stop_cm + ' cm');
   if (s.sample_age_ms >= 0 && s.measurement !== lastMeasurement) {
@@ -506,16 +590,26 @@ function renderSonar(s) {
     show('sonar_samples', sonarHistory.join(' · '));
   }
 }
-function renderMotor(s) {
+function renderRemote(s) {
   const motor = s.motor;
-  remoteEpoch = s.nav.remote_epoch || 0;
-  if (remoteHold && remoteHold.link.epoch !== remoteEpoch) endRemote();
-  show('motion', s.armed ? (s.moving ? '运行中 · ' + (actions[s.action] || s.action) : '已启用') : '已锁定');
   show('remote_state', motor.output_fault ? '电机输出异常' : !s.armed ? '电机已锁定' :
     remoteHold ? (actions[remoteHold.button.dataset.remote] || '遥控中') :
     s.nav.remote === 'gamepad' ? 'Switch 2 Pro 手柄控制中' :
     s.nav.mode === 'idle' && motor.braking ? '正在刹车，可以换向' :
     navLabels[s.nav.message] || s.nav.message);
+  const remoteAvailable = remoteEpoch && s.armed && !motor.output_fault &&
+    ((s.nav.mode === 'remote' && s.nav.remote === 'web') ||
+     (s.nav.mode === 'idle' && motor.result !== 'running'));
+  document.querySelectorAll('[data-remote]').forEach(button => {
+    const reverse = button.dataset.remote === 'move_backward';
+    button.disabled = remoteHold?.button !== button &&
+      (!remoteAvailable || (!reverse && s.drive_blocked));
+  });
+}
+function renderDrive(s) {
+  const motor = s.motor;
+  show('drive_nav', navLabels[s.nav.message] || s.nav.message);
+  show('motion', s.armed ? (s.moving ? '运行中 · ' + (actions[s.action] || s.action) : '已启用') : '已锁定');
   if (motor.output_fault) {
     show('motor_last', 'PWM 输出失败，电机已锁定。重启后可重新启用');
   } else if (motor.ticket) {
@@ -525,27 +619,34 @@ function renderMotor(s) {
     const elapsed = motor.duration_ms ? motor.elapsed_ms + '/' + motor.duration_ms : motor.elapsed_ms;
     show('motor_last', '#' + motor.ticket + ' · ' + target + action + ' · PWM ' + motor.pwm + ' · ' +
          elapsed + ' ms · ' + motorResults[motor.result] +
+         (s.moving && motor.wheel_pwm ? ' · 四轮输出（左前/右前/左后/右后）' + motor.wheel_pwm.join('/') : '') +
          (reason ? '（' + reason + '）' : ''));
   } else show('motor_last', '暂无指令');
+  let pad = gamepadLabels[s.gamepad] || gamepadLabels.unavailable;
+  if (s.gamepad === 'connected') {
+    if (s.gamepad_drive === 'no_input' || s.gamepad_drive === 'stale' || s.armed)
+      pad += ' · ' + (gamepadDriveLabels[s.gamepad_drive] || gamepadDriveLabels.ready);
+    if (!s.armed) pad += ' · 电机已锁定，松开 ZR、摇杆回中，再轻按 + 启用';
+  }
+  show('gamepad_status', pad);
+  buttons('[data-command=gamepad_pair]', !['unpaired','pairing','waiting','repair'].includes(s.gamepad));
+}
+function renderMotor(s, scope) {
+  const motor = s.motor;
   const available = s.armed && !motor.braking && motor.result !== 'running' && !s.moving && s.nav.mode === 'idle';
-  byId('test_direction').dataset.forwardBlocked = String(s.blocked);
-  byId('test_direction').dataset.motorAvailable = String(available);
-  updateWheelButtons();
-  buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.blocked || s.nav.mode !== 'idle');
-  buttons('[data-drive],[data-cal]', !available);
-  const remoteAvailable = remoteEpoch && s.armed && !motor.output_fault &&
-    ((s.nav.mode === 'remote' && s.nav.remote === 'web') ||
-     (s.nav.mode === 'idle' && motor.result !== 'running'));
-  document.querySelectorAll('[data-remote]').forEach(button => {
-    const reverse = button.dataset.remote === 'move_backward';
-    button.disabled = remoteHold?.button !== button &&
-      (!remoteAvailable || (!reverse && s.drive_blocked));
-  });
-  buttons('[data-command=roam]', !available);
-  show('gamepad_status', gamepadLabels[s.gamepad] || gamepadLabels.unavailable);
-  buttons('[data-command=gamepad_pair]', !['unpaired','pairing','waiting'].includes(s.gamepad));
-  if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward]),[data-cal]', true);
-  if (!s.valid) buttons('[data-cal=move_forward]', true);
+  if (scope === 'drive') {
+    buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.nav.mode !== 'idle');
+    buttons('[data-command=roam]', !available);
+  } else if (scope === 'diag') {
+    byId('test_direction').dataset.forwardBlocked = String(s.blocked);
+    byId('test_direction').dataset.motorAvailable = String(available);
+    updateWheelButtons();
+    buttons('[data-drive]', !available);
+    if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward])', true);
+  } else if (scope === 'map') {
+    buttons('[data-cal]', !available || s.blocked);
+    if (!s.valid) buttons('[data-cal=move_forward]', true);
+  }
 }
 function updateWheelButtons() {
   const direction = byId('test_direction');
@@ -555,7 +656,7 @@ function updateWheelButtons() {
 byId('test_direction').addEventListener('change', updateWheelButtons);
 byId('edit_stop_cm').addEventListener('click', () => {
   const input = field('stop_cm');
-  byId('settings').open = true;
+  showView('settings');
   input.closest('details').open = true;
   input.focus();
   input.select();
@@ -587,12 +688,7 @@ function draw() {
     pen.restore();
   }
 }
-function render(s) {
-  show('ip', s.wifi ? s.ip : '配置热点');
-  const wifiStatus = s.wifi_ssid ? '当前连接 ' + s.wifi_ssid : '当前未连接外部 Wi-Fi';
-  show('wifi_current', wifiStatus);
-  show('debug_link', '设备在线');
-  const cloud = s.cloud;
+function renderVoiceDetails(s, cloud) {
   const hardware = cloud.hardware;
   show('turn_hardware', hardware ?
     [directions[hardware.speech_direction] || '方位不确定',
@@ -612,14 +708,43 @@ function render(s) {
   show('token_usage', cloud.prompt_tokens >= 0 && cloud.completion_tokens >= 0 ?
     '输入 ' + cloud.prompt_tokens + ' · 输出 ' + cloud.completion_tokens +
     (cloud.cached_tokens >= 0 ? ' · 缓存命中 ' + cloud.cached_tokens : '') : '—');
-  const localStatus = cloud.tts_path === 'local' && ['tts','speaking','tts_done','tts_error','interrupted'].includes(cloud.phase);
-  if (!localStatus && !s.key_set) show('cloud', '待填写 API 密钥');
+  show('wake', (s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
+    (s.wake_ack_ms ? ' · 上次唤醒命中到应答确认 ' + s.wake_ack_ms + ' ms' : '') +
+    (s.wake_cue_submit_ms ? ' · 应答音入队到提交播放 ' + s.wake_cue_submit_ms + ' ms' : '') +
+    (s.require_wake ? ' · 每句话都要唤醒' : '') +
+    (s.local_commands_ready ? ' · 本地指令就绪' : '') +
+    (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
+      s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : '') +
+    (s.focus_direction && s.focus_direction !== 'unknown' ? ' · 当前会话声源 ' + directions[s.focus_direction] : ''));
+  show('audio_io', 'I²S 读写错误 ' + s.i2s_rx_errors + ' / ' + s.i2s_tx_errors +
+       ' · 口令队列溢出 ' + (s.command_queue_overruns || 0) + ' 次 · 麦克风 RX 队列溢出 ' + (s.i2s_rx_queue_overruns || 0) + ' 次 · 扬声器数字峰值 ' + s.speaker_pcm_peak + ' · I²S 供数延迟 ' + (s.i2s_tx_queue_overruns || 0) + ' 次 · 缓冲耗尽 ' + s.playback_underruns + ' 次 · 插话核验暂停 ' + s.barge_checks +
+       ' 次' + (s.play_buffer_ms ? ' · 首帧入队到提交播放 ' + s.play_buffer_ms + ' ms' : '') + ' · 屏蔽旁音 ' + (s.focus_rejected || 0) + ' 帧');
+  show('playback_result', ({complete:'完整播完',voice:'插话打断',wake_word:'唤醒词打断',manual:'手动停止',
+    i2s_error:'I²S 读写错误',timeout:'等待音频超时',network_lost:'Wi-Fi 断开',
+    cloud_error:'音频流异常'})[s.playback_result] || '—');
+  const capture = ({capture_sent:'有效录音',capture_wake:'只听到唤醒词',capture_quiet:'有效话音太短或太轻',
+    audio_init_failed:'音频初始化失败',capture_io_error:'麦克风读取失败，本次录音已丢弃',capture_overrun:'麦克风丢帧，本次录音已丢弃',capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令'})[s.capture_result];
+  show('capture', capture ? capture + ' · ' + s.capture_ms + ' ms · 有声 ' + s.voiced_ms + ' ms · 峰值 RMS ' +
+    s.capture_peak_rms + ' · 底噪 ' + s.noise_rms + ' · 收音门限 ' + s.voice_gate_rms : '—');
+}
+function syncVolume(s) {
+  if (!volumePending && field('volume') !== document.activeElement &&
+      Number(field('volume').value) === lastVolume) field('volume').value = s.volume;
+  lastVolume = s.volume;
+}
+let clockSyncPending = false;
+function renderVoice(s, detail) {
+  const cloud = s.cloud;
+  const clockButton = byId('set_clock');
+  clockButton.hidden = !s.wifi || s.clock !== false;
+  clockButton.disabled = clockSyncPending;
+  const localStatus = cloud.tts_path === 'local' && ['tts','speaking','tts_done','tts_error','tts_busy','tts_timeout','interrupted'].includes(cloud.phase);
+  if (['no_memory','reply_too_long','reply_incomplete','sse_line_too_long','tts_timeout','history_error','intent_offline','intent_done'].includes(cloud.phase)) show('cloud', cloudLabels[cloud.phase]);
+  else if (!localStatus && !s.key_set) show('cloud', s.api_key_invalid ? '已保存的 API 密钥无效，请到设备设置重新填写' : '待填写 API 密钥');
   else if (!localStatus && !s.wifi) show('cloud', '待连接 Wi-Fi');
-  else if (!localStatus && !s.clock) show('cloud', '正在同步时钟');
+  else if (!localStatus && !s.clock) show('cloud', s.clock_timed_out ? '公网校时超时，可以手动校时' : 'Wi-Fi 已连接，正在同步时钟');
   else show('cloud', (cloudLabels[cloud.phase] || cloud.phase) +
        (cloud.http ? ' · HTTP ' + cloud.http : (!localStatus && cloud.phase.endsWith('_error') ? ' · 未收到 HTTP 响应' : '')));
-  renderSonar(s);
-  renderMotor(s);
   show('mic_left', s.left_rms + ' RMS');
   show('mic_right', s.right_rms + ' RMS');
   byId('mic_left_meter').value = s.left_rms;
@@ -631,33 +756,24 @@ function render(s) {
     slider.value = s.volume;
     show('volume_display', s.volume + '%');
   }
-  if (!volumePending && field('volume') !== document.activeElement &&
-      Number(field('volume').value) === lastVolume) field('volume').value = s.volume;
-  lastVolume = s.volume;
-  show('wake', (s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
-    (s.require_wake ? ' · 每句话都要唤醒' : '') +
-    (s.local_commands_ready ? ' · 本地指令就绪' : '') +
-    (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
-      s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : '') +
-    (s.focus_direction && s.focus_direction !== 'unknown' ? ' · 当前会话声源 ' + directions[s.focus_direction] : ''));
-  show('audio_io', 'I²S 读写错误 ' + s.i2s_rx_errors + ' / ' + s.i2s_tx_errors +
-       ' · I²S 供数延迟 ' + (s.i2s_tx_queue_overruns || 0) + ' 次 · 缓冲耗尽 ' + s.playback_underruns + ' 次 · 插话核验暂停 ' + s.barge_checks +
-       ' 次 · 屏蔽旁音 ' + (s.focus_rejected || 0) + ' 帧');
-  show('playback_result', ({complete:'完整播完',voice:'插话打断',wake_word:'唤醒词打断',manual:'手动停止',
-    i2s_error:'I²S 读写错误',timeout:'等待音频超时',network_lost:'Wi-Fi 断开',
-    cloud_error:'音频流异常'})[s.playback_result] || '—');
+  syncVolume(s);
+  if (detail) renderVoiceDetails(s, cloud);
   show('transcript', cloud.transcript || '—');
-  const capture = ({capture_sent:'有效录音',capture_wake:'只听到唤醒词',capture_quiet:'有效话音太短或太轻',
-    capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令'})[s.capture_result];
-  show('capture', capture ? capture + ' · ' + s.capture_ms + ' ms · 有声 ' + s.voiced_ms + ' ms · 峰值 RMS ' +
-    s.capture_peak_rms + ' · 底噪 ' + s.noise_rms + ' · 收音门限 ' + s.voice_gate_rms : '—');
   const intent = intents[cloud.intent];
   show('voice_intent', intent ? intent + (cloud.phase === 'local_command' ? ' · MultiNet 离线识别' :
     cloud.intent_local ? ' · 固件直接识别' : ' · Flash 转译') :
     cloud.intent === 'none' ? '无行驶指令' : '—');
-  show('reply', cloud.reply || '—');
+  show('reply', (cloud.reply || '—') + (cloud.reply_preview_truncated ? '（内存不足，仅显示部分文字）' : ''));
+  const voiceBusy = cloudActive.has(cloud.phase) || cloud.debug_busy || s.listening || s.speaking;
+  buttons('[data-command=listen]', !cloud.ready || s.listening);
+  buttons(cloudTests, !cloud.ready || voiceBusy);
+  buttons('[data-command=debug_intent]', !cloud.worker_ready || voiceBusy);
+  buttons('[data-command=debug_tts]', !(cloud.ready || cloud.tts_local) || voiceBusy);
+  buttons('[data-command=tone],[data-command=wake_feedback]', voiceBusy);
+}
+function renderMap(s) {
   const previousMap = currentMap;
-  currentMap = s.nav;
+  currentMap = s.nav.cells ? s.nav : {...previousMap, ...s.nav};
   if (!previousMap || previousMap.pose !== currentMap.pose ||
       (currentMap.pose && (previousMap.x !== currentMap.x || previousMap.y !== currentMap.y ||
                            previousMap.heading !== currentMap.heading)) ||
@@ -666,10 +782,10 @@ function render(s) {
   show('nav_state', (navLabels[s.nav.message] || s.nav.message) + ' · 每格 ' + s.nav.cell_cm + ' cm' +
     (s.nav.pose ? ' · 车头朝' + headings[s.nav.heading] : '') +
     (s.nav.mode === 'roam' ? (s.nav.pose ? ' · 正在补充地图' : ' · 位姿未知，暂不更新地图') : ''));
-  const places = JSON.stringify(s.nav.points);
+  const places = JSON.stringify(currentMap.points);
   if (placesCache !== places) {
     placesCache = places;
-    const buttons = s.nav.points.map(point => {
+    const buttons = currentMap.points.map(point => {
       const button = document.createElement('button');
       button.dataset.command = 'goto_name';
       button.dataset.place = point.name;
@@ -678,30 +794,83 @@ function render(s) {
     });
     byId('places').replaceChildren(...buttons);
   }
-  const voiceBusy = cloudActive.has(cloud.phase) || cloud.debug_busy || s.listening || s.speaking;
-  buttons('[data-command=listen]', !cloud.ready || s.listening);
-  buttons(cloudTests, !cloud.ready || voiceBusy);
-  buttons('[data-command=debug_tts]', !(cloud.ready || cloud.tts_local) || voiceBusy);
-  buttons('[data-command=tone],[data-command=wake_feedback]', voiceBusy);
   document.querySelectorAll('[data-command=explore],[data-command=home],[data-command=goto_name],#route')
     .forEach(b => b.disabled = !s.armed || !s.nav.pose || s.nav.mode !== 'idle');
   byId('mark').disabled = !s.nav.pose || s.nav.mode !== 'idle' || s.moving;
 }
+function statusScope() {
+  if (remoteDialog.open) return 'remote';
+  if (activeView === 'voice' && byId('voice_details').open) return 'voice_detail';
+  return activeView;
+}
+function render(s, scope) {
+  show('debug_link', s.wifi ? '设备在线 · ' + s.ip : '设备在线 · 配网热点');
+  byId('link_dot').setAttribute('data-online','');
+  if (scope === 'settings') {
+    show('wifi_current', s.wifi_ssid ? '当前连接 ' + s.wifi_ssid : '当前未连接外部 Wi-Fi');
+    syncVolume(s);
+  } else if (scope === 'voice' || scope === 'voice_detail') {
+    show('ip', s.wifi ? s.ip : '配置热点');
+    renderVoice(s, scope === 'voice_detail');
+  } else {
+    remoteEpoch = s.nav.remote_epoch || 0;
+    if (remoteHold && remoteHold.link.epoch !== remoteEpoch) endRemote();
+    if (scope === 'remote') { renderRemote(s); return; }
+    renderMotor(s, scope);
+    if (scope === 'map') renderMap(s);
+    else {
+      renderSonar(s, scope);
+      if (scope === 'drive') renderDrive(s);
+    }
+  }
+}
+function pollDelay(scope, s) {
+  if (scope === 'settings') return 10000;
+  if (scope === 'remote' || performance.now() < activeUntil || s?.moving ||
+      (s?.nav && s.nav.mode !== 'idle') || ['pairing','connecting'].includes(s?.gamepad) ||
+      s?.listening || s?.speaking || s?.cloud?.debug_busy || cloudActive.has(s?.cloud?.phase)) return 650;
+  // Signed drive, map and wheel commands need a device timestamp less than 2.5 s old.
+  return scope.startsWith('voice') ? 2500 : 1500;
+}
 async function refresh() {
-  if (!online || pending || document.hidden) return;
-  pending = true;
-  try { render(await request('/api/status')); }
-  catch {
-    show('debug_link', '连接中断');
+  clearTimeout(statusTimer);
+  if (!online || document.hidden) return;
+  const scope = statusScope();
+  if (pending?.scope === scope) { pending.again = true; return; }
+  pending?.abort.abort();
+  const poll = {scope, abort:new AbortController(), again:false};
+  pending = poll;
+  let status;
+  try {
+    const mapId = scope === 'map' && currentMap?.map_id;
+    status = await request('/api/status?view=' + scope + (mapId ? '&map_id=' + mapId : ''),
+                           undefined, {signal:poll.abort.signal});
+    if (pending === poll && online && !document.hidden && status) render(status, scope);
+  }
+  catch (error) {
+    if (poll.abort.signal.aborted || pending !== poll) return;
+    if (!online) { if (byId('panel').hidden && error.message.includes('密码')) notice(error.message, true); return; }
+    remoteClock = null;
+    byId('link_dot').removeAttribute('data-online');
+    show('debug_link', error.message.includes('内存') ? '设备内存不足，状态读取失败' : '连接中断');
+    show('drive_distance', '—');
+    byId('clearance').hidden = true;
+    show('drive_gate', '等待重新连接');
+    show('motion', '状态未知');
     show('sonar_gate', '设备失联 · 读数暂停');
     show('gamepad_status', '网页连接中断，手柄状态暂停更新');
     byId('test_direction').dataset.motorAvailable = 'false';
     endRemote();
-    buttons('[data-drive],[data-cal],[data-remote],[data-command=roam],[data-command=arm],[data-command=wheel_test],[data-command=gamepad_pair]', true);
+    buttons(motionButtons, true);
     buttons(cloudTests + ',[data-command=listen],[data-command=tone],[data-command=wake_feedback]', true);
     byId('live_volume').disabled = true;
   }
-  finally { pending = false; }
+  finally {
+    if (pending === poll) {
+      pending = null;
+      if (online && !document.hidden) statusTimer = setTimeout(refresh, poll.again ? 0 : pollDelay(scope, status));
+    }
+  }
 }
 function updateVoiceField() {
   field('voice').disabled = field('tts_engine').value === 'local';
@@ -732,27 +901,167 @@ async function unlock() {
       input.max = cfg.speed;
       input.value = Math.min(Number(input.value), cfg.speed);
     }
-    field('api_key').placeholder = cfg.has_api_key ? '已保存，留空保留' : 'sk-…';
+    field('api_key').placeholder = cfg.api_key_invalid ? '已保存的密钥无效，请重新填写' : cfg.has_api_key ? '已保存，留空保留' : 'sk-…';
     try { sessionStorage.setItem('rover-key', key); } catch {}
     byId('unlock').hidden = true;
     byId('panel').hidden = false;
-    byId('settings').open = !cfg.has_api_key || !wifiList.children.length;
+    byId('logout').hidden = false;
+    byId('config_warning').hidden = cfg.config_writable !== false;
+    byId('key').value = '';
+    byId('recovery').open = false;
+    byId('recover_form').hidden = true;
+    byId('password_form').querySelector('button').disabled = cfg.config_writable === false;
+    form.querySelector('button.primary').disabled = cfg.config_writable === false;
+    show('password_hint', cfg.config_writable === false ? '配置读取异常，已暂停保存以保护原数据。重启后可重试。' :
+      cfg.console_password_default ? '目前使用默认密码。' : '目前使用自定义密码。');
     online = true;
     notice('');
-    refresh();
+    showView('drive');
   } catch (error) { notice(error.message, true); }
 }
-byId('login').addEventListener('submit', e => { e.preventDefault(); key = byId('key').value.trim(); unlock(); });
-setInterval(refresh, 650);
-document.addEventListener('visibilitychange', refresh);
+const motionButtons = '[data-drive],[data-cal],[data-remote],[data-command=roam],[data-command=arm],' +
+  '[data-command=wheel_test],[data-command=gamepad_pair],[data-command=explore],[data-command=home],[data-command=goto_name],#route,#mark';
+function showView(name) {
+  buttons(motionButtons, true);
+  byId('test_direction').dataset.motorAvailable = 'false';
+  activeView = name;
+  for (const button of document.querySelectorAll('[data-view]')) {
+    const active = button.dataset.view === name;
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+    byId('view-' + button.dataset.view).hidden = !active;
+  }
+  show('view_title', viewTitles[name]);
+  window.scrollTo(0, 0);
+  refresh();
+}
+byId('read_resources').addEventListener('click', async e => {
+  const button = e.currentTarget;
+  button.disabled = true;
+  try {
+    const status = await request('/api/status?view=resources');
+    if (!status) return;
+    const res = status.resources, cloud = status.cloud;
+    const kib = bytes => (bytes / 1024).toFixed(1) + ' KiB';
+    if (res.pad_max_gap_ms != null) show('pad_timing',
+      '最大收包间隔 ' + res.pad_max_gap_ms + ' ms · 最长排队 ' + res.pad_max_wait_ms +
+      ' ms · 合并 ' + res.pad_merged + ' 帧 · 队列溢出 ' + res.pad_overflows + ' 次');
+    show('heap_internal', kib(res.heap_internal_free_bytes) + ' · 最大连续块 ' + kib(res.heap_internal_largest_bytes));
+    show('heap_spiram', kib(res.psram_free_bytes));
+    show('heap_failures', (cloud.memory_failures || 0) + ' 次' +
+      (cloud.last_memory_failure ? ' · 最近一次 ' + cloud.last_memory_failure : ''));
+  } catch (error) { notice(error.message, true); }
+  finally { button.disabled = false; }
+});
+document.querySelector('.view-nav').addEventListener('click', e => {
+  const button = e.target.closest('[data-view]');
+  if (button) showView(button.dataset.view);
+});
+function lockConsole() {
+  endRemote();
+  if (remoteDialog.open) remoteDialog.close();
+  online = false;
+  clearTimeout(statusTimer);
+  pending?.abort.abort();
+  pending = null;
+  remoteEpoch = 0;
+  remoteClock = null;
+  currentMap = null;
+  placesCache = '';
+  sonarHistory = [];
+  lastMeasurement = null;
+  key = '';
+  try { sessionStorage.removeItem('rover-key'); } catch {}
+  for (const input of document.querySelectorAll('input[type=password]')) input.value = '';
+  byId('logout').hidden = true;
+  byId('panel').hidden = true;
+  byId('unlock').hidden = false;
+  byId('key').focus();
+}
+byId('logout').addEventListener('click', () => { lockConsole(); notice('已退出登录。'); });
+byId('login').addEventListener('submit', e => { e.preventDefault(); key = byId('key').value; unlock(); });
+byId('recovery').addEventListener('toggle', async e => {
+  if (!e.target.open) return;
+  try {
+    const data = await request('/api/password');
+    byId('recover_form').hidden = !data.can_reset_password;
+    show('recovery_hint', data.can_reset_password ? '已确认手动配网，可设置新的后台密码。' :
+      '小车正常启动后长按 BOOT 约 3 秒，连接它的配网热点，再打开此页。');
+  } catch (error) { notice(error.message, true); }
+});
+for (const id of ['password_form','recover_form']) {
+  const passwords = byId(id);
+  passwords.addEventListener('submit', async e => {
+    e.preventDefault();
+    const {current_password, new_password, confirm_password} = passwords.elements;
+    if (!/^[!-~][ -~]{4,22}[!-~]$/.test(new_password.value) || new_password.value !== confirm_password.value) {
+      notice(new_password.value !== confirm_password.value ? '两次输入的新密码不一致。' : '新密码须为 6–24 个可打印的半角字符，首尾不能有空格。', true);
+      return;
+    }
+    const button = passwords.querySelector('button');
+    button.disabled = true;
+    try {
+      const password = new_password.value;
+      await request('/api/password', {current_password:current_password?.value || '', new_password:password});
+      key = password;
+      passwords.reset();
+      try { sessionStorage.setItem('rover-key', key); } catch {}
+      if (!online) await unlock();
+      show('password_hint', password === '123456' ? '目前使用默认密码。' : '目前使用自定义密码。');
+      notice('后台密码已更新。');
+    } catch (error) { notice(error.message, true); }
+    finally { button.disabled = false; }
+  });
+}
+byId('voice_details').addEventListener('toggle', () => { if (activeView === 'voice') refresh(); });
+byId('set_clock').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  if (clockSyncPending) return;
+  clockSyncPending = button.disabled = true;
+  try {
+    await request('/api/control', {cmd:'set_clock', unix_seconds:Math.floor(Date.now() / 1000)});
+    button.hidden = true;
+    notice('设备时钟已就绪。');
+  } catch (error) { notice(error.message, true); }
+  finally {
+    clockSyncPending = button.disabled = false;
+    refresh();
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearTimeout(statusTimer);
+    pending?.abort.abort();
+    pending = null;
+  } else refresh();
+});
 async function control(data, message = '已发送。') {
   notice('正在发送…');
-  try { await request('/api/control', data); notice(message); }
+  activeUntil = performance.now() + 3000;
+  try {
+    if (['arm','roam','explore','goto','goto_name','calibrate','wheel_test',...Object.keys(actions)].includes(data.cmd)) {
+      Object.assign(data, commandStamp(remoteEpoch));
+    }
+    await request('/api/control', data);
+    notice(message);
+  }
   catch (error) { notice(error.message, true); }
   refresh();
 }
 function stopRemoteSession(link) {
-  return request('/api/control', {cmd:'remote_stop',session:link.session,epoch:link.epoch}, true).catch(() => {});
+  return request('/api/control', {cmd:'remote_stop',session:link.session,epoch:link.epoch}, {keepalive:true}).catch(() => {});
+}
+function commandStamp(epoch) {
+  const now = performance.now();
+  if (!epoch || remoteClock?.epoch !== epoch || now - remoteClock.at > 2500) {
+    throw new Error('驾驶状态已过期，请等设备更新后再操作。');
+  }
+  return {epoch, issued_ms:Math.max(0, Math.floor(now + remoteClock.offset) - 1)};
+}
+function sendRemote(link, body) {
+  const {issued_ms} = commandStamp(link.epoch);
+  return request('/api/control', {...body, session:link.session, epoch:link.epoch, issued_ms},
+    {timeoutMs:remoteRequestMs, signal:link.abort.signal});
 }
 function clearRemoteHold() {
   const hold = remoteHold;
@@ -765,14 +1074,15 @@ function clearRemoteHold() {
 function endRemote() {
   const link = clearRemoteHold();
   if (!link) return;
+  link.abort.abort();
   if (link.sent) void stopRemoteSession(link);
   show('remote_state', '已松手，正在停车');
 }
 async function renewRemote(hold) {
   if (remoteHold !== hold) return;
   try {
-    await request('/api/control', {cmd:'remote_keep',session:hold.link.session,epoch:hold.link.epoch});
-    if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
+    await sendRemote(hold.link, {cmd:'remote_keep'});
+    if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), remoteRenewMs);
   } catch {
     if (remoteHold === hold) {
       endRemote();
@@ -782,11 +1092,11 @@ async function renewRemote(hold) {
 }
 function beginRemote(button, input) {
   const pwm = byId('remote_pwm');
-  if (!remoteDialog.open || !online || !remoteEpoch || document.hidden || button.disabled ||
+  if (!remoteDialog.open || !online || !remoteEpoch || !remoteClock || document.hidden || button.disabled ||
       (remoteHold?.input === input && remoteHold.button === button) || !pwm.reportValidity()) return;
   const link = clearRemoteHold() || {
     session:(crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1,
-    epoch:remoteEpoch, sent:false, started:false
+    epoch:remoteEpoch, sent:false, started:false, abort:new AbortController(), pending:Promise.resolve()
   };
   byId('remote_error').hidden = true;
   const hold = {button,input,link,timer:0};
@@ -795,15 +1105,14 @@ function beginRemote(button, input) {
   button.setAttribute('aria-pressed', 'true');
   show('remote_state', actions[button.dataset.remote] || '遥控中');
   // A new direction updates the current press. Release can cancel a pending start.
-  remoteStarts = remoteStarts.then(async () => {
+  link.pending = link.pending.then(async () => {
     if (remoteHold !== hold) return;
     link.sent = true;
     try {
       const cmd = link.started ? 'remote_update' : 'remote_start';
-      await request('/api/control', {cmd,action:button.dataset.remote,speed,session:link.session,epoch:link.epoch});
+      await sendRemote(link, {cmd,action:button.dataset.remote,speed});
       link.started = true;
-      if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), 100);
-      else if (remoteHold?.link !== link) void stopRemoteSession(link);
+      if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), remoteRenewMs);
     } catch (error) {
       if (remoteHold === hold) {
         endRemote();
@@ -819,7 +1128,9 @@ const remoteDialog = byId('remote');
 const openRemote = byId('open_remote');
 openRemote.addEventListener('click', () => {
   byId('remote_error').hidden = true;
+  buttons('[data-remote]', true);
   remoteDialog.showModal();
+  refresh();
 });
 byId('close_remote').addEventListener('click', () => {
   endRemote();
@@ -829,10 +1140,13 @@ remoteDialog.addEventListener('cancel', endRemote);
 remoteDialog.addEventListener('close', () => {
   endRemote();
   openRemote.focus({preventScroll:true});
+  refresh();
 });
-remoteDialog.querySelector('[data-command=stop]').addEventListener('click', () => {
+remoteDialog.addEventListener('click', e => {
+  const cmd = e.target.closest('[data-command]')?.dataset.command;
+  if (cmd !== 'stop' && cmd !== 'emergency') return;
   endRemote();
-  void control({cmd:'stop'}, '已请求停车。');
+  void control({cmd}, cmd === 'stop' ? '已请求停车。' : '已请求急停并锁定。');
 });
 const arrowActions = {ArrowUp:'move_forward',ArrowDown:'move_backward',ArrowLeft:'turn_left',ArrowRight:'turn_right'};
 window.addEventListener('keydown', e => {
@@ -866,7 +1180,7 @@ document.querySelectorAll('[data-remote]').forEach(button => {
 });
 window.addEventListener('blur', endRemote);
 window.addEventListener('pagehide', endRemote);
-document.addEventListener('visibilitychange', () => { if (document.hidden) endRemote(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { endRemote(); remoteClock = null; } });
 byId('live_volume').addEventListener('input', e => show('volume_display', e.target.value + '%'));
 byId('live_volume').addEventListener('change', async e => {
   const value = Number(e.target.value);
@@ -978,9 +1292,7 @@ form.addEventListener('submit', async e => {
   else if (field('api_key').value.trim()) payload.api_key = field('api_key').value.trim();
   try {
     await request('/api/config', payload);
-    online = false;
-    byId('panel').hidden = true;
-    byId('unlock').hidden = false;
+    lockConsole();
     field('api_key').value = '';
     field('ap_password').value = '';
     for (const row of wifiList.children) wifiField(row, 'password').value = '';

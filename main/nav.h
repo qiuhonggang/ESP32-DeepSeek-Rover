@@ -4,18 +4,22 @@
 #include "robot.h"
 
 void nav_start(void);
-bool nav_following_sound(void);
-void nav_observe_sound(direction_t direction, int64_t now);
+uint32_t nav_sound_turn(void);
+void nav_approach_prompt_done(uint32_t turn, int64_t listen_from_us);
+void nav_observe_sound(uint32_t turn, direction_t direction, int64_t now);
 bool nav_continuous_active(void);
 bool nav_stop_continuous(void);
+bool nav_stop_other_continuous(void);
 bool nav_set_origin(bool clear, heading_t heading);
 bool nav_explore(void);
 bool nav_explore_for_turn(uint32_t turn);
-// DIR_CENTER is accepted only when the caller has confirmed the speaker is in front.
+// An unknown bearing starts listening at rest. Each advance requires fresh speech.
 bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn);
 bool nav_forward_for_turn(int speed, uint32_t turn);
 bool nav_roam_for_turn(int speed, uint32_t turn);
 bool nav_go(cell_pos_t goal);
+bool nav_web_command(const char *cmd, action_t action, int speed, int duration_ms, int wheel,
+                     cell_pos_t goal, const char *place, int epoch, int64_t issued_ms);
 bool nav_go_name(const char *name);
 bool nav_go_name_for_turn(const char *name, uint32_t turn);
 bool nav_mark(const char *name);
@@ -24,7 +28,8 @@ bool nav_save(void);
 bool nav_calibrate(action_t action);
 uint32_t nav_manual(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
 uint32_t nav_voice_motion(action_t action, int speed, int duration_ms, uint32_t turn);
-cJSON *nav_json(void);
+cJSON *nav_drive_json(void);
+cJSON *nav_json(const char *known_map);
 void nav_prompt_context(char *buffer, size_t length);
 
 // Vehicle control calls these while holding the shared control lock.
