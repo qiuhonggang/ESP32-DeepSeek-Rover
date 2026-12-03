@@ -8,6 +8,7 @@
 #pragma GCC diagnostic pop
 #include "harness.h"
 #include "gamepad.h"
+#include <limits.h>
 #include <stdatomic.h>
 
 typedef struct { const char *query; cJSON *body; bool stamped; } httpd_req_t;
@@ -33,7 +34,8 @@ const char *voice_pace_name(voice_pace_t pace) { (void)pace; return "normal"; }
 cJSON *harness_hardware_json(const hardware_context_t *state) { (void)state; return cJSON_CreateObject(); }
 #include "cloud_status.inc"
 
-static bool authorize(httpd_req_t *req) { return req != NULL; }
+static bool request_oom;
+static bool authorize(httpd_req_t *req) { request_oom = false; return req != NULL; }
 static esp_err_t out_of_memory(httpd_req_t *req) { (void)req; return ESP_ERR_NO_MEM; }
 static void set_control_time(httpd_req_t *req, char stamp[24]) { (void)stamp; req->stamped = true; }
 static esp_err_t send_json(httpd_req_t *req, cJSON *body) { req->body = body; return ESP_OK; }
@@ -44,6 +46,34 @@ gamepad_timing_t gamepad_timing(void) { return (gamepad_timing_t){0}; }
 enum { MALLOC_CAP_INTERNAL = 4 };
 #define heap_caps_get_free_size(caps) ((void)(caps), 65536)
 #define heap_caps_get_largest_free_block(caps) ((void)(caps), 32768)
+static unsigned status_allocations, status_live, status_fail_at;
+static void *heap_caps_realloc(void *buffer, size_t bytes, unsigned caps)
+{
+    assert(caps == (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (++status_allocations == status_fail_at) return NULL;
+    if (!buffer) ++status_live;
+    void *resized = realloc(buffer, bytes);
+    assert(resized);
+    return resized;
+}
+static void heap_caps_free(void *buffer)
+{
+    if (buffer) {
+        assert(status_live == 1);
+        --status_live;
+        free(buffer);
+    }
+}
+static esp_err_t httpd_resp_set_type(httpd_req_t *req, const char *value)
+{ (void)req; assert(!strcmp(value, "application/json; charset=utf-8")); return ESP_OK; }
+static esp_err_t httpd_resp_set_hdr(httpd_req_t *req, const char *field, const char *value)
+{ (void)req; assert(!strcmp(field, "Cache-Control") && !strcmp(value, "no-store")); return ESP_OK; }
+static esp_err_t httpd_resp_send(httpd_req_t *req, const char *body, size_t bytes)
+{
+    assert(strlen(body) == bytes);
+    req->body = cJSON_ParseWithOpts(body, NULL, true);
+    return req->body ? ESP_OK : ESP_FAIL;
+}
 #include "resources_status.inc"
 static void esp_netif_get_ip_info(int netif, esp_netif_ip_info_t *ip) {
     (void)netif; *ip = (esp_netif_ip_info_t){.ip.octet = {192, 168, 1, 9}};
@@ -110,6 +140,23 @@ int main(int argc, char **argv)
     cJSON *unknown = snapshot("view=unknown", 1, 1, 1);
     assert(cJSON_Compare(full, unknown, 1));
     cJSON_Delete(unknown);
+
+    // An escaped maximum-length cloud reply forces the PSRAM buffer to grow.
+    char escaped[ROVER_REPLY_BYTES];
+    memset(escaped, '"', sizeof(escaped) - 1);
+    escaped[sizeof(escaped) - 1] = 0;
+    long_preview = escaped;
+    status_allocations = 0;
+    cJSON *grown = snapshot(NULL, 1, 1, 1);
+    const char *reply = cJSON_GetStringValue(item(item(grown, "cloud"), "reply"));
+    assert(reply && !strcmp(escaped, reply) && status_allocations > 1 && !status_live);
+    cJSON_Delete(grown);
+    status_fail_at = status_allocations;
+    status_allocations = 0;
+    httpd_req_t failed = {0};
+    assert(get_status(&failed) == ESP_ERR_NO_MEM && !failed.body && !status_live);
+    status_fail_at = 0;
+    long_preview = NULL;
     char query[64];
     snprintf(query,sizeof(query),"view=live&map_id=%s",item(item(full,"nav"),"map_id")->valuestring);
     cJSON *live = snapshot(query, 1, 1, 1);
@@ -157,5 +204,6 @@ int main(int argc, char **argv)
     }
     cJSON_Delete(live);
     cJSON_Delete(full);
-    puts("PASS legacy status, scoped fields, protected command epoch, map caching and skipped hardware reads");
+    assert(!status_live);
+    puts("PASS legacy status, scoped fields, PSRAM growth and cleanup, command epoch and map caching");
 }

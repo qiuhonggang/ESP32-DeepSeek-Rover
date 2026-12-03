@@ -18,11 +18,11 @@ FetchContent_MakeAvailable(bluepad32)
 # previously populated 1.0.90 build trees without redownloading the dependency.
 set(switch2_bond_patch "${CMAKE_CURRENT_LIST_DIR}/bluepad32-switch2-bond.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${switch2_bond_patch}")
-set(bluepad_git "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${FETCHCONTENT_BASE_DIR}" "${GIT_EXECUTABLE}")
-execute_process(COMMAND ${bluepad_git} apply --reverse --check "${switch2_bond_patch}"
+set(dependency_git "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${FETCHCONTENT_BASE_DIR}" "${GIT_EXECUTABLE}")
+execute_process(COMMAND ${dependency_git} apply --reverse --check "${switch2_bond_patch}"
                 WORKING_DIRECTORY "${bluepad32_SOURCE_DIR}" RESULT_VARIABLE already_patched ERROR_QUIET)
 if(NOT already_patched EQUAL 0)
-    execute_process(COMMAND ${bluepad_git} apply "${switch2_bond_patch}"
+    execute_process(COMMAND ${dependency_git} apply "${switch2_bond_patch}"
                     WORKING_DIRECTORY "${bluepad32_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 
@@ -32,6 +32,16 @@ FetchContent_Declare(btstack
     PATCH_COMMAND "${CMAKE_COMMAND}" -E env "GIT_CEILING_DIRECTORIES=${FETCHCONTENT_BASE_DIR}"
         "${GIT_EXECUTABLE}" apply "${CMAKE_CURRENT_LIST_DIR}/btstack-freertos-timers.patch")
 FetchContent_MakeAvailable(btstack)
+
+# Apply the rover-only feature selection to fresh and already populated builds.
+set(btstack_mesh_patch "${CMAKE_CURRENT_LIST_DIR}/btstack-no-mesh.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${btstack_mesh_patch}")
+execute_process(COMMAND ${dependency_git} apply --reverse --check "${btstack_mesh_patch}"
+                WORKING_DIRECTORY "${btstack_SOURCE_DIR}" RESULT_VARIABLE mesh_patch_present ERROR_QUIET)
+if(NOT mesh_patch_present EQUAL 0)
+    execute_process(COMMAND ${dependency_git} apply "${btstack_mesh_patch}"
+                    WORKING_DIRECTORY "${btstack_SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+endif()
 
 set(ENV{BTSTACK_ROOT} "${btstack_SOURCE_DIR}")
 list(APPEND EXTRA_COMPONENT_DIRS "${bluepad32_SOURCE_DIR}/src/components")

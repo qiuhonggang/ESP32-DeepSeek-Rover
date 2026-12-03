@@ -346,7 +346,7 @@ bool gamepad_store_start(void)
     if (err == ESP_OK) {
         jobs = xQueueCreate(24, sizeof(store_job_t));
         // NVS requires an internal stack when flash operations disable cache.
-        if (jobs && xTaskCreate(store_worker, "pad_store", 4096, NULL, 3, NULL) == pdPASS) return true;
+        if (jobs && xTaskCreate(store_worker, "pad_store", 3584, NULL, 3, NULL) == pdPASS) return true;
         if (jobs) vQueueDelete(jobs);
         err = ESP_ERR_NO_MEM;
     }

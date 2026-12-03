@@ -7,6 +7,7 @@
 #include "rover_store.h"
 #include "network_config.h"
 #include <inttypes.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -688,36 +689,122 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     }
 }
 
+static bool add_status_object(cJSON *json, const char *name, cJSON *object)
+{
+    if (object && cJSON_AddItemToObjectCS(json, name, object)) return true;
+    cJSON_Delete(object);
+    return false;
+}
+
+typedef struct {
+    char *text;
+    size_t used, capacity;
+} status_body_t;
+
+// Keep one subtree in memory at a time. Replace the previous closing brace
+// with a comma only after the next complete object has been serialized.
+static bool append_status_part(status_body_t *body, cJSON *part)
+{
+    bool written = false;
+    if (part && !request_oom) {
+        size_t offset = body->used ? body->used - 1 : 0;
+        for (;;) {
+            if (cJSON_PrintPreallocated(part, body->text + offset, (int)(body->capacity - offset), false)) {
+                body->used = offset + strlen(body->text + offset);
+                if (offset) body->text[offset] = ',';
+                written = true;
+                break;
+            }
+            if (body->capacity > INT_MAX / 2) break;
+            size_t capacity = body->capacity * 2;
+            char *expanded = heap_caps_realloc(body->text, capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!expanded) break;
+            body->text = expanded;
+            body->capacity = capacity;
+        }
+    }
+    cJSON_Delete(part);
+    return written;
+}
+
+static esp_err_t send_expanded_status(httpd_req_t *req, status_view_t view)
+{
+    const bool full = view == STATUS_FULL;
+    status_body_t body = {.capacity = full ? 4096 : 512};
+    body.text = heap_caps_realloc(NULL, body.capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body.text) return out_of_memory(req);
+    cJSON *part = cJSON_CreateObject();
+    if (!part) goto failed;
+    add_network_status(part, full);
+    if (full) add_resource_status(part);
+    add_chassis_status(part, view, full);
+    if (!append_status_part(&body, part)) goto failed;
+
+    part = cJSON_CreateObject();
+    if (!part) goto failed;
+    if (!add_status_object(part, "nav", full ? nav_json(NULL) : nav_drive_json())) {
+        cJSON_Delete(part);
+        goto failed;
+    }
+    if (!append_status_part(&body, part)) goto failed;
+
+    if (full) {
+        part = cJSON_CreateObject();
+        if (!part) goto failed;
+        add_voice_status(part, true, true);
+        if (!append_status_part(&body, part)) goto failed;
+        part = cJSON_CreateObject();
+        if (!part) goto failed;
+        if (!add_status_object(part, "cloud", cloud_json(true))) {
+            cJSON_Delete(part);
+            goto failed;
+        }
+        if (!append_status_part(&body, part)) goto failed;
+    }
+
+    char stamp[24];
+    set_control_time(req, stamp);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t result = httpd_resp_send(req, body.text, body.used);
+    heap_caps_free(body.text);
+    return result;
+
+failed:
+    heap_caps_free(body.text);
+    return out_of_memory(req);
+}
+
 static esp_err_t get_status(httpd_req_t *req)
 {
     if (!authorize(req)) return ESP_OK;
     char known_map[9] = {0};
     status_view_t view = status_view(req, known_map);
-    bool full = view == STATUS_FULL, legacy = full || view == STATUS_LIVE;
-    bool chassis = legacy || view == STATUS_DRIVE || view == STATUS_MAP || view == STATUS_DIAG || view == STATUS_REMOTE;
+    if (view == STATUS_FULL || view == STATUS_DIAG) return send_expanded_status(req, view);
+
+    bool legacy = view == STATUS_LIVE;
+    bool chassis = legacy || view == STATUS_DRIVE || view == STATUS_MAP || view == STATUS_REMOTE;
     bool voice = legacy || view == STATUS_VOICE || view == STATUS_VOICE_DETAIL;
     cJSON *json = cJSON_CreateObject();
     if (!json) return out_of_memory(req);
     if (view != STATUS_RESOURCES) add_network_status(json, legacy || view == STATUS_SETTINGS);
     if (view == STATUS_SETTINGS) cJSON_AddNumberToObject(json, "volume", audio_volume());
-    if (full || view == STATUS_RESOURCES) add_resource_status(json);
+    if (view == STATUS_RESOURCES) add_resource_status(json);
     if (chassis) {
         add_chassis_status(json, view, legacy);
-        cJSON *nav = legacy || view == STATUS_MAP ? nav_json(full ? NULL : known_map) : nav_drive_json();
-        if (!nav) goto failed;
-        cJSON_AddItemToObjectCS(json, "nav", nav);
+        cJSON *nav = legacy || view == STATUS_MAP ? nav_json(known_map) : nav_drive_json();
+        if (!add_status_object(json, "nav", nav)) goto failed;
     }
     if (voice || view == STATUS_RESOURCES) {
         cJSON *cloud;
         if (voice) {
             bool details = legacy || view == STATUS_VOICE_DETAIL;
-            add_voice_status(json, details, full);
-            cloud = legacy ? cloud_json(full) : cloud_voice_json(details);
+            add_voice_status(json, details, false);
+            cloud = legacy ? cloud_json(false) : cloud_voice_json(details);
         } else {
             cloud = cloud_memory_json();
         }
-        if (!cloud) goto failed;
-        cJSON_AddItemToObjectCS(json, "cloud", cloud);
+        if (!add_status_object(json, "cloud", cloud)) goto failed;
     }
     char stamp[24];
     set_control_time(req, stamp);
@@ -1136,7 +1223,7 @@ void network_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     // Control replies are small and latency-sensitive on persistent sockets.
     config.open_fn = console_socket_open;
-    config.stack_size = 6400;
+    config.stack_size = 5888;
     config.lru_purge_enable = true;
     config.max_uri_handlers = 9;
     config.recv_wait_timeout = 3;
