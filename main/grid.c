@@ -97,47 +97,101 @@ void grid_observe(grid_t *grid, cell_pos_t start, heading_t heading, int cm, int
     }
 }
 
-// BFS is shortest-path planning on this uniform-cost 4-neighbor grid.
-// Without a goal it selects the nearest reachable cell bordering unknown space.
-bool grid_next_step_with_skips(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
-                               heading_t heading, const uint8_t *skipped, cell_pos_t *step, cell_pos_t *target)
+int grid_turn_time(heading_t from, heading_t toward, grid_travel_time_t travel)
 {
-    if (grid_get(grid, start) != CELL_FREE || (goal && grid_get(grid, *goal) != CELL_FREE)) return false;
-    int16_t parents[GRID_COUNT], queue[GRID_COUNT];
-    for (int i = 0; i < GRID_COUNT; ++i) parents[i] = -1;
-    int root = index_of(start);
-    parents[root] = (int16_t)root;
-    queue[0] = (int16_t)root;
-    int found = -1, read = 0, write = 1;
-    while (read < write) {
-        int current = queue[read++];
-        cell_pos_t cell = from_index(current);
-        uint8_t unavailable = skipped ? skipped[current] : 0;
-        if (goal ? grid_equal(cell, *goal) : grid_pending_scans(grid, cell, unavailable)) {
-            found = current;
-            break;
-        }
-        heading_t arrival = current == root ? heading : grid_bearing(from_index(parents[current]), cell);
-        for (unsigned i = 0; i < 4; ++i) {
-            heading_t forward = grid_heading_by_turn(arrival, i);
-            if (unavailable & (1u << forward)) continue;
-            cell_pos_t adjacent = grid_offset(cell, forward);
-            if (grid_get(grid, adjacent) != CELL_FREE) continue;
-            int next = index_of(adjacent);
-            if (parents[next] >= 0) continue;
-            parents[next] = (int16_t)current;
-            queue[write++] = (int16_t)next;
-        }
-    }
-    if (found < 0) return false;
-    if (target) *target = from_index(found);
-    while (found != root && parents[found] != root) found = parents[found];
-    if (step) *step = from_index(found);
-    return true;
+    int delta = (toward + GRID_HEADINGS - from) % GRID_HEADINGS;
+    if (delta == 0) return 0;
+    if (delta == 1) return travel.right_ms;
+    if (delta == 3) return travel.left_ms;
+    return 2 * (travel.left_ms < travel.right_ms ? travel.left_ms : travel.right_ms);
 }
 
-bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
-                    cell_pos_t *step, cell_pos_t *target)
+static void heap_place(grid_route_workspace_t *work, unsigned index, uint16_t state)
 {
-    return grid_next_step_with_skips(grid, start, goal, NORTH, NULL, step, target);
+    work->heap[index] = state;
+    work->heap_position[state] = index;
+}
+
+static void heap_offer(grid_route_workspace_t *work, uint16_t state)
+{
+    unsigned index = work->heap_position[state];
+    if (index == UINT16_MAX) index = work->heap_size++;
+    while (index) {
+        unsigned parent = (index - 1) / 2;
+        uint16_t above = work->heap[parent];
+        if (work->cost[above] <= work->cost[state]) break;
+        heap_place(work, index, above);
+        index = parent;
+    }
+    heap_place(work, index, state);
+}
+
+static uint16_t heap_pop(grid_route_workspace_t *work)
+{
+    uint16_t minimum = work->heap[0];
+    uint16_t last = work->heap[--work->heap_size];
+    if (work->heap_size) {
+        unsigned index = 0;
+        while (2 * index + 1 < work->heap_size) {
+            unsigned child = 2 * index + 1;
+            if (child + 1 < work->heap_size && work->cost[work->heap[child + 1]] < work->cost[work->heap[child]]) {
+                ++child;
+            }
+            if (work->cost[last] <= work->cost[work->heap[child]]) break;
+            heap_place(work, index, work->heap[child]);
+            index = child;
+        }
+        heap_place(work, index, last);
+    }
+    work->heap_position[minimum] = UINT16_MAX;
+    return minimum;
+}
+
+bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, const cell_pos_t *goal,
+                     const uint8_t *skipped, grid_travel_time_t travel,
+                     grid_route_workspace_t *work, grid_route_t *route)
+{
+    if (grid_get(grid, start) != CELL_FREE || (goal && grid_get(grid, *goal) != CELL_FREE)) return false;
+    for (int i = 0; i < GRID_STATES; ++i) {
+        work->cost[i] = UINT32_MAX;
+        work->heap_position[i] = UINT16_MAX;
+    }
+    work->heap_size = 0;
+    uint16_t root = index_of(start) * GRID_HEADINGS + facing;
+    work->cost[root] = 0;
+    heap_offer(work, root);
+    uint32_t best = UINT32_MAX;
+    while (work->heap_size) {
+        uint16_t state = heap_pop(work);
+        uint32_t elapsed = work->cost[state];
+        if (elapsed >= best) break;
+        int index = state / GRID_HEADINGS;
+        heading_t arrival = state % GRID_HEADINGS;
+        cell_pos_t cell = from_index(index);
+        cell_pos_t first = state == root ? start : grid_offset(start, work->first_heading[state]);
+        if (goal && grid_equal(cell, *goal)) {
+            *route = (grid_route_t){.step = first, .target = cell};
+            return true;
+        }
+        uint8_t unavailable = skipped ? skipped[index] : 0;
+        uint8_t pending = goal ? 0 : grid_pending_scans(grid, cell, unavailable);
+        for (unsigned i = 0; i < GRID_HEADINGS; ++i) {
+            heading_t direction = grid_heading_by_turn(arrival, i);
+            uint32_t oriented = elapsed + grid_turn_time(arrival, direction, travel);
+            if ((pending & (1u << direction)) && oriented < best) {
+                best = oriented;
+                *route = (grid_route_t){.step = first, .target = cell, .scan_heading = direction};
+            }
+            if (unavailable & (1u << direction)) continue;
+            cell_pos_t neighbor = grid_offset(cell, direction);
+            if (grid_get(grid, neighbor) != CELL_FREE) continue;
+            uint16_t next = index_of(neighbor) * GRID_HEADINGS + direction;
+            uint32_t cost = oriented + travel.step_ms;
+            if (cost >= best || cost >= work->cost[next]) continue;
+            work->cost[next] = cost;
+            work->first_heading[next] = state == root ? direction : work->first_heading[state];
+            heap_offer(work, next);
+        }
+    }
+    return best != UINT32_MAX;
 }

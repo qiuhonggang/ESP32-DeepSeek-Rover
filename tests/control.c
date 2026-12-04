@@ -535,21 +535,6 @@ static void sustained_and_scans(void)
     cJSON *state = nav_json(NULL);
     assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "sonar_fault"));
     cJSON_Delete(state);
-    chassis.sonar = SONAR_OPEN;
-    assert(nav_explore());
-    for (int i = 0; i < 200; ++i) {
-        now += 25000;
-        if (i % 3 == 0) ++chassis.measurement;
-        if (chassis.result == MOTION_RUNNING) {
-            assert(chassis.last_action == RIGHT || chassis.last_action == LEFT);
-            chassis.result = MOTION_DONE;
-            chassis.moving = false;
-        }
-        planner_step();
-    }
-    state = nav_json(NULL);
-    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "scan_no_echo"));
-    cJSON_Delete(state);
     assert(nav_set_origin(false, NORTH));
     chassis.valid = true;
     chassis.cm = 100;
@@ -596,35 +581,30 @@ static void mapped_exploration(void)
     const cell_pos_t home = {GRID_CENTER, GRID_CENTER};
     const cell_pos_t north = grid_offset(home, NORTH);
     const cell_pos_t east = grid_offset(home, EAST);
-    chassis.sonar = SONAR_OPEN;
+    const cell_pos_t beyond_east = grid_offset(east, EAST);
+    chassis.valid = true;
+    chassis.cm = 30;
+    chassis.sonar = SONAR_DISTANCE;
     assert(nav_set_origin(true, NORTH) && nav_explore());
-    for (int i = 0; i < 24 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
-    assert(chassis.moving && chassis.last_action == RIGHT && map_cell(north) == '?');
-    chassis.result = MOTION_DONE;
-    chassis.moving = false;
-    planner_step();
-    for (int i = 0; i < 24 && map_cell(east) == '?'; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
-    assert(map_cell(east) == '.' && map_cell(north) == '?' && !chassis.moving);
-    control_stop(SRC_WEB, false);
-
-    assert(nav_set_origin(false, NORTH) && nav_explore());
     for (int i = 0; i < 24 && map_cell(north) == '?'; ++i) sonar_step(SONAR_DISTANCE, 30, 0);
     assert(map_cell(north) == '#' && !chassis.moving);
     control_stop(SRC_WEB, false);
 
     assert(nav_roam_for_turn(130, 0));
-    for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
     assert(chassis.moving && chassis.last_action == RIGHT && map_cell(north) == '#');
     chassis.result = MOTION_DONE;
     chassis.moving = false;
     planner_step();
-    for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
     assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == robot_config.step_ms);
+    assert(map_cell(east) == '?' && map_cell(beyond_east) == '?');
 
     chassis.result = MOTION_DONE;
     chassis.moving = false;
     chassis.braking = true;
     planner_step();
+    assert(map_cell(east) == '.' && map_cell(beyond_east) == '?');
     for (int i = 0; i < 5; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
     chassis.braking = false;
     now += 240000;
@@ -646,13 +626,135 @@ static void mapped_exploration(void)
     assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(state, "pose")));
     assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "roam_pose_lost"));
     cJSON_Delete(state);
-    puts("PASS mapping continues after one blind bearing; mapped roam preserves obstacles and waits for fresh samples");
+    puts("PASS mapped roam moves through no echo, preserves obstacles and waits for fresh samples");
 }
 
 static bool web_cmd(const char *cmd, action_t action, int token, int64_t stamp)
 {
     return nav_web_command(cmd, action, 130, 240, -1, (cell_pos_t){GRID_CENTER, GRID_CENTER},
                            "起点", token, stamp);
+}
+
+static void assert_nav_message(const char *message)
+{
+    cJSON *state = nav_json(NULL);
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, message));
+    cJSON_Delete(state);
+}
+
+static void finish_test_move(void)
+{
+    chassis.result = MOTION_DONE;
+    chassis.moving = false;
+    planner_step();
+}
+
+static void open_explore_recheck_and_resume(void)
+{
+    const cell_pos_t home = {GRID_CENTER, GRID_CENTER};
+    const cell_pos_t north = grid_offset(home, NORTH);
+    const cell_pos_t farther = grid_offset(north, NORTH);
+    chassis.sonar = SONAR_OPEN;
+    assert(nav_set_origin(true, NORTH) && nav_explore());
+    // A single close echo among open returns must prevent the current step.
+    planner_step();
+    for (int i = 0; i < 4; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    sonar_step(SONAR_DISTANCE, 7, 0);
+    sonar_step(SONAR_OPEN, -1, 0);
+    sonar_step(SONAR_OPEN, -1, 0);
+    assert(!chassis.moving);
+    control_stop(SRC_WEB, false);
+
+    assert(nav_explore());
+    now += 134000000;
+    for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD && map_cell(north) == '?');
+    // The budget expires while the current ticket is active. Let it finish.
+    lease = 0;
+    now += 800000;
+    sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving);
+    finish_test_move();
+    assert(map_cell(north) == '.' && map_cell(farther) == '?');
+    for (int i = 0; i < 5; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert_nav_message("navigation_timeout");
+    assert(nav_explore()); // No new origin is required after a graceful stop.
+    control_stop(SRC_WEB, false);
+
+    assert(nav_set_origin(false, NORTH));
+    const int readings[] = {100, 30, -1, 100};
+    const char expected[] = {'.', '#', '#', '.'};
+    for (unsigned run = 0; run < sizeof(readings) / sizeof(readings[0]); ++run) {
+        assert(web_cmd("recheck_map", STOP, epoch(), now / 1000));
+        heading_t heading = NORTH;
+        for (int i = 0; i < 150; ++i) {
+            int cm = heading == NORTH ? readings[run] : 100;
+            sonar_step(cm > 0 ? SONAR_DISTANCE : SONAR_OPEN, cm, 0);
+            if (chassis.moving) {
+                assert(chassis.last_action == RIGHT || chassis.last_action == LEFT);
+                heading = (heading + (chassis.last_action == LEFT ? 3 : 1)) % 4;
+                finish_test_move();
+            }
+        }
+        assert_nav_message(readings[run] > 0 ? "map_rechecked" : "map_rechecked_partial");
+        assert(map_cell(north) == expected[run]);
+        assert(nav_set_origin(false, NORTH));
+        if (run == 2) {
+            assert(nav_roam_for_turn(130, 0));
+            for (int i = 0; i < 20; ++i) sonar_step(SONAR_DISTANCE, 4, 0);
+            assert_nav_message("roam_wait_clear");
+            for (int i = 0; i < 10; ++i) sonar_step(SONAR_OPEN, -1, 0);
+            assert(!chassis.moving && map_cell(north) == '#');
+            for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+            assert(chassis.moving && chassis.last_action == FORWARD && map_cell(north) == '.');
+            control_stop(SRC_WEB, false);
+            assert(nav_set_origin(false, NORTH));
+        }
+    }
+    puts("PASS open-space building, obstacle evidence, graceful budget, and door recheck");
+}
+
+static void roam_backtrack_and_auto_resume(void)
+{
+    const cell_pos_t home = {GRID_CENTER, GRID_CENTER};
+    const cell_pos_t north = grid_offset(home, NORTH);
+    int previous_speed = robot_config.nav_speed;
+    robot_config.nav_speed = 103;
+    chassis.sonar = SONAR_OPEN;
+    assert(nav_set_origin(true, NORTH) && nav_roam_for_turn(130, 0));
+    for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD);
+    finish_test_move();
+    assert(map_cell(north) == '.');
+    for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 4, 0);
+    assert(chassis.moving && chassis.last_action == BACK && chassis.duration_ms == robot_config.step_ms);
+    finish_test_move();
+    for (int i = 0; i < 160; ++i) {
+        sonar_step(SONAR_DISTANCE, 4, 0);
+        assert(!chassis.moving);
+    }
+    assert_nav_message("roam_wait_clear");
+    for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD);
+    control_stop(SRC_WEB, true);
+    for (int i = 0; i < 20; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(!chassis.moving && !chassis.armed && !nav_continuous_active());
+
+    assert(control_arm(SRC_WEB, 0));
+    assert(nav_roam_for_turn(130, 0)); // The interrupted mapped step invalidated the pose.
+    sonar_step(SONAR_DISTANCE, 4, 0);
+    assert(chassis.moving && chassis.last_action == BACK && chassis.duration_ms == ROAM_BACKOFF_MS);
+    finish_test_move();
+    for (int i = 0; i < 160; ++i) {
+        sonar_step(SONAR_DISTANCE, 4, 0);
+        assert(!chassis.moving);
+    }
+    assert_nav_message("roam_wait_clear");
+    sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD);
+    control_stop(SRC_WEB, false);
+    robot_config.nav_speed = previous_speed;
+    puts("PASS mapped and unmapped backoff, parked waiting, automatic resume and emergency cancellation");
 }
 
 static void web_command_order(void)
@@ -665,7 +767,7 @@ static void web_command_order(void)
     assert(web_cmd("arm", STOP, epoch(), stamp) && chassis.armed);
     previous = epoch();
     control_stop(SRC_WEB, false);
-    const char *commands[] = {"roam","explore","goto","goto_name","calibrate","move_forward"};
+    const char *commands[] = {"roam","explore","recheck_map","goto","goto_name","calibrate","move_forward"};
     for (unsigned i = 0; i < sizeof(commands)/sizeof(commands[0]); ++i) {
         assert(!web_cmd(commands[i], FORWARD, previous, stamp));
     }
@@ -762,6 +864,8 @@ int main(int argc, char **argv)
     restore_old_scan_flags();
     sustained_and_scans();
     mapped_exploration();
+    open_explore_recheck_and_resume();
+    roam_backtrack_and_auto_resume();
     web_command_order();
     provisioning_and_restart();
 }

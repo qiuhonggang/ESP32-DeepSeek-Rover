@@ -12,6 +12,11 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "rover_store.h"
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"
+#else
+#define EXT_RAM_BSS_ATTR
+#endif
 
 #define POINTS 6
 #define LABEL_BYTES 37
@@ -21,9 +26,10 @@
 #define SOUND_FORWARD_MS 480
 #define SOUND_LISTEN_US 235000
 #define ORIENT_TIMEOUT_US 4200000
+#define ROAM_RECHECK_US 5000000
 
-typedef enum { NAV_IDLE, NAV_EXPLORE, NAV_GOAL, NAV_APPROACH, NAV_FORWARD, NAV_ROAM } nav_mode_t;
-typedef enum { DECIDE, ORIENT, MEASURE } nav_phase_t;
+typedef enum { NAV_IDLE, NAV_EXPLORE, NAV_GOAL, NAV_RECHECK, NAV_APPROACH, NAV_FORWARD, NAV_ROAM } nav_mode_t;
+typedef enum { DECIDE, ORIENT, MEASURE, WAIT_CLEAR } nav_phase_t;
 
 static const cell_pos_t HOME = {GRID_CENTER, GRID_CENTER};
 typedef struct {
@@ -34,12 +40,13 @@ typedef struct {
 } rover_map_t;
 
 static rover_map_t saved_map;
+static EXT_RAM_BSS_ATTR grid_route_workspace_t route_workspace;
 static SemaphoreHandle_t save_lock;
 static bool map_task_ready;
 static atomic_bool continuous_active;
 static atomic_uint following_turn;
 static struct {
-    cell_pos_t pos, goal, next, target;
+    cell_pos_t pos, previous, goal, next, target;
     heading_t heading, desired;
     nav_mode_t mode;
     nav_phase_t phase;
@@ -54,18 +61,20 @@ static struct {
     int approach_speed;
     int roam_turns;
     action_t roam_turn;
-    bool roam_detour, roam_backed;
-    uint8_t roam_tried;
+    bool roam_detour, roam_backed, roam_waiting;
+    uint8_t roam_tried, recheck_pending;
+    int64_t roam_probe_at;
+    bool visited[GRID_COUNT];
     int readings[3], count;
     uint8_t skipped_scans[GRID_COUNT];
-    bool skipped_bearing;
+    bool incomplete_scan, has_previous;
     bool pose, scanning;
     int steps;
     int64_t settle, deadline, run_until;
     const char *message;
 } nav = {.message = "origin_required"};
 
-static const char *const MODE_NAMES[] = {"idle", "explore", "route", "approach", "forward", "roam"};
+static const char *const MODE_NAMES[] = {"idle", "explore", "route", "recheck", "approach", "forward", "roam"};
 
 static bool unmapped_motion(void)
 {
@@ -80,8 +89,13 @@ static void finish_mapped_motion(motion_status_t chassis)
         return;
     }
     if (nav.issued == FORWARD) {
+        nav.previous = nav.pos;
+        nav.has_previous = true;
         nav.pos = nav.next;
         grid_set(&saved_map.grid, nav.pos, CELL_FREE);
+    } else if (nav.issued == BACK) {
+        nav.pos = nav.next;
+        nav.has_previous = false;
     } else if (nav.issued == LEFT || nav.issued == RIGHT) {
         nav.heading = (nav.heading + (nav.issued == LEFT ? 3 : 1)) % 4;
     }
@@ -98,7 +112,7 @@ static void end(const char *message, bool disarm)
     atomic_store(&continuous_active, false);
     atomic_store(&following_turn, 0);
     nav.phase = DECIDE;
-    nav.message = unmapped || nav.pose ? message : "origin_required";
+    nav.message = message;
     motion_stop(disarm);
 }
 
@@ -133,6 +147,7 @@ bool nav_set_origin(bool clear, heading_t heading)
         nav.target = HOME;
         nav.heading = heading;
         nav.pose = true;
+        nav.has_previous = false;
         nav.message = "origin_set";
         grid_set(&saved_map.grid, HOME, CELL_FREE);
     }
@@ -158,10 +173,13 @@ static bool begin(nav_mode_t mode, cell_pos_t goal, uint32_t turn)
     nav.phase = DECIDE;
     nav.ticket = 0;
     nav.steps = 0;
-    nav.skipped_bearing = false;
+    nav.incomplete_scan = false;
+    nav.recheck_pending = 15;
+    memset(nav.visited, 0, sizeof(nav.visited));
+    nav.visited[nav.pos.y * GRID_SIDE + nav.pos.x] = true;
     memset(nav.skipped_scans, 0, sizeof(nav.skipped_scans));
     nav.run_until = esp_timer_get_time() + 135000000;
-    nav.message = mode == NAV_EXPLORE ? "exploring" : "planning";
+    nav.message = mode == NAV_EXPLORE ? "exploring" : mode == NAV_RECHECK ? "map_rechecking" : "planning";
     return true;
 }
 
@@ -265,9 +283,10 @@ static bool roam_locked(int speed, uint32_t turn)
         nav.ticket = 0;
         nav.approach_speed = speed;
         nav.roam_turns = 0;
-        nav.roam_detour = nav.roam_backed = false;
+        nav.roam_detour = nav.roam_backed = nav.roam_waiting = false;
         nav.roam_turn = RIGHT;
         nav.roam_tried = 0;
+        nav.roam_probe_at = 0;
         nav.measure_seq = chassis.measurement;
         nav.target = nav.pos;
         nav.settle = 0;
@@ -441,6 +460,7 @@ bool nav_web_command(const char *cmd, action_t action, int speed, int duration_m
         if (!strcmp(cmd, "arm")) ok = control_web_arm_locked();
         else if (!strcmp(cmd, "roam")) ok = roam_locked(robot_config.speed, 0);
         else if (!strcmp(cmd, "explore")) ok = begin(NAV_EXPLORE, HOME, 0);
+        else if (!strcmp(cmd, "recheck_map")) ok = begin(NAV_RECHECK, HOME, 0);
         else if (!strcmp(cmd, "goto")) ok = begin(NAV_GOAL, goal, 0);
         else if (!strcmp(cmd, "goto_name")) ok = go_name_locked(place, 0);
         else if (!strcmp(cmd, "calibrate")) ok = calibrate_locked(action);
@@ -469,18 +489,16 @@ static int scan_sample(int64_t now, motion_status_t status)
     nav.measure_seq = status.measurement;
     nav.readings[nav.count++] = status.valid ? status.cm : status.sonar == SONAR_OPEN ? SCAN_OPEN : SCAN_INVALID;
     if (nav.count < 3) return SCAN_WAITING;
-    int low = 10000, high = 0, sum = 0, count = 0, open = 0;
+    int low = 10000, count = 0, open = 0;
     for (int i = 0; i < 3; ++i) {
         int cm = nav.readings[i];
         if (cm == SCAN_OPEN) ++open;
         if (cm < 0) continue;
         if (cm < low) low = cm;
-        if (cm > high) high = cm;
-        sum += cm;
         ++count;
     }
-    if (count < 2) return open >= 2 ? SCAN_OPEN : SCAN_INVALID;
-    return count == 3 ? sum - low - high : low;
+    if (open == 3) return SCAN_OPEN;
+    return count >= 2 ? low : SCAN_INVALID;
 }
 
 static const char *sonar_stop_reason(sonar_state_t sonar, const char *fallback)
@@ -490,6 +508,14 @@ static const char *sonar_stop_reason(sonar_state_t sonar, const char *fallback)
     return fallback;
 }
 
+static void roam_wait(int64_t now)
+{
+    if (nav.phase != WAIT_CLEAR) nav.roam_probe_at = now + ROAM_RECHECK_US;
+    nav.phase = WAIT_CLEAR;
+    nav.roam_waiting = true;
+    nav.message = "roam_wait_clear";
+}
+
 static void orient(int64_t now, motion_status_t chassis, motion_source_t source)
 {
     if (nav.desired == nav.heading) {
@@ -497,7 +523,7 @@ static void orient(int64_t now, motion_status_t chassis, motion_source_t source)
         return;
     }
     int delta = (nav.desired + 4 - nav.heading) % 4;
-    action_t action = delta == 3 ? LEFT : RIGHT;
+    action_t action = delta == 3 || (delta == 2 && robot_config.turn_left_ms < robot_config.turn_right_ms) ? LEFT : RIGHT;
     int ms = action == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
     if (sonar_can_guard(chassis.sonar)) {
         nav.ticket = motion_submit(action, robot_config.nav_speed, ms, source, -1);
@@ -507,45 +533,81 @@ static void orient(int64_t now, motion_status_t chassis, motion_source_t source)
         nav.deadline = now + (int64_t)(ms + 750) * 1000;
         nav.message = source == SRC_ROAM ? "roam_turning" : "orienting";
     } else if (now > nav.deadline) {
-        end(sonar_stop_reason(chassis.sonar, "turn_blocked"), false);
+        if (source == SRC_ROAM && sonar_can_guard(chassis.sonar)) roam_wait(now);
+        else end(sonar_stop_reason(chassis.sonar, "turn_blocked"), false);
     }
+}
+
+static unsigned map_index(cell_pos_t cell)
+{
+    return cell.y * GRID_SIDE + cell.x;
 }
 
 static void skip_bearing(void)
 {
-    nav.skipped_scans[nav.pos.y * GRID_SIDE + nav.pos.x] |= (uint8_t)(1u << nav.heading);
-    nav.skipped_bearing = true;
+    nav.skipped_scans[map_index(nav.pos)] |= (uint8_t)(1u << nav.heading);
+    nav.incomplete_scan = true;
     nav.phase = DECIDE;
     nav.message = "replanning";
+}
+
+static bool straight_to_frontier(cell_pos_t next)
+{
+    if (grid_get(&saved_map.grid, next) != CELL_FREE || nav.visited[map_index(next)]) return false;
+    for (cell_pos_t cell = next; grid_get(&saved_map.grid, cell) == CELL_FREE; cell = grid_offset(cell, nav.heading)) {
+        if (grid_pending_scans(&saved_map.grid, cell, nav.skipped_scans[map_index(cell)])) return true;
+    }
+    return false;
 }
 
 static void choose_next(void)
 {
     nav.scanning = false;
-    int index = nav.pos.y * GRID_SIDE + nav.pos.x;
-    uint8_t pending = grid_pending_scans(&saved_map.grid, nav.pos, nav.skipped_scans[index]);
-    if (nav.mode == NAV_EXPLORE && pending) {
-        for (unsigned i = 0; i < 4; ++i) {
-            heading_t candidate = grid_heading_by_turn(nav.heading, i);
-            if (pending & (1u << candidate)) {
-                nav.desired = candidate;
-                nav.scanning = true;
-                break;
+    if (nav.mode == NAV_RECHECK) {
+        for (unsigned i = 0; i < GRID_HEADINGS; ++i) {
+            heading_t heading = grid_heading_by_turn(nav.heading, i);
+            if ((nav.recheck_pending & (1u << heading)) &&
+                grid_contains(grid_offset(nav.pos, heading))) {
+                nav.desired = heading;
+                nav.phase = ORIENT;
+                return;
             }
         }
+        end(nav.incomplete_scan ? "map_rechecked_partial" : "map_rechecked", false);
+        return;
+    }
+
+    uint8_t unavailable = nav.skipped_scans[map_index(nav.pos)];
+    uint8_t ahead = (uint8_t)(1u << nav.heading);
+    cell_pos_t forward = grid_offset(nav.pos, nav.heading);
+    if (nav.mode == NAV_EXPLORE && (grid_pending_scans(&saved_map.grid, nav.pos, unavailable) & ahead)) {
+        nav.scanning = true;
+        nav.desired = nav.heading;
         nav.target = nav.pos;
+    } else if (nav.mode == NAV_EXPLORE && !(unavailable & ahead) && straight_to_frontier(forward)) {
+        nav.next = nav.target = forward;
+        nav.desired = nav.heading;
     } else {
-        cell_pos_t *goal = nav.mode == NAV_GOAL ? &nav.goal : NULL;
-        if (!grid_next_step_with_skips(&saved_map.grid, nav.pos, goal, nav.heading, nav.skipped_scans,
-                                       &nav.next, &nav.target)) {
-            end(nav.skipped_bearing ? "scan_no_echo" : nav.mode == NAV_GOAL ? "no_route" : "exploration_done", false);
+        const cell_pos_t *goal = nav.mode == NAV_GOAL ? &nav.goal : NULL;
+        grid_route_t route;
+        grid_travel_time_t travel = {robot_config.step_ms, robot_config.turn_left_ms, robot_config.turn_right_ms};
+        if (!grid_find_route(&saved_map.grid, nav.pos, nav.heading, goal, nav.skipped_scans, travel,
+                             &route_workspace, &route)) {
+            end(nav.incomplete_scan ? "scan_inconclusive" : goal ? "no_route" : "exploration_done", false);
             return;
         }
+        nav.next = route.step;
+        nav.target = route.target;
         if (grid_equal(nav.pos, nav.next)) {
-            end("arrived", false);
-            return;
+            if (goal) {
+                end("arrived", false);
+                return;
+            }
+            nav.scanning = true;
+            nav.desired = route.scan_heading;
+        } else {
+            nav.desired = grid_bearing(nav.pos, nav.next);
         }
-        nav.desired = grid_bearing(nav.pos, nav.next);
     }
     nav.phase = ORIENT;
     nav.message = "orienting";
@@ -656,11 +718,11 @@ static void continuous_tick(motion_status_t chassis)
     }
 }
 
-static void mapped_roam_choose_heading(int64_t now, sonar_state_t sonar)
+static bool mapped_roam_choose_heading(int64_t now)
 {
     nav.roam_tried |= (uint8_t)(1u << nav.heading);
     cell_t best = CELL_BLOCKED;
-    for (unsigned i = 1; i < 4; ++i) {
+    for (unsigned i = 1; i < GRID_HEADINGS; ++i) {
         heading_t candidate = grid_heading_by_turn(nav.heading, i);
         if (nav.roam_tried & (1u << candidate)) continue;
         cell_t cell = grid_get(&saved_map.grid, grid_offset(nav.pos, candidate));
@@ -669,20 +731,47 @@ static void mapped_roam_choose_heading(int64_t now, sonar_state_t sonar)
         best = cell;
         if (best == CELL_FREE) break;
     }
-    if (best == CELL_BLOCKED) {
-        end(sonar_stop_reason(sonar, "roam_no_route"), false);
-        return;
-    }
+    if (best == CELL_BLOCKED) return false;
     nav.target = grid_offset(nav.pos, nav.desired);
     nav.phase = ORIENT;
     nav.deadline = now + ORIENT_TIMEOUT_US;
     nav.message = "replanning";
+    return true;
+}
+
+static bool start_grid_step(action_t action, motion_source_t source, cell_pos_t next, int64_t now,
+                            const char *message)
+{
+    int ms = robot_config.step_ms;
+    nav.ticket = motion_submit(action, robot_config.nav_speed, ms, source, -1);
+    if (!nav.ticket) return false;
+    nav.issued = action;
+    nav.next = next;
+    nav.deadline = now + (int64_t)(ms + 750) * 1000;
+    nav.message = message;
+    return true;
+}
+
+static bool mapped_roam_backtrack(int64_t now)
+{
+    // Reverse only over the immediately preceding calibrated forward step.
+    if (nav.roam_backed || !nav.has_previous || robot_config.nav_speed > DRIVE_REVERSE_MAX) return false;
+    cell_pos_t rear = grid_offset(nav.pos, (nav.heading + 2) % GRID_HEADINGS);
+    if (!grid_equal(rear, nav.previous) || grid_get(&saved_map.grid, rear) != CELL_FREE) return false;
+    if (!start_grid_step(BACK, SRC_ROAM_BACKTRACK, rear, now, "roam_backing")) return false;
+    nav.roam_backed = true;
+    nav.target = rear;
+    return true;
 }
 
 static void mapped_roam_tick(int64_t now, motion_status_t chassis)
 {
     if (!chassis.armed) {
         end("locked", false);
+        return;
+    }
+    if (!sonar_can_guard(chassis.sonar)) {
+        end(sonar_stop_reason(chassis.sonar, "sonar_fault"), false);
         return;
     }
     if (nav.ticket) {
@@ -696,7 +785,8 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
         }
         finish_mapped_motion(chassis);
         nav.ticket = 0;
-        if (nav.issued == FORWARD) {
+        if (nav.issued == FORWARD || nav.issued == BACK) {
+            if (nav.issued == FORWARD) nav.roam_backed = nav.roam_waiting = false;
             nav.roam_tried = 0;
             nav.target = nav.pos;
             nav.desired = nav.heading;
@@ -708,6 +798,26 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
         return;
     }
     if (now < nav.settle || chassis.braking || chassis.moving) return;
+
+    cell_pos_t next = grid_offset(nav.pos, nav.heading);
+    bool candidate = grid_get(&saved_map.grid, next) != CELL_BLOCKED;
+    int clearance = sonar_roam_clearance(robot_config.stop_cm);
+    if (clearance < robot_config.stop_cm + 6) clearance = robot_config.stop_cm + 6;
+    int required_cm = robot_config.cell_cm + clearance;
+    bool recheck_blocked = nav.roam_waiting && grid_contains(next);
+    if (nav.phase == WAIT_CLEAR) {
+        bool open = candidate && chassis.sonar == SONAR_OPEN;
+        bool measured_clear = (candidate || recheck_blocked) && chassis.valid && chassis.cm >= required_cm;
+        if (chassis.measurement != nav.measure_seq && (open || measured_clear)) {
+            start_measure(now, chassis.measurement);
+        } else if (now >= nav.roam_probe_at && sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
+            if (!mapped_roam_choose_heading(now)) {
+                nav.roam_tried = 0;
+                if (!mapped_roam_choose_heading(now)) nav.roam_probe_at = now + ROAM_RECHECK_US;
+            }
+        }
+        return;
+    }
     if (nav.phase == ORIENT) {
         orient(now, chassis, SRC_ROAM);
         return;
@@ -715,32 +825,24 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
 
     int cm = scan_sample(now, chassis);
     if (cm == SCAN_WAITING && now < nav.deadline) return;
-    int clearance = sonar_roam_clearance(robot_config.stop_cm);
-    cell_pos_t next = grid_offset(nav.pos, nav.heading);
-    if (cm > 0 && chassis.valid) {
-        if (chassis.cm < cm) cm = chassis.cm;
-        grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, robot_config.stop_cm + 6, true);
-        grid_mark_scanned(&saved_map.grid, nav.pos, nav.heading);
-        if (cm >= robot_config.cell_cm + clearance && grid_get(&saved_map.grid, next) == CELL_FREE) {
-            int ms = robot_config.step_ms;
-            nav.ticket = motion_submit(FORWARD, robot_config.nav_speed, ms, SRC_ROAM, -1);
-            if (nav.ticket) {
-                nav.issued = FORWARD;
-                nav.target = nav.next = next;
-                nav.deadline = now + (int64_t)(ms + 750) * 1000;
-                nav.message = "roam_moving";
-            } else {
-                start_measure(now, chassis.measurement);
-            }
-            return;
+    if (cm > 0 && chassis.valid && chassis.cm < cm) cm = chassis.cm;
+    bool open = cm == SCAN_OPEN && chassis.sonar == SONAR_OPEN;
+    if ((candidate && open) || ((candidate || recheck_blocked) && cm >= required_cm)) {
+        if (cm > 0) {
+            // Only a real distance can reopen an adjacent obstacle while waiting.
+            if (!candidate) grid_set(&saved_map.grid, next, CELL_FREE);
+            grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, robot_config.stop_cm + 6, true);
+            grid_mark_scanned(&saved_map.grid, nav.pos, nav.heading);
         }
-    }
-    if (!sonar_can_guard(chassis.sonar) || !sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
-        // A blind reverse would invalidate the current map pose.
-        end(sonar_stop_reason(chassis.sonar, "roam_wait_clear"), false);
+        if (start_grid_step(FORWARD, SRC_ROAM, next, now, "roam_moving")) nav.target = next;
+        else start_measure(now, chassis.measurement);
         return;
     }
-    mapped_roam_choose_heading(now, chassis.sonar);
+    if (!sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
+        if (!mapped_roam_backtrack(now)) roam_wait(now);
+    } else if (nav.roam_waiting || !mapped_roam_choose_heading(now)) {
+        roam_wait(now);
+    }
 }
 
 static void roam_tick(int64_t now, motion_status_t chassis)
@@ -751,7 +853,7 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         return;
     }
     if (!sonar_can_guard(chassis.sonar)) {
-        end("approach_no_echo", false);
+        end(sonar_stop_reason(chassis.sonar, "sonar_fault"), false);
         return;
     }
     if (nav.ticket) {
@@ -780,6 +882,16 @@ static void roam_tick(int64_t now, motion_status_t chassis)
     if (now < nav.settle || chassis.braking) return;
     if (nav.settle && (chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
                        chassis.sample_age_ms > (now - nav.settle) / 1000)) return;
+    if (nav.phase == WAIT_CLEAR) {
+        if (!drive_front_blocked(chassis.sonar, chassis.cm, clearance)) {
+            nav.roam_detour = false;
+        } else if (now >= nav.roam_probe_at && sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
+            nav.roam_turns = 3; // Probe one more direction before waiting again.
+        } else {
+            return;
+        }
+        nav.phase = DECIDE;
+    }
     bool straight = (!nav.roam_detour || nav.roam_turns >= 4) &&
                     !drive_front_blocked(chassis.sonar, chassis.cm, clearance);
     int speed = nav.approach_speed, duration = 0;
@@ -795,7 +907,7 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         nav.message = "roam_backing";
     } else {
         if (nav.roam_turns >= 4 || !sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
-            nav.message = "roam_wait_clear";
+            roam_wait(now);
             return;
         }
         nav.issued = nav.roam_turn;
@@ -835,12 +947,8 @@ static void planner_tick(int64_t now)
         voice_drive_tick(now, chassis);
         return;
     }
-    if (now > nav.run_until) {
-        end("navigation_timeout", false);
-        return;
-    }
-    if (!chassis.armed || nav.steps >= 32) {
-        end(chassis.armed ? "step_limit" : "locked", false);
+    if (!chassis.armed || !sonar_can_guard(chassis.sonar)) {
+        end(chassis.armed ? sonar_stop_reason(chassis.sonar, "sonar_fault") : "locked", false);
         return;
     }
     if (nav.ticket) {
@@ -856,12 +964,17 @@ static void planner_tick(int64_t now)
         nav.ticket = 0;
         if (nav.issued == FORWARD) {
             ++nav.steps;
+            nav.visited[map_index(nav.pos)] = true;
             nav.phase = DECIDE;
         }
         nav.settle = now + 150000;
         return;
     }
     if (now < nav.settle || chassis.braking || chassis.moving) return;
+    if (now > nav.run_until || nav.steps >= 32) {
+        end(nav.steps >= 32 ? "step_limit" : "navigation_timeout", false);
+        return;
+    }
     if (nav.phase == DECIDE) {
         choose_next();
         if (nav.mode != NAV_IDLE) nav.deadline = now + ORIENT_TIMEOUT_US;
@@ -874,36 +987,36 @@ static void planner_tick(int64_t now)
 
     int cm = scan_sample(now, chassis);
     if (cm == SCAN_WAITING && now < nav.deadline) return;
-    if (cm <= 0 || (!nav.scanning && !chassis.valid)) {
-        // A failed bearing is neither free nor occupied. Exclude it from this
-        // run's scans and routes so that planning can try another direction.
+    int clearance = robot_config.stop_cm + 6;
+    if (cm > 0) {
+        if (chassis.valid && chassis.cm < cm) cm = chassis.cm;
+        grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, clearance, false);
+        grid_mark_scanned(&saved_map.grid, nav.pos, nav.heading);
+    }
+    if (nav.mode == NAV_RECHECK) {
+        nav.recheck_pending &= (uint8_t)~(1u << nav.heading);
+        if (cm <= 0) nav.incomplete_scan = true;
+        nav.phase = DECIDE;
+        nav.message = "map_rechecking";
+        return;
+    }
+
+    bool open = cm == SCAN_OPEN && chassis.sonar == SONAR_OPEN;
+    if (cm <= 0 && !open) {
         skip_bearing();
         return;
     }
-    int clearance = robot_config.stop_cm + 6;
-    if (chassis.valid && chassis.cm < cm) cm = chassis.cm;
-    grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, clearance, false);
-    if (nav.scanning) {
-        grid_mark_scanned(&saved_map.grid, nav.pos, nav.heading);
+    cell_pos_t next = nav.scanning ? grid_offset(nav.pos, nav.heading) : nav.next;
+    if (grid_get(&saved_map.grid, next) == CELL_BLOCKED || (!open && cm < robot_config.cell_cm + clearance)) {
         nav.phase = DECIDE;
-        return;
-    }
-    if (cm < robot_config.cell_cm + clearance || chassis.blocked) {
-        grid_set(&saved_map.grid, nav.next, CELL_BLOCKED);
-        nav.phase = DECIDE; // Plan again with the updated grid, still at the same cell.
         nav.message = "replanning";
         return;
     }
-    int ms = robot_config.step_ms;
-    nav.ticket = motion_submit(FORWARD, robot_config.nav_speed, ms, SRC_NAV, -1);
-    if (nav.ticket) {
-        nav.issued = FORWARD;
-        nav.deadline = now + (int64_t)(ms + 750) * 1000;
-        nav.message = "moving";
-    } else if (!motion_status().valid) {
-        skip_bearing();
-    } else {
-        end("motion_refused", false);
+    if (!start_grid_step(FORWARD, SRC_NAV, next, now, "moving")) {
+        motion_status_t current = motion_status();
+        if (!sonar_can_guard(current.sonar)) end(sonar_stop_reason(current.sonar, "sonar_fault"), false);
+        else if (current.valid && current.cm < robot_config.cell_cm + clearance) start_measure(now, current.measurement);
+        else end("motion_refused", false);
     }
 }
 

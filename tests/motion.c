@@ -22,6 +22,7 @@ static const struct drive_case {
     {SRC_REMOTE, {255, 255}, {180, 180}},
 };
 static const struct drive_case *drive_case;
+static bool grid_forward_case;
 static bool sampling_sonar, echo_level;
 static unsigned sonar_round, triggers;
 static int64_t sonar_start;
@@ -131,6 +132,20 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
     }
     assert(clear == pdTRUE && ticks == pdMS_TO_TICKS(10));
     motion_status_t s = motion_status();
+    if (grid_forward_case) {
+        if (tick == 9) {
+            assert(s.result == MOTION_ABORTED && s.armed && !s.moving && !strcmp(s.stop_reason, "obstacle"));
+            check_pwm(0);
+            longjmp(finished, 1);
+        }
+        assert(s.moving && s.ticket == ticket);
+        check_pwm(103);
+        if (tick == 0) record_sonar_locked(0, SONAR_OPEN, now);
+        if (tick == 8) record_sonar_locked(8 * 58, SONAR_DISTANCE, now);
+        ++tick;
+        now += 10000;
+        return 0;
+    }
     if (drive_case) {
         if (tick == 0) {
             int pwm[4];
@@ -219,16 +234,38 @@ int main(void)
     assert(motion_submit(BACK, 110, 100, SRC_WEB, -1));
     motion_stop(false);
     record_sonar_locked(0, SONAR_OPEN, now);
-    assert(!motion_submit(FORWARD, 130, 200, SRC_NAV, -1));
-    assert(!motion_submit(FORWARD, 130, 200, SRC_ROAM, -1));
+    const motion_source_t timed_forward[] = {SRC_WEB, SRC_VOICE, SRC_NAV, SRC_ROAM, SRC_APPROACH};
+    for (size_t i = 0; i < sizeof(timed_forward) / sizeof(timed_forward[0]); ++i) {
+        assert(motion_submit(FORWARD, 130, 200, timed_forward[i], -1));
+        motion_stop(false);
+    }
     assert(motion_submit(FORWARD, 130, 0, SRC_ROAM, -1));
     motion_stop(false);
+    assert(motion_submit(BACK, 103, 690, SRC_ROAM_BACKTRACK, -1));
+    assert(motion_status().duration_ms == 690);
+    motion_stop(false);
+    record_sonar_locked(0, SONAR_STALE, now);
+    assert(!motion_submit(FORWARD, 130, 200, SRC_NAV, -1));
+    assert(!motion_submit(BACK, 103, 690, SRC_ROAM_BACKTRACK, -1));
+    record_sonar_locked(0, SONAR_OPEN, now);
     ticket = motion_submit(FORWARD, 130, 0, SRC_CONTINUOUS, -1);
     assert(ticket);
     if (!setjmp(finished))
         motor_task(NULL);
     puts("PASS 2 s uninterrupted four-wheel PWM without planner/ASR, hard fault, stale echo, obstacle and "
          "remote lease");
+    grid_forward_case = true;
+    const motion_source_t grid_modes[] = {SRC_NAV, SRC_ROAM};
+    for (size_t i = 0; i < sizeof(grid_modes) / sizeof(grid_modes[0]); ++i) {
+        tick = 0;
+        now += DRIVE_BRAKE_US + 10000;
+        record_sonar_locked(100 * 58, SONAR_DISTANCE, now);
+        ticket = motion_submit(FORWARD, 103, 690, grid_modes[i], -1);
+        assert(ticket);
+        if (!setjmp(finished)) motor_task(NULL);
+    }
+    grid_forward_case = false;
+    puts("PASS mapped forward stays powered through no echo and aborts for a near obstacle");
     assert(robot_config.speed == 180);
     for (size_t i = 0; i < sizeof(drive_cases) / sizeof(drive_cases[0]); ++i) {
         drive_case = &drive_cases[i];

@@ -115,6 +115,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
       </div>
       <div class="row">
         <button data-command="explore">开始扫描建图</button>
+        <button data-command="recheck_map">复查附近</button>
         <button data-command="home">返回起点</button>
         <button data-command="save_map">保存地图</button>
       </div>
@@ -358,16 +359,17 @@ try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
 const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐',stopped:'已停车',exploring:'正在探索',planning:'正在规划',
   orienting:'正在转向',measuring:'正在测距',moving:'正在行驶',replanning:'正在重新规划路线',no_route:'暂无可通行路线',
-  exploration_done:'可到达区域扫描结束',arrived:'已到达估计目标格',step_limit:'达到本轮步数上限',
-  locked:'电机已锁定',motion_timeout:'动作超时',motion_aborted:'动作中断',turn_blocked:'转向被拦截',
-  motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限',
-  scan_no_echo:'部分方向未取得有效测距，本轮暂无可继续路线', sonar_fault:'测距故障，已停车', sonar_stale:'测距采样过期，已停车',
+  exploration_done:'可到达区域扫描结束',arrived:'已到达估计目标格',step_limit:'达到本轮步数上限，可从这里继续',
+  locked:'电机已锁定',motion_timeout:'动作超时，地图位置需重新对齐',motion_aborted:'动作中断，地图位置需重新对齐',turn_blocked:'转向被拦截',
+  motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限，可从这里继续',
+  scan_inconclusive:'部分方向测距未稳定，暂无路线',sonar_fault:'测距故障，已停车',sonar_stale:'测距采样过期，已停车',
+  map_rechecking:'正在复查当前位置周围',map_rechecked:'附近复查完成',map_rechecked_partial:'附近已复查，无有效距离的方向保留原样',
   approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向靠近',
   forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距异常或采样过期，已停',
   approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
   approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
-  roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_backing:'前方太近，短距后退腾出转向空间',roam_measuring:'正在重新测距',
-  roam_wait_clear:'前方太近或没有通道，等待空间',roam_no_route:'附近没有可确认的路线，已停车',
+  roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_backing:'前方太近，正在后退腾出转向空间',roam_measuring:'正在重新测距',
+  roam_wait_clear:'已停车检测，通道恢复后继续探索',
   roam_pose_lost:'行驶中断，地图位置需重新对齐',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
   drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
@@ -502,9 +504,9 @@ function updateRemoteClock(epoch, header, receivedAt) {
   samples.push({at:receivedAt, offset:stamp - receivedAt});
   remoteClock = {epoch, samples, at:receivedAt, offset:Math.max(...samples.map(sample => sample.offset))};
 }
-async function request(path, body, {keepalive = false, timeoutMs = 5000, signal} = {}) {
+async function request(path, body, {keepalive = false, timeoutMs = 5000, signal, consoleKey = key} = {}) {
   const sequence = path.split('?')[0] === '/api/status' && path !== '/api/status?view=resources' ? ++statusSequence : 0;
-  const requestKey = key;
+  const requestKey = consoleKey;
   const timeout = new AbortController();
   const cancel = () => timeout.abort();
   if (signal?.aborted) cancel();
@@ -580,7 +582,7 @@ function renderSonar(s, scope) {
     show('drive_limit', s.stop_cm + ' cm');
     byId('clearance').hidden = !s.valid;
     if (s.valid) byId('clearance').value = Math.min(200, s.cm);
-    show('drive_gate', s.sonar_state === 'open' ? '量程内未检测到障碍，允许前进' : gate || '等待测距');
+    show('drive_gate', s.sonar_state === 'open' ? '无回波 · 允许前进' : gate || '等待测距');
     return;
   }
   show('sonar', reading);
@@ -651,7 +653,6 @@ function renderMotor(s, scope) {
     if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward])', true);
   } else if (scope === 'map') {
     buttons('[data-cal]', !available || s.blocked);
-    if (!s.valid) buttons('[data-cal=move_forward]', true);
   }
 }
 function updateWheelButtons() {
@@ -804,8 +805,10 @@ function renderMap(s) {
     });
     byId('places').replaceChildren(...buttons);
   }
-  document.querySelectorAll('[data-command=explore],[data-command=home],[data-command=goto_name],#route')
+  document.querySelectorAll('[data-command=explore],[data-command=recheck_map],[data-command=home],[data-command=goto_name],#route')
     .forEach(b => b.disabled = !s.armed || !s.nav.pose || s.nav.mode !== 'idle');
+  document.querySelector('[data-command=explore]').textContent =
+    s.nav.pose && ['step_limit', 'navigation_timeout'].includes(s.nav.message) ? '继续建图' : '开始扫描建图';
   byId('mark').disabled = !s.nav.pose || s.nav.mode !== 'idle' || s.moving;
 }
 function statusScope() {
@@ -930,7 +933,7 @@ async function unlock() {
   } catch (error) { notice(error.message, true); }
 }
 const motionButtons = '[data-drive],[data-cal],[data-remote],[data-command=roam],[data-command=arm],' +
-  '[data-command=wheel_test],[data-command=gamepad_pair],[data-command=explore],[data-command=home],[data-command=goto_name],#route,#mark';
+  '[data-command=wheel_test],[data-command=gamepad_pair],[data-command=explore],[data-command=recheck_map],[data-command=home],[data-command=goto_name],#route,#mark';
 function showView(name) {
   buttons(motionButtons, true);
   byId('test_direction').dataset.motorAvailable = 'false';
@@ -1012,7 +1015,7 @@ for (const id of ['password_form','recover_form']) {
     button.disabled = true;
     try {
       const password = new_password.value;
-      await request('/api/password', {current_password:current_password?.value || '', new_password:password});
+      await request('/api/password', {new_password:password}, {consoleKey:current_password?.value ?? ''});
       key = password;
       passwords.reset();
       try { sessionStorage.setItem('rover-key', key); } catch {}
@@ -1049,7 +1052,7 @@ async function control(data, message = '已发送。') {
   notice('正在发送…');
   activeUntil = performance.now() + 3000;
   try {
-    if (['arm','roam','explore','goto','goto_name','calibrate','wheel_test',...Object.keys(actions)].includes(data.cmd)) {
+    if (['arm','roam','explore','recheck_map','goto','goto_name','calibrate','wheel_test',...Object.keys(actions)].includes(data.cmd)) {
       Object.assign(data, commandStamp(remoteEpoch));
     }
     await request('/api/control', data);

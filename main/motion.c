@@ -43,13 +43,11 @@ static sonar_state_t current_sonar(int64_t now)
     return now - last_measurement >= MAX_SAMPLE_AGE_US ? SONAR_STALE : status.sonar;
 }
 
-static bool shift_allowed(action_t action, motion_source_t source, bool timed, int64_t now)
+static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
 {
-    if (action == BACK) return true;
     sonar_state_t sonar = current_sonar(now);
+    if (action == BACK) return (source != SRC_ROAM && source != SRC_ROAM_BACKTRACK) || sonar_can_guard(sonar);
     if (!sonar_can_guard(sonar)) return false;
-    if (action == FORWARD && (source == SRC_NAV || (source == SRC_ROAM && timed)) &&
-        sonar != SONAR_DISTANCE) return false;
     int minimum = robot_config.stop_cm;
     if (source == SRC_ROAM) {
         if (action != FORWARD) return sonar_roam_can_turn(sonar, status.cm);
@@ -126,7 +124,7 @@ static bool arm_allowed_locked(int64_t now, bool startup)
 {
     return initialized && !status.output_fault && !status.moving &&
            status.result != MOTION_RUNNING && now >= brake_until &&
-           (!startup || current_sonar(now) == SONAR_HELD || shift_allowed(FORWARD, SRC_WEB, false, now));
+           (!startup || current_sonar(now) == SONAR_HELD || shift_allowed(FORWARD, SRC_WEB, now));
 }
 
 bool motion_arm(bool startup)
@@ -159,8 +157,12 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
         }
     }
     if (source == SRC_CONTINUOUS && action != FORWARD) return 0;
+    if (source == SRC_ROAM_BACKTRACK) {
+        if (action != BACK || duration_ms < 80 || duration_ms > 1800) return 0;
+        maximum = 1800;
+    }
     if (wheel >= 0) maximum = 240;
-    if (action == BACK && maximum > 250) maximum = 250;
+    if (action == BACK && source != SRC_ROAM_BACKTRACK && maximum > 250) maximum = 250;
     if (speed < 65) speed = 65;
     if (speed > robot_config.speed) speed = robot_config.speed;
     if (action == BACK && speed > DRIVE_REVERSE_MAX) speed = DRIVE_REVERSE_MAX;
@@ -181,7 +183,7 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     bool waiting_for_brake = (source == SRC_VOICE || source == SRC_CONTINUOUS) &&
                              command.action == STOP && now < brake_until;
     if (status.armed && status.result != MOTION_RUNNING &&
-        (stopped || waiting_for_brake) && shift_allowed(action, source, !leased, now)) {
+        (stopped || waiting_for_brake) && shift_allowed(action, source, now)) {
         command.action = action;
         command.source = source;
         command.speed = speed;
@@ -431,7 +433,7 @@ static void motor_task(void *unused)
         int64_t now = esp_timer_get_time();
         if (command.action != STOP) {
             bool clear = command.driving ? drive_allowed_locked(command.target, now) :
-                                           shift_allowed(command.action, command.source, !command.lease_ms, now);
+                                           shift_allowed(command.action, command.source, now);
             if (!status.armed || !clear) {
                 sonar_state_t sonar = current_sonar(now);
                 const char *reason = !status.armed ? "lock" : sonar == SONAR_DISTANCE ? "obstacle" : "echo";

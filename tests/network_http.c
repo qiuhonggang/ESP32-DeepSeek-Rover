@@ -96,6 +96,12 @@ static void *request_malloc(size_t n)
     return p;
 }
 static void request_free(void *p) { if (p) { assert(live_allocations); --live_allocations; } free(p); }
+static unsigned parse_calls;
+static cJSON *parse_http_json(const char *body, const char **end, cJSON_bool require_null)
+{
+    ++parse_calls;
+    return cJSON_ParseWithOpts(body, end, require_null);
+}
 
 #undef ESP_LOGE
 #define ESP_LOGE(...) ((void)0)
@@ -105,16 +111,53 @@ static void request_free(void *p) { if (p) { assert(live_allocations); --live_al
 #define getpeername mock_peer
 #define malloc request_malloc
 #define free request_free
+#define cJSON_ParseWithOpts parse_http_json
 #include "http_handlers.inc"
+#undef cJSON_ParseWithOpts
 #undef free
 #undef malloc
 
-static httpd_req_t post(const char *body)
+static httpd_req_t post(const char *key, const char *body)
 {
-    httpd_req_t r = {.body = body, .content_len = strlen(body)};
+    unsigned allocated = live_allocations;
+    httpd_req_t r = {.body = body, .key = key, .content_len = strlen(body)};
     post_password(&r);
-    assert(!live_allocations);
+    assert(live_allocations == allocated);
     return r;
+}
+
+static void check_json_depth(void)
+{
+    cJSON *body = cJSON_CreateObject();
+    assert(cJSON_AddStringToObject(body, "new_password", "reset-success"));
+    cJSON *inner = body;
+    for (int depth = 2; depth <= 16; ++depth) {
+        inner = cJSON_AddObjectToObject(inner, "metadata");
+        assert(inner);
+    }
+    assert(cJSON_AddStringToObject(inner, "text", "Literal delimiters: [[[[[[[[[[[[[[[[[} ], quote: \", slash: \\"));
+
+    char *encoded = cJSON_PrintUnformatted(body);
+    assert(encoded);
+    unsigned before = parse_calls;
+    assert(post("reset-success", encoded).status == 200 && parse_calls == before + 1);
+    cJSON_free(encoded);
+
+    assert(cJSON_AddArrayToObject(inner, "extra"));
+    encoded = cJSON_PrintUnformatted(body);
+    assert(encoded);
+    before = parse_calls;
+    httpd_req_t r = {.body = encoded, .content_len = strlen(encoded), .key = "reset-success"};
+    post_config(&r);
+    assert(r.status == 400 && parse_calls == before);
+    assert(post("reset-success", encoded).status == 400 && parse_calls == before);
+    manual = on_ap = associated = true;
+    assert(post(NULL, encoded).status == 400 && parse_calls == before);
+    manual = on_ap = associated = false;
+    cJSON_free(encoded);
+    cJSON_Delete(body);
+    assert(!live_allocations);
+    puts("PASS HTTP bounds JSON depth before parsing, including on authorized hotspot recovery");
 }
 
 int main(void)
@@ -127,9 +170,13 @@ int main(void)
     httpd_req_t r = {0};
     get_config(&r);
     assert(r.status == 401);
-    assert(post("{\"new_password\":\"12345678\"}").status == 401);
-    assert(post("{\"current_password\":\"123456\",\"new_password\":\"short\"}").status == 400);
-    assert(post("{\"current_password\":\"123456\",\"new_password\":\"next-code\"}").status == 200);
+    unsigned before = parse_calls;
+    r = post(NULL, "{\"current_password\":\"123456\",\"new_password\":\"next-code\"}");
+    assert(r.status == 401 && !r.received && parse_calls == before);
+    r = post("wrong-key", "{\"new_password\":\"next-code\"}");
+    assert(r.status == 401 && !r.received && parse_calls == before);
+    assert(post("123456", "{\"new_password\":\"short\"}").status == 400);
+    assert(post("123456", "{\"new_password\":\"next-code\"}").status == 200);
     assert(!strcmp(stores[0].value.console_key, "next-code") &&
            !strcmp(stores[0].value.ap_password, "dedicated-ap-key"));
     r.key = "123456"; get_config(&r); assert(r.status == 401);
@@ -138,13 +185,15 @@ int main(void)
         manual = mask & 1; on_ap = mask & 2; associated = mask & 4;
         get_password_status(&r);
         assert(r.status == 200 && (!strcmp(r.response, "{\"can_reset_password\":true}") == (mask == 7)));
-        r = post("{\"new_password\":\"reset-success\"}");
+        r = post(NULL, "{\"new_password\":\"reset-success\"}");
         assert(r.status == (mask == 7 ? 200 : 401));
+        assert(r.received == (mask == 7 ? r.content_len : 0));
     }
     assert(!strcmp(robot_config.console_key, "reset-success"));
     manual = false; restarting = true;
-    assert(post("{\"current_password\":\"reset-success\",\"new_password\":\"blocked\"}").status == 500);
+    assert(post("reset-success", "{\"new_password\":\"blocked\"}").status == 500);
     restarting = false;
+    check_json_depth();
     r.key = "reset-success";
     attempt = 0; get_config(&r); assert(r.status == 200 && !live_allocations);
     unsigned config_allocs = attempt;
@@ -154,12 +203,12 @@ int main(void)
         assert(r.status == 500 && !strcmp(r.response, "no_memory") && !live_allocations);
     }
     attempt = 0; fail_at = 0;
-    const char *body = "{\"current_password\":\"reset-success\",\"new_password\":\"reset-success\"}";
-    assert(post(body).status == 200);
+    const char *body = "{\"new_password\":\"reset-success\"}";
+    assert(post("reset-success", body).status == 200);
     unsigned post_allocs = attempt;
     for (unsigned i = 1; i <= post_allocs; ++i) {
         attempt = 0; fail_at = i;
-        r = post(body);
+        r = post("reset-success", body);
         assert(r.status == 500 && !strcmp(r.response, "no_memory"));
     }
     fail_at = 0;

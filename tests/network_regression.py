@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory(prefix="rover-network-") as tmp:
         (root / header).write_text('#include "control_sdk.h"\n')
     network = (repo / "main/network.c").read_text()
     handlers = ["on_allocation_failure", "begin_http_request", "out_of_memory", "save_config",
-                "authorize", "send_json", "read_json", "get_text", "socket_ipv4",
+                "authorize", "send_json", "json_structure_allowed", "read_json", "get_text", "socket_ipv4",
                 "physical_password_reset", "get_password_status", "post_password", "get_config",
                 "get_int", "get_bool", "read_field", "apply_wifi_profiles", "apply_config", "post_config"]
     # Compile the actual driver-neutral HTTP handler bodies against host transports.
@@ -46,6 +46,8 @@ with tempfile.TemporaryDirectory(prefix="rover-network-") as tmp:
     (root / "cloud_status.inc").write_text(cloud[cloud.index("static void add_memory_status_locked("):
                                                  cloud.index("static void release_payload(")])
     cjson = repo / "managed_components/espressif__cjson/cJSON"
+    defaults = (repo / "sdkconfig.defaults").read_text()
+    limit = re.search(r"^CONFIG_CJSON_NESTING_LIMIT=(\d+)$", defaults, re.M).group(1)
     for name, sources in [
         ("ntp-1", ["-DCONFIG_LWIP_SNTP_MAX_SERVERS=1", "tests/network_time_sync.c", cjson / "cJSON.c"]),
         ("ntp-2", ["-DCONFIG_LWIP_SNTP_MAX_SERVERS=2", "tests/network_time_sync.c", cjson / "cJSON.c"]),
@@ -56,7 +58,8 @@ with tempfile.TemporaryDirectory(prefix="rover-network-") as tmp:
     ]:
         program = root / name
         subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra",
-                        "-Werror", "-Wno-deprecated-declarations", *shlex.split(os.environ.get("CFLAGS", "")), "-I", root,
+                        "-Werror", "-Wno-deprecated-declarations", *shlex.split(os.environ.get("CFLAGS", "")),
+                        f"-DCJSON_NESTING_LIMIT={limit}", "-I", root,
                         "-I", "tests", "-I", "main", "-I", cjson, *sources, "-lm", "-o", program], cwd=repo, check=True)
         subprocess.run([program], check=True)
         if name == "status" and "--browser" in sys.argv[1:]:

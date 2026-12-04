@@ -18,7 +18,7 @@ async def main():
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(channel=os.getenv("ROVER_BROWSER_CHANNEL", "chrome"))
         page = await browser.new_page()
-        errors, calls, commands = [], [], []
+        errors, calls, commands, password_requests = [], [], [], []
         page.on("pageerror", lambda err: errors.append(str(err)))
         slow_status = False
         hold_started = asyncio.Event()
@@ -32,6 +32,12 @@ async def main():
                 return await req.fulfill(path=repo / "main/console.html", content_type="text/html")
             if path.path == "/api/config":
                 return await req.fulfill(json=config)
+            if path.path == "/api/password":
+                if req.request.method == "GET":
+                    return await req.fulfill(json={"can_reset_password": True})
+                supplied = (await req.request.all_headers()).get("x-console-key", "")
+                password_requests.append((supplied, req.request.post_data_json))
+                return await req.fulfill(status=401 if supplied == "wrong-password" else 200, body="test")
             stamp = lambda: {"X-Rover-Time": str(int(5000 + (monotonic() - started)*1000))}
             if path.path == "/api/control":
                 command = req.request.post_data_json
@@ -57,6 +63,7 @@ async def main():
         await page.locator("#key").fill("123456")
         await page.locator("#login button").click()
         await expect(page.locator("#drive_nav")).not_to_have_text("等待导航状态")
+        await expect(page.locator("#drive_gate")).to_have_text("无回波 · 允许前进")
         assert calls[0][0] == "drive"
         fixtures["voice"].update(clock=False, clock_timed_out=True, key_set=True)
         await page.locator("#tab-voice").click()
@@ -77,9 +84,17 @@ async def main():
         await expect(page.locator("#stream_timings")).to_contain_text("已尝试 HTTP 重新播报")
         await page.locator("#tab-map").click()
         await expect(page.locator("#nav_state")).to_contain_text("每格")
+        await expect(page.locator("[data-cal=move_forward]")).to_be_enabled()
         await page.wait_for_function("!pending && !!currentMap?.map_id")
         await page.evaluate("refresh()")
         assert [c[1] is not None for c in calls if c[0] == "map"] == [False, True]
+        fixtures["map"]["nav"].update(pose=True, message="navigation_timeout")
+        await page.evaluate("refresh()")
+        await expect(page.locator("[data-command=explore]")).to_have_text("继续建图")
+        await page.locator("[data-command=recheck_map]").click()
+        await expect(page.locator("#notice")).to_contain_text("请求已接受")
+        recheck = next(c for c in commands if c["cmd"] == "recheck_map")
+        assert isinstance(recheck["epoch"], int) and isinstance(recheck["issued_ms"], int)
         await page.locator("#tab-diag").click()
         await page.locator("#read_resources").click()
         await expect(page.locator("#heap_internal")).to_contain_text("64.0 KiB")
@@ -144,10 +159,35 @@ async def main():
         }""")
         await page.wait_for_function("!pending")
         assert len(calls) == count + 2 and calls[-1][0] == "settings"
+
+        form = page.locator("#password_form")
+        for name in ("new_password", "confirm_password"):
+            await form.locator(f"[name={name}]").fill("updated-password")
+        await form.locator("[name=current_password]").fill("wrong-password")
+        await form.locator("button").click()
+        await expect(page.locator("#notice")).to_contain_text("当前密码有误")
+        assert await page.evaluate("key") == "123456"
+        await form.locator("[name=current_password]").fill("123456")
+        await form.locator("button").click()
+        await page.wait_for_function("key === 'updated-password'")
+
+        await page.locator("#logout").click()
+        await page.locator("#recovery summary").click()
+        form = page.locator("#recover_form")
+        await expect(form).to_be_visible()
+        for name in ("new_password", "confirm_password"):
+            await form.locator(f"[name={name}]").fill("recovered-password")
+        await form.locator("button").click()
+        await page.wait_for_function("key === 'recovered-password' && online")
+        assert password_requests == [
+            ("wrong-password", {"new_password": "updated-password"}),
+            ("123456", {"new_password": "updated-password"}),
+            ("", {"new_password": "recovered-password"}),
+        ]
         assert not errors, errors
         await browser.close()
         print("PASS Chrome: browser clock recovery, page projections, cached map, voice details, resource snapshot, polling intervals, "
-              "slow status during remote renew/release, stop, emergency, gamepad ownership and hidden/visible timers")
+              "slow status during remote renew/release, stop, emergency, gamepad ownership, hidden/visible timers, password change and recovery")
 
 
 asyncio.run(main())

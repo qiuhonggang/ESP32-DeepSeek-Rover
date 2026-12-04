@@ -352,6 +352,33 @@ static esp_err_t send_json(httpd_req_t *req, cJSON *json)
     return result;
 }
 
+static bool json_structure_allowed(const char *body, size_t length)
+{
+    // Bound recursive parsing and cleanup independently of cJSON's build settings.
+    char closing[16];
+    size_t depth = 0;
+    bool in_string = false, escaped = false;
+    for (size_t i = 0; i < length; ++i) {
+        char c = body[i];
+        if (!c) return false;
+        if (in_string) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') in_string = false;
+            continue;
+        }
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{' || c == '[') {
+            if (depth == sizeof(closing)) return false;
+            closing[depth++] = c == '{' ? '}' : ']';
+        } else if (c == '}' || c == ']') {
+            if (!depth || c != closing[--depth]) return false;
+        }
+    }
+    return !depth && !in_string;
+}
+
 static cJSON *read_json(httpd_req_t *req)
 {
     if (req->content_len < 2 || req->content_len > 6144) {
@@ -369,6 +396,11 @@ static cJSON *read_json(httpd_req_t *req)
             return NULL;
         }
         pos += bytes;
+    }
+    if (!json_structure_allowed(body, pos)) {
+        free(body);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON structure");
+        return NULL;
     }
     body[pos] = 0;
     cJSON *json = cJSON_ParseWithOpts(body, NULL, true);
@@ -864,6 +896,17 @@ static esp_err_t get_password_status(httpd_req_t *req)
 static esp_err_t post_password(httpd_req_t *req)
 {
     begin_http_request();
+    char key[sizeof(robot_config.console_key)];
+    bool has_key = httpd_req_get_hdr_value_str(req, "X-Console-Key", key, sizeof(key)) == ESP_OK;
+    xSemaphoreTake(config_lock, portMAX_DELAY);
+    bool verified = has_key && network_password_matches(key, robot_config.console_key);
+    xSemaphoreGive(config_lock);
+    bool recovering = !verified && physical_password_reset(req);
+    if (!verified && !recovering) {
+        if (request_oom) return out_of_memory(req);
+        httpd_resp_send_err(req, HTTPD_401_UNAUTHORIZED, "Invalid current password");
+        return ESP_FAIL;
+    }
     cJSON *json = read_json(req);
     if (!json) return ESP_FAIL;
     const char *next_key = get_text(json, "new_password");
@@ -871,10 +914,9 @@ static esp_err_t post_password(httpd_req_t *req)
         cJSON_Delete(json);
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid new password");
     }
-    bool physically_present = physical_password_reset(req);
+    bool physically_present = recovering && physical_password_reset(req);
     xSemaphoreTake(config_lock, portMAX_DELAY);
-    bool verified = physically_present ||
-        network_password_matches(get_text(json, "current_password"), robot_config.console_key);
+    verified = physically_present || (has_key && network_password_matches(key, robot_config.console_key));
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (verified && config_writable && !control_restarting()) {
         robot_config_t next = robot_config;

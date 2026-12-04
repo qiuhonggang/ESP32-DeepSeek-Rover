@@ -17,27 +17,29 @@ static void test_grid(void)
     cell_pos_t home = {GRID_CENTER, GRID_CENTER};
     cell_pos_t east = grid_offset(home, EAST);
     cell_pos_t goal = grid_offset(east, EAST);
-    cell_pos_t next, target;
+    static grid_route_workspace_t workspace;
+    grid_route_t route;
+    grid_travel_time_t travel = {690, 520, 520};
     grid_set(&grid, home, CELL_FREE);
     grid_observe(&grid, home, EAST, 101, 25, 25, false);
     assert(grid_get(&grid, east) == CELL_FREE && grid_get(&grid, goal) == CELL_FREE);
     assert(grid_get(&grid, grid_offset(grid_offset(goal, EAST), EAST)) == CELL_BLOCKED);
     assert(grid_get(&grid, grid_offset(home, NORTH)) == CELL_UNKNOWN);
-    assert(grid_next_step(&grid, home, &goal, &next, &target));
-    assert(grid_equal(next, east) && grid_equal(target, goal));
+    assert(grid_find_route(&grid, home, NORTH, &goal, NULL, travel, &workspace, &route));
+    assert(grid_equal(route.step, east) && grid_equal(route.target, goal));
     grid_observe(&grid, home, EAST, -1, 25, 25, false);
     assert(grid_get(&grid, east) == CELL_FREE);
 
     grid_set(&grid, east, CELL_BLOCKED);
-    assert(!grid_next_step(&grid, home, &goal, &next, NULL));
+    assert(!grid_find_route(&grid, home, NORTH, &goal, NULL, travel, &workspace, &route));
     cell_pos_t south = grid_offset(home, SOUTH);
     grid_set(&grid, south, CELL_FREE);
     grid_set(&grid, grid_offset(south, EAST), CELL_FREE);
     grid_set(&grid, grid_offset(goal, SOUTH), CELL_FREE);
-    assert(grid_next_step(&grid, home, &goal, &next, NULL) && grid_equal(next, south));
+    assert(grid_find_route(&grid, home, NORTH, &goal, NULL, travel, &workspace, &route) && grid_equal(route.step, south));
     for (heading_t heading = NORTH; heading <= WEST; ++heading) grid_mark_scanned(&grid, home, heading);
-    assert(grid_next_step(&grid, home, NULL, &next, &target));
-    assert(grid_equal(next, south) && grid_equal(target, south));
+    assert(grid_find_route(&grid, home, NORTH, NULL, NULL, travel, &workspace, &route));
+    assert(grid_equal(route.step, south) && grid_equal(route.target, south));
     grid_t partial = {0};
     cell_pos_t north = grid_offset(home, NORTH);
     grid_set(&partial, home, CELL_FREE);
@@ -47,16 +49,28 @@ static void test_grid(void)
     grid_set(&partial, grid_offset(home, WEST), CELL_BLOCKED);
     assert(grid_pending_scans(&partial, home, 0) == 0);
     uint8_t skipped[GRID_COUNT] = {0};
-    assert(grid_next_step_with_skips(&partial, home, NULL, EAST, skipped, &next, &target));
-    assert(grid_equal(next, east) && grid_equal(target, east));
+    assert(grid_find_route(&partial, home, EAST, NULL, skipped, travel, &workspace, &route));
+    assert(grid_equal(route.step, east) && grid_equal(route.target, east));
     skipped[home.y * GRID_SIDE + home.x] = 1u << EAST;
-    assert(grid_next_step_with_skips(&partial, home, NULL, EAST, skipped, &next, &target));
-    assert(grid_equal(next, north) && grid_equal(target, north));
-    assert(!grid_next_step_with_skips(&partial, home, &east, EAST, skipped, &next, NULL));
+    assert(grid_find_route(&partial, home, EAST, NULL, skipped, travel, &workspace, &route));
+    assert(grid_equal(route.step, north) && grid_equal(route.target, north));
+    assert(!grid_find_route(&partial, home, EAST, &east, skipped, travel, &workspace, &route));
     grid_set(&partial, east, CELL_BLOCKED);
     grid_observe(&partial, home, EAST, 120, 25, 16, true);
     assert(grid_get(&partial, east) == CELL_BLOCKED && grid_get(&partial, goal) == CELL_UNKNOWN);
-    puts("PASS grid rays, map obstacles, skipped bearings and straight-first frontier search");
+    // The eight-step route starts east. Taking ten steps south first costs less with slow turns.
+    static const char *const routes[] = {"...##..", "...#...", "....###", "..#....",
+                                           ".#.#..#", ".......", ".#.#..."};
+    grid_t maze = {0};
+    for (int y = 0; y < 7; ++y)
+        for (int x = 0; x < 7; ++x)
+            if (routes[y][x] == '.') grid_set(&maze, (cell_pos_t){x, y}, CELL_FREE);
+    cell_pos_t start = {1, 1}, finish = {5, 5};
+    assert(grid_find_route(&maze, start, EAST, &finish, NULL, (grid_travel_time_t){150, 1, 1}, &workspace, &route));
+    assert(grid_equal(route.step, grid_offset(start, EAST)));
+    assert(grid_find_route(&maze, start, EAST, &finish, NULL, (grid_travel_time_t){150, 600, 600}, &workspace, &route));
+    assert(grid_equal(route.step, grid_offset(start, SOUTH)));
+    puts("PASS grid rays, map obstacles, skipped bearings and routing by drive and turn time");
 }
 
 static void test_intent(void)

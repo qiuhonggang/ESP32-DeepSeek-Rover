@@ -14,6 +14,21 @@ typedef struct {
     uint8_t scans[GRID_COUNT];
 } grid_t;
 
+enum { GRID_HEADINGS = 4, GRID_STATES = GRID_COUNT * GRID_HEADINGS };
+typedef struct {
+    int step_ms, left_ms, right_ms;
+} grid_travel_time_t;
+typedef struct {
+    uint32_t cost[GRID_STATES];
+    uint16_t heap[GRID_STATES], heap_position[GRID_STATES];
+    uint8_t first_heading[GRID_STATES];
+    unsigned heap_size;
+} grid_route_workspace_t;
+typedef struct {
+    cell_pos_t step, target;
+    heading_t scan_heading;
+} grid_route_t;
+
 bool grid_contains(cell_pos_t cell);
 bool grid_equal(cell_pos_t a, cell_pos_t b);
 cell_pos_t grid_offset(cell_pos_t from, heading_t heading);
@@ -27,7 +42,7 @@ void grid_revalidate_scans(grid_t *grid);
 void grid_mark_scanned(grid_t *grid, cell_pos_t cell, heading_t heading);
 void grid_observe(grid_t *grid, cell_pos_t start, heading_t heading, int cm, int cell_cm,
                   int clearance_cm, bool preserve_obstacles);
-bool grid_next_step_with_skips(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
-                               heading_t heading, const uint8_t *skipped, cell_pos_t *step, cell_pos_t *target);
-bool grid_next_step(const grid_t *grid, cell_pos_t start, const cell_pos_t *goal,
-                    cell_pos_t *step, cell_pos_t *target);
+int grid_turn_time(heading_t from, heading_t toward, grid_travel_time_t travel);
+bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, const cell_pos_t *goal,
+                     const uint8_t *skipped, grid_travel_time_t travel,
+                     grid_route_workspace_t *workspace, grid_route_t *route);
