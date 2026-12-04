@@ -22,17 +22,40 @@ static const struct drive_case {
     {SRC_REMOTE, {255, 255}, {180, 180}},
 };
 static const struct drive_case *drive_case;
+static bool sampling_sonar, echo_level;
+static unsigned sonar_round, triggers;
+static int64_t sonar_start;
+static const struct {
+    bool idle_high;
+    int pulse_us; // -1 raises Echo and leaves it high beyond the wait.
+    sonar_state_t result;
+    bool blocked;
+} sonar_rounds[] = {
+    {true, 0, SONAR_FAULT, true},
+    {false, 0, SONAR_OPEN, false},
+    {false, 38000, SONAR_OPEN, false},
+    {false, -1, SONAR_OPEN, false},
+    {true, 0, SONAR_OPEN, false},
+    {true, 0, SONAR_OPEN, false},
+    {false, 19 * 58, SONAR_DISTANCE, true},
+    {false, -1, SONAR_OPEN, false},
+    {true, 0, SONAR_OPEN, false},
+    {true, 0, SONAR_OPEN, false},
+    {true, 0, SONAR_OPEN, false},
+    {true, 0, SONAR_OPEN, false},
+    {true, 0, SONAR_HELD, false},
+    {false, 20 * 58, SONAR_DISTANCE, false},
+};
 
 esp_err_t gpio_set_level(int pin, int value)
 {
-    (void)pin;
-    (void)value;
+    if (pin == PIN_TRIG && value) ++triggers;
     return ESP_OK;
 }
 int gpio_get_level(int pin)
 {
-    (void)pin;
-    return 0;
+    assert(pin == PIN_ECHO);
+    return echo_level;
 }
 int64_t esp_timer_get_time(void)
 {
@@ -65,9 +88,47 @@ static void check_pwm(int expected)
         assert(pwm[i] == expected);
 }
 
+void vTaskDelayUntil(TickType_t *next, TickType_t period)
+{
+    assert(sampling_sonar && period == 70);
+    motion_status_t sample = motion_status();
+    assert(sample.sonar == sonar_rounds[sonar_round].result);
+    assert(sample.drive_blocked == sonar_rounds[sonar_round].blocked);
+    if (sample.sonar == SONAR_HELD) {
+        assert(sample.blocked && motion_arm(true));
+        assert(!motion_submit(FORWARD, 100, 0, SRC_CONTINUOUS, -1));
+        assert(motion_drive(0, (drive_target_t){100, 100}, now + DRIVE_WEB_LEASE_US, SRC_REMOTE));
+        motion_stop(false);
+    }
+    assert(triggers == (sonar_rounds[sonar_round].idle_high ? 0u : 1u));
+    if (++sonar_round == sizeof(sonar_rounds) / sizeof(*sonar_rounds)) longjmp(finished, 1);
+    *next += period;
+    now = sonar_start + *next * 1000;
+    echo_level = sonar_rounds[sonar_round].idle_high;
+    triggers = 0;
+}
+
 // The end of each motor tick is the observation point for actual PWM writes.
 uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
 {
+    if (sampling_sonar) {
+        if (!ticks) return 0;
+        assert(clear == pdTRUE && ticks == 50 && !echo_level);
+        int pulse_us = sonar_rounds[sonar_round].pulse_us;
+        if (pulse_us) {
+            now += 500;
+            echo_level = true;
+            echo_isr(NULL);
+            if (pulse_us > 0) {
+                now += pulse_us;
+                echo_level = false;
+                echo_isr(NULL);
+                return 1;
+            }
+        }
+        now = sonar_start + sonar_round * 70000 + ticks * 1000;
+        return 0;
+    }
     assert(clear == pdTRUE && ticks == pdMS_TO_TICKS(10));
     motion_status_t s = motion_status();
     if (drive_case) {
@@ -136,10 +197,17 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
 int main(void)
 {
     motion_start();
+    sonar_start = now;
+    sampling_sonar = echo_level = sonar_rounds[0].idle_high;
+    if (!setjmp(finished)) sonar_task(NULL);
+    sampling_sonar = false;
+    puts("PASS sonar no echo, late echo, sustained overrange, stuck line, near obstacle and recovery");
     record_sonar_locked(0, SONAR_OPEN, now);
     assert(motion_arm(false));
     now += 31LL * 60 * 1000000;
     record_sonar_locked(20 * 58, SONAR_DISTANCE, now);
+    assert(motion_status().armed && !motion_status().blocked);
+    record_sonar_locked(19 * 58, SONAR_DISTANCE, now);
     assert(motion_status().armed && motion_status().blocked);
     assert(!motion_submit(FORWARD, 130, 200, SRC_WEB, -1));
     assert(!motion_submit(LEFT, 130, 200, SRC_VOICE, -1));

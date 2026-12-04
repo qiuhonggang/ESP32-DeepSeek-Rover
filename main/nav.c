@@ -54,6 +54,7 @@ static struct {
     int approach_speed;
     int roam_turns;
     action_t roam_turn;
+    bool roam_detour, roam_backed;
     uint8_t roam_tried;
     int readings[3], count;
     uint8_t skipped_scans[GRID_COUNT];
@@ -264,6 +265,7 @@ static bool roam_locked(int speed, uint32_t turn)
         nav.ticket = 0;
         nav.approach_speed = speed;
         nav.roam_turns = 0;
+        nav.roam_detour = nav.roam_backed = false;
         nav.roam_turn = RIGHT;
         nav.roam_tried = 0;
         nav.measure_seq = chassis.measurement;
@@ -483,7 +485,7 @@ static int scan_sample(int64_t now, motion_status_t status)
 
 static const char *sonar_stop_reason(sonar_state_t sonar, const char *fallback)
 {
-    if (sonar == SONAR_FAULT) return "sonar_fault";
+    if (sonar == SONAR_HELD || sonar == SONAR_FAULT) return "sonar_fault";
     if (sonar == SONAR_STALE || sonar == SONAR_PENDING) return "sonar_stale";
     return fallback;
 }
@@ -766,6 +768,8 @@ static void roam_tick(int64_t now, motion_status_t chassis)
             end(approach_abort_reason(chassis.stop_reason), false);
             return;
         }
+        if (obstacle) nav.roam_detour = true;
+        else if (nav.issued == LEFT || nav.issued == RIGHT) nav.roam_detour = false;
         nav.ticket = 0;
         nav.target = nav.pos;
         nav.measure_seq = chassis.measurement;
@@ -776,21 +780,29 @@ static void roam_tick(int64_t now, motion_status_t chassis)
     if (now < nav.settle || chassis.braking) return;
     if (nav.settle && (chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
                        chassis.sample_age_ms > (now - nav.settle) / 1000)) return;
-    bool straight = !drive_front_blocked(chassis.sonar, chassis.cm, clearance);
+    bool straight = (!nav.roam_detour || nav.roam_turns >= 4) &&
+                    !drive_front_blocked(chassis.sonar, chassis.cm, clearance);
     int speed = nav.approach_speed, duration = 0;
     if (straight) {
         nav.issued = FORWARD;
         nav.roam_turns = 0;
+        nav.roam_detour = nav.roam_backed = false;
         nav.message = "roam_moving";
+    } else if (!sonar_roam_can_turn(chassis.sonar, chassis.cm) && !nav.roam_backed) {
+        nav.issued = BACK;
+        speed = ROAM_BACKOFF_PWM;
+        duration = ROAM_BACKOFF_MS;
+        nav.message = "roam_backing";
     } else {
         if (nav.roam_turns >= 4 || !sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
             nav.message = "roam_wait_clear";
             return;
         }
-        if (nav.roam_turns++ == 0) nav.roam_turn = nav.roam_turn == LEFT ? RIGHT : LEFT;
         nav.issued = nav.roam_turn;
+        if (nav.roam_turns == 0) nav.issued = nav.roam_turn == LEFT ? RIGHT : LEFT;
         duration = nav.issued == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
         speed = robot_config.nav_speed;
+        if (speed < APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
         nav.message = "roam_turning";
     }
     nav.ticket = motion_submit(nav.issued, speed, duration, SRC_ROAM, -1);
@@ -798,7 +810,11 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         // The sonar or brake state may have changed after taking the snapshot.
         nav.message = "roam_measuring";
         nav.settle = now + 100000;
-        if (nav.issued != FORWARD) --nav.roam_turns;
+    } else if (nav.issued == BACK) {
+        nav.roam_detour = nav.roam_backed = true;
+    } else if (nav.issued != FORWARD) {
+        nav.roam_turn = nav.issued;
+        ++nav.roam_turns;
     }
 }
 

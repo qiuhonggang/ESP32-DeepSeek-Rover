@@ -26,6 +26,7 @@ static unsigned memory_failures;
 static int last_http, cloud_worker;
 static hardware_context_t last_hardware;
 static atomic_int initialized = 1, text_debug_busy, flash_first_ms, flash_complete_ms, tts_first_ms, tts_path;
+static atomic_bool tts_retried;
 static atomic_int asr_ms, asr_preprocess_ms, asr_audio_bytes, asr_audio_hz, asr_requests, asr_connect_ms;
 static atomic_int asr_upload_ms, asr_headers_ms, first_play_ms, tts_ws_ms, http_reused;
 static atomic_int prompt_tokens, completion_tokens, cached_tokens, voice_pace;

@@ -18,6 +18,7 @@ declarations = """
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "dialog_window.h"
 #include "playback_buffer.h"
 #define taskENTER_CRITICAL(lock) ((void)0)
 #define taskEXIT_CRITICAL(lock) ((void)0)
@@ -29,8 +30,9 @@ declarations = """
 #define WAKE_CUE_TAIL_US 120000
 #define ECHO_TAIL_US 250000
 static const int frame = 512;
-static bool initialized = true, dialog_active;
-static uint32_t turn_id = 9, finished_approach_prompt, aborted, cancelled;
+static bool initialized = true, dialog_active, response_pending, force_listen;
+static uint32_t turn_id = 9, finished_approach_prompt, aborted, cancelled, play_aborted;
+static dialog_window_t dialog_window;
 static unsigned tx_dma_depth = 6;
 static int64_t now;
 static audio_status_t telemetry;
@@ -41,11 +43,14 @@ static int64_t esp_timer_get_time(void) {return now;}
 static unsigned completed_descriptors(void) {return 0;}
 static bool speaker_dma_drained(unsigned a, unsigned b, unsigned n) {return a-b >= n;}
 static void open_dialog_window(int64_t at, int delay, bool wake) {(void)at; (void)delay; (void)wake;}
-static void clear_play(playback_result_t reason) {(void)reason; assert(0);}
 static void nav_approach_prompt_done(unsigned id, int64_t at) {(void)id; (void)at;}
 static bool send_event(uplink_type_t type, unsigned id, direction_t d) {
-    assert(type == UP_ABORT && d == DIR_UNKNOWN);
-    aborted = id;
+    assert(d == DIR_UNKNOWN);
+    if (type == UP_PLAY_ABORT) play_aborted = id;
+    else {
+        assert(type == UP_ABORT);
+        aborted = id;
+    }
     return true;
 }
 int audio_volume(void) {return 28;}
@@ -57,7 +62,7 @@ static void reset(size_t threshold) {
     memset(&play, 0, sizeof(play));
     memset(&telemetry, 0, sizeof(telemetry));
     now = 1000000;
-    assert(begin_play(turn_id, false, threshold, NULL));
+    assert(begin_play(turn_id, false, threshold, threshold != LOCAL_PLAY_START_SAMPLES, NULL));
 }
 static void push(size_t samples) {
     int16_t pcm[MAX_WIRE_BYTES / 2] = {0};
@@ -85,7 +90,7 @@ int main(void) {
     assert(!audio_push_local_play(turn_id, &sample, sizeof(sample), &tts_cancelled) && !play.length);
 
     // Three times real-time delivery, very slow delivery, and a fast local synth.
-    assert(simulate_start(STREAM_PLAY_START_SAMPLES, 1536) == 160);
+    assert(simulate_start(STREAM_PLAY_START_SAMPLES, 1536) == 288);
     assert(simulate_start(PLAY_START_SAMPLES, 1536) == 160);
     assert(simulate_start(STREAM_PLAY_START_SAMPLES, 256) == 2976);
     assert(simulate_start(LOCAL_PLAY_START_SAMPLES, 1024) == 128);
@@ -113,6 +118,28 @@ int main(void) {
     }
 
     reset(STREAM_PLAY_START_SAMPLES);
+    push(16384);
+    for (unsigned i=0; i<32; ++i, now+=32000) assert(fill_output(now).pcm);
+    now += PLAY_IDLE_US + 32000;
+    assert(!fill_output(now).pcm && play.active && !play_aborted);
+    push(16384);
+    assert(fill_output(now).pcm);
+
+    force_listen = true;
+    assert(!audio_prepare_playback_retry(turn_id) && play.active);
+    force_listen = false;
+    assert(!audio_prepare_playback_retry(turn_id + 1) && play.active);
+    assert(audio_prepare_playback_retry(turn_id) && !play.active && response_pending);
+    assert(audio_begin_cloud_play(turn_id, false) && play.cloud_stream);
+    clear_play(PLAYBACK_I2S_ERROR);
+    assert(!audio_prepare_playback_retry(turn_id) && !play.active);
+
+    reset(LOCAL_PLAY_START_SAMPLES);
+    now += PLAY_IDLE_US + 32000;
+    assert(!fill_output(now).pcm && !play.active && play_aborted == turn_id);
+    assert(telemetry.playback_result == PLAYBACK_TIMEOUT);
+
+    reset(STREAM_PLAY_START_SAMPLES);
     play.paused_id = turn_id;
     capture_io_fault(0, false);
     assert(play.active && !play.paused_id && !aborted && !cancelled && telemetry.i2s_rx_errors==1);
@@ -129,7 +156,8 @@ int main(void) {
 play_struct = audio[audio.index("static struct {\n    const uint8_t *clip;"):audio.index("} play;") + len("} play;")]
 block_struct = re.search(r"typedef struct \{\n    uint32_t generation, first_turn;.*?speaker_block_t;", audio, re.S)[0]
 source = declarations + play_struct + "\n" + block_struct + "\n"
-source += "\n".join(function(name) for name in ("begin_play", "audio_begin_local_play", "push_play", "audio_push_play",
+source += "\n".join(function(name) for name in ("clear_play", "audio_prepare_playback_retry",
+                                                 "begin_play", "audio_begin_cloud_play", "audio_begin_local_play", "push_play", "audio_push_play",
                                                  "audio_push_local_play", "audio_end_play",
                                                  "fill_output", "capture_io_fault")) + checks
 with tempfile.TemporaryDirectory(prefix="rover-playback-") as tmp:

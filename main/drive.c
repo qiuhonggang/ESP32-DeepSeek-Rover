@@ -19,7 +19,7 @@ drive_target_t drive_limit(drive_target_t target, int max_pwm, int reverse_max_p
 
 bool drive_front_blocked(sonar_state_t sonar, int cm, int threshold)
 {
-    return sonar != SONAR_OPEN && (sonar != SONAR_DISTANCE || cm <= threshold);
+    return !sonar_can_guard(sonar) || sonar_obstacle(sonar, cm, threshold);
 }
 
 drive_output_t drive_wheel_output(drive_wheel_t *wheel, int target, int64_t now)

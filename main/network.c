@@ -48,7 +48,7 @@ robot_config_t robot_config = {
     .voice = "stella", .wake_choice = WAKE_ID_XIAOZHI, .stop_cm = 10, .speed = MOTOR_MAX_PWM, .nav_speed = 103,
     .step_ms = 690, .turn_left_ms = 520, .turn_right_ms = 520, .cell_cm = 25,
     .polarity = {1, 1, 1, 1}, .vad_rms = 295, .barge_rms = 530,
-    .mic_spacing_mm = 65, .volume = 28, .ref_delay = 0, .history = true, .barge = true,
+    .mic_spacing_mm = 65, .volume = SPEAKER_DEFAULT_VOLUME, .ref_delay = 0, .history = true, .barge = true,
 };
 static esp_netif_t *station, *provisioning_ap;
 static bool config_writable, api_key_invalid;
@@ -141,7 +141,7 @@ bool network_change_volume(int amount, bool relative, int *applied)
     xSemaphoreTake(config_lock, portMAX_DELAY);
     int value = relative ? robot_config.volume + amount : amount;
     if (value < 0) value = 0;
-    if (value > 75) value = 75;
+    if (value > SPEAKER_MAX_VOLUME) value = SPEAKER_MAX_VOLUME;
     bool ok = !control_restarting();
     if (ok && value != robot_config.volume) {
         robot_config_t config = robot_config;
@@ -660,6 +660,7 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     cJSON_AddNumberToObject(json, "play_buffer_ms", audio.play_buffer_ms);
     cJSON_AddStringToObject(json, "playback_result", playback_result_name(audio.playback_result));
     cJSON_AddNumberToObject(json, "wake_cue", audio.wake_cue);
+    cJSON_AddNumberToObject(json, "unseparated_wakes", audio.unseparated_wakes);
     cJSON_AddStringToObject(json, "focus_direction", direction_name(audio.focus_direction));
     cJSON_AddNumberToObject(json, "focus_rejected", audio.focus_rejected);
     cJSON_AddNumberToObject(json, "followup_ms", audio.followup_ms);
@@ -684,7 +685,6 @@ static void add_voice_status(cJSON *json, bool details, bool full)
         cJSON_AddNumberToObject(json, "array_stack_free", audio.array_stack_free);
         cJSON_AddNumberToObject(json, "focus_rms", audio.focus_rms);
         cJSON_AddNumberToObject(json, "quiet_tail_frames", audio.quiet_tail_frames);
-        cJSON_AddNumberToObject(json, "unseparated_wakes", audio.unseparated_wakes);
         cJSON_AddNumberToObject(json, "separated_wakes", audio.separated_wakes);
     }
 }
@@ -1116,7 +1116,7 @@ static bool control(const cJSON *json)
     if (!strcmp(cmd, "wake_feedback")) return audio_wake_feedback();
     if (!strcmp(cmd, "volume")) {
         int value = get_int(json, "value", -1);
-        return value >= 0 && value <= 75 && network_change_volume(value, false, NULL);
+        return value >= 0 && value <= SPEAKER_MAX_VOLUME && network_change_volume(value, false, NULL);
     }
     if (!strcmp(cmd, "listen") || !strcmp(cmd, "debug_asr")) {
         return audio_listen_once(!strcmp(cmd, "debug_asr"), get_bool(json, "compare_streams"));

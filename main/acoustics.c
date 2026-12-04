@@ -17,6 +17,17 @@ static int16_t clamp_pcm(int32_t sample)
     return (int16_t)sample;
 }
 
+static int16_t limit_speaker_peak(int32_t sample)
+{
+    enum { KNEE = 28672, HEADROOM = INT16_MAX - KNEE };
+    int32_t peak = sample < 0 ? -sample : sample;
+    if (peak <= KNEE) return sample;
+    // Compress only the loudest transients so 100% does not hard-clip after high-pass.
+    int32_t excess = peak - KNEE;
+    int32_t limited = KNEE + HEADROOM * excess / (HEADROOM + excess);
+    return sample < 0 ? -limited : limited;
+}
+
 int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input)
 {
     return clamp_pcm(highpass_sample(filter, input));
@@ -53,7 +64,7 @@ void pcm_speaker_render(speaker_output_t *state, const int16_t *pcm, size_t samp
         if (ends && remaining < fade) fade = remaining;
         // A transient after high-pass can exceed 16 bits and still fit after attenuation.
         int sample = highpass_sample(&state->filter, pcm[i]) * state->gain_q8 / 25600;
-        state->last = clamp_pcm(sample * (int)fade / SPEAKER_FADE_SAMPLES + speaker_tail(state));
+        state->last = limit_speaker_peak(sample * (int)fade / SPEAKER_FADE_SAMPLES + speaker_tail(state));
         stereo[2 * i] = stereo[2 * i + 1] = state->last * 65536;
     }
     if (i == frames) return;
@@ -131,11 +142,8 @@ asr_window_t pcm_asr_window(const int16_t *pcm, const int16_t *other, size_t sam
     return pcm_asr_window_read(pcm, other ? contiguous_rms : NULL, other, samples, room_rms);
 }
 
-void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)
+static void raise_pcm_level(int16_t *pcm, size_t count, int level, int max_gain_q8)
 {
-    if (!count) return;
-    int level = pcm_rms(pcm, count);
-    if (level < floor_rms || level >= 1400) return;
     int gain = 1400 * 256 / level;
     if (gain > max_gain_q8) gain = max_gain_q8;
     int peak = 0;
@@ -148,12 +156,34 @@ void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)
     for (size_t i = 0; i < count; ++i) pcm[i] = (int32_t)pcm[i] * gain / 256;
 }
 
-bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm, int *lag_samples)
+void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)
+{
+    int level = pcm_rms(pcm, count);
+    if (level <= 0 || level < floor_rms || level >= 1400) return;
+    raise_pcm_level(pcm, count, level, max_gain_q8);
+}
+
+void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms)
+{
+    const int max_gain_q8 = 640; // 2.5x, with the usual PCM peak protection.
+    int level = pcm_rms(pcm, count);
+    int transition = floor_rms / 4;
+    if (transition > 32) transition = 32;
+    int start = floor_rms - transition;
+    if (level <= 0 || level <= start || level >= 1400) return;
+    // Ramp into the boost around the noise-relative floor instead of applying
+    // the full gain to an entire frame as soon as it crosses the threshold.
+    int limit = level >= floor_rms ? max_gain_q8 : 256 + (max_gain_q8 - 256) * (level - start) / transition;
+    raise_pcm_level(pcm, count, level, limit);
+}
+
+static bool estimate_mic_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm,
+                             bool for_wake_mix, int *lag_samples)
 {
     // Positive lag means the sound reached the left microphone first.
     int max_lag = (spacing_mm * SAMPLE_RATE + 342999) / 343000;
     if (max_lag < 1 || count <= 2 * max_lag + 2) return false;
-    float peak = -1.0f;
+    float peak = -1.0f, unshifted = -1.0f;
     int peak_lag = 0;
     for (int lag = -max_lag; lag <= max_lag; ++lag) {
         float cross = 0, left_power = 0, right_power = 0;
@@ -166,14 +196,73 @@ bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, i
         }
         if (left_power < 10000 || right_power < 10000) continue;
         float score = cross / sqrtf(left_power * right_power);
+        if (!lag) unshifted = score;
         if (score > peak) {
             peak = score;
             peak_lag = lag;
         }
     }
-    if (peak < 0.42f) return false;
+    if (for_wake_mix) {
+        // Only move samples when there is strong evidence for a delay and
+        // alignment is meaningfully better than mixing them as received.
+        if (!peak_lag || peak < 0.70f || peak - unshifted < 0.18f) return false;
+    } else if (peak < 0.42f) return false;
     *lag_samples = peak_lag;
     return true;
+}
+
+bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm, int *lag_samples)
+{
+    return estimate_mic_lag(left, right, count, spacing_mm, false, lag_samples);
+}
+
+int estimate_wake_mix_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm)
+{
+    // The wake path needs a small correlation window, even with 512-sample
+    // capture blocks. Keep this extra work bounded on the real-time task.
+    int samples = count < 192 ? count : 192;
+    int offset = (count - samples) / 2;
+    int lag = 0;
+    if (!estimate_mic_lag(left + offset, right + offset, samples, spacing_mm, true, &lag) ||
+        lag < -WAKE_MIX_MAX_LAG || lag > WAKE_MIX_MAX_LAG) return 0;
+    return lag;
+}
+
+static int delayed_mic_sample(const int16_t *pcm, const int16_t *tail, size_t sample, unsigned delay)
+{
+    return sample >= delay ? pcm[sample - delay] : tail[WAKE_MIX_MAX_LAG + sample - delay];
+}
+
+static int wake_mix_sample(const wake_mix_t *state, const int16_t *left, const int16_t *right,
+                           size_t sample, int lag)
+{
+    int l = lag > 0 ? delayed_mic_sample(left, state->left_tail, sample, lag) : left[sample];
+    int r = lag < 0 ? delayed_mic_sample(right, state->right_tail, sample, -lag) : right[sample];
+    return (l + r) / 2;
+}
+
+bool pcm_align_wake_mix(wake_mix_t *state, const int16_t *left, const int16_t *right,
+                        size_t count, int lag, int16_t *output)
+{
+    if (count < WAKE_MIX_MAX_LAG) return false;
+    if (lag < -WAKE_MIX_MAX_LAG || lag > WAKE_MIX_MAX_LAG) lag = 0;
+    bool mixed = lag || state->lag;
+    if (mixed) {
+        enum { FADE = 16 };
+        for (size_t i = 0; i < count; ++i) {
+            int value = wake_mix_sample(state, left, right, i, lag);
+            if (state->lag != lag && i < FADE) {
+                int previous = wake_mix_sample(state, left, right, i, state->lag);
+                int blend = (int)i + 1;
+                value = (previous * (FADE - blend) + value * blend) / FADE;
+            }
+            output[i] = (int16_t)value;
+        }
+    }
+    memcpy(state->left_tail, left + count - WAKE_MIX_MAX_LAG, sizeof(state->left_tail));
+    memcpy(state->right_tail, right + count - WAKE_MIX_MAX_LAG, sizeof(state->right_tail));
+    state->lag = lag;
+    return mixed;
 }
 
 direction_t estimate_direction(const int16_t *left, const int16_t *right, int count, int spacing_mm)

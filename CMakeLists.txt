@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 set(IDF_TARGET esp32s3)
-set(PROJECT_VER "1.1.4")
+set(PROJECT_VER "1.1.6")
 include(cmake/bluepad32.cmake)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 include($ENV{BTSTACK_ROOT}/port/esp32/components/btstack/cmake/BTstack_project.cmake)

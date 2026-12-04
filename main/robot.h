@@ -25,6 +25,7 @@ typedef enum { STOP, FORWARD, BACK, LEFT, RIGHT, WIGGLE } action_t;
 typedef enum { DIR_UNKNOWN, DIR_LEFT, DIR_CENTER, DIR_RIGHT } direction_t;
 typedef enum { MOTION_IDLE, MOTION_RUNNING, MOTION_DONE, MOTION_ABORTED } motion_result_t;
 enum { APPROACH_LIMIT_MS = 6000, APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 255 };
+enum { ROAM_BACKOFF_MS = 180, ROAM_BACKOFF_PWM = 115 };
 typedef enum {
     PLAYBACK_NONE, PLAYBACK_COMPLETE, PLAYBACK_WAKE_WORD, PLAYBACK_MANUAL,
     PLAYBACK_I2S_ERROR, PLAYBACK_TIMEOUT, PLAYBACK_NETWORK_LOST, PLAYBACK_CLOUD_ERROR, PLAYBACK_VOICE,
@@ -96,9 +97,9 @@ extern robot_config_t robot_config;
 
 void motion_start(void);
 uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
+bool motion_renew(uint32_t ticket);
 uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline, motion_source_t source);
 bool motion_drive_keep(uint32_t ticket, int64_t deadline);
-bool motion_renew(uint32_t ticket);
 bool motion_arm(bool startup);
 void motion_stop(bool disarm);
 motion_status_t motion_status(void);
@@ -124,7 +125,7 @@ audio_status_t audio_status(bool stack_usage);
 void audio_set_volume(int volume);
 int audio_volume(void);
 bool audio_begin_play(uint32_t id, bool isolated);
-bool audio_begin_stream_play(uint32_t id);
+bool audio_begin_cloud_play(uint32_t id, bool websocket);
 bool audio_begin_local_play(uint32_t id, const atomic_bool *cancelled);
 bool audio_push_play(uint32_t id, const void *data, size_t size);
 bool audio_push_local_play(uint32_t id, const void *data, size_t size, const atomic_bool *cancelled);
@@ -133,7 +134,7 @@ void audio_interrupt(void);
 void audio_network_lost(void);
 void audio_cancel_turn(uint32_t id);
 bool audio_turn_is_current(uint32_t id);
-bool audio_discard_unheard_play(uint32_t id);
+bool audio_prepare_playback_retry(uint32_t id);
 void audio_offer_followup(uint32_t id);
 void audio_recover_playback(uint32_t id);
 void audio_end_dialog(uint32_t id);
@@ -149,6 +150,7 @@ const char *playback_result_name(playback_result_t result);
 typedef struct { int32_t previous, filtered_q8; } pcm_highpass_t;
 int16_t pcm_highpass(pcm_highpass_t *filter, int16_t input);
 enum { SPEAKER_FADE_SAMPLES = SAMPLE_RATE / 200 };
+enum { SPEAKER_MAX_VOLUME = 100, SPEAKER_DEFAULT_VOLUME = 28 };
 typedef struct {
     pcm_highpass_t filter;
     int gain_q8, last, tail;
@@ -168,7 +170,16 @@ asr_window_t pcm_asr_window(const int16_t *pcm, const int16_t *other, size_t sam
 
 enum { PCM_GAIN_DEFAULT_Q8 = 416 };
 void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8);
+void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms);
 bool estimate_speech_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm, int *lag);
+enum { WAKE_MIX_MAX_LAG = 12 };
+typedef struct {
+    int lag;
+    int16_t left_tail[WAKE_MIX_MAX_LAG], right_tail[WAKE_MIX_MAX_LAG];
+} wake_mix_t;
+int estimate_wake_mix_lag(const int16_t *left, const int16_t *right, int count, int spacing_mm);
+bool pcm_align_wake_mix(wake_mix_t *state, const int16_t *left, const int16_t *right,
+                        size_t count, int lag, int16_t *output);
 direction_t estimate_direction(const int16_t *left, const int16_t *right, int count, int spacing_mm);
 direction_t speech_direction(const unsigned votes[DIR_RIGHT + 1]);
 

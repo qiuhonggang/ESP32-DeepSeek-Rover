@@ -19,7 +19,7 @@ const network_tuning_t network_tunings[] = {
     TUNE(stop_cm, 10, 100), TUNE(speed, 80, MOTOR_MAX_PWM), TUNE(nav_speed, 65, 180),
     TUNE(step_ms, 130, 1800), TUNE(turn_left_ms, 120, 1700), TUNE(turn_right_ms, 120, 1700),
     TUNE(cell_cm, 20, 45), TUNE(vad_rms, 50, 3500), TUNE(barge_rms, 80, 4500),
-    TUNE(mic_spacing_mm, 40, 220), TUNE(volume, 0, 75), TUNE(ref_delay, 0, 3),
+    TUNE(mic_spacing_mm, 40, 220), TUNE(volume, 0, SPEAKER_MAX_VOLUME), TUNE(ref_delay, 0, 3),
 };
 #undef TUNE
 const size_t network_tuning_count = sizeof(network_tunings) / sizeof(network_tunings[0]);

@@ -161,9 +161,55 @@ static inline int voice_noise_gate(const voice_noise_t *noise, int configured)
 static inline int voice_wake_gain_floor(const voice_noise_t *noise)
 {
     if (noise->count < 16) return 280;
-    int floor = noise->rms + 96;
-    if (floor < 144) return 144;
-    return floor < 280 ? floor : 280;
+    int margin = noise->rms / 4;
+    if (margin < 40) margin = 40;
+    int floor = noise->rms + margin;
+    return floor < 80 ? 80 : floor;
+}
+
+typedef enum { WAKE_MIC_MIX, WAKE_MIC_LEFT, WAKE_MIC_RIGHT } wake_mic_channel_t;
+typedef struct {
+    wake_mic_channel_t channel;
+    int hold_ms;
+} wake_mic_t;
+
+enum { WAKE_MIC_HOLD_MS = 384 };
+
+static inline wake_mic_channel_t wake_mic_select(wake_mic_t *mic, int left, int right,
+                                                int mix, int left_floor, int right_floor, int block_ms)
+{
+    // Compare each microphone against its own background. A louder fan or
+    // motor on one side must not outweigh a clearer voice on the other.
+    bool left_cleaner = left >= left_floor && 2 * right_floor > 3 * left_floor &&
+                       (right < right_floor || 2 * left * right_floor > 3 * right * left_floor);
+    bool right_cleaner = right >= right_floor && 2 * left_floor > 3 * right_floor &&
+                        (left < left_floor || 2 * right * left_floor > 3 * left * right_floor);
+    // Keep one waveform through short gaps and changes in which channel is louder.
+    if (mic->hold_ms > 0) {
+        bool on_left = mic->channel == WAKE_MIC_LEFT;
+        int selected = on_left ? left : right;
+        int other = on_left ? right : left;
+        int floor = on_left ? left_floor : right_floor;
+        bool still_clearer = on_left ? left_cleaner : right_cleaner;
+        bool other_clearer = on_left ? right_cleaner : left_cleaner;
+        if (!other_clearer && selected >= floor && (still_clearer || selected > 2 * mix || selected > 2 * other)) {
+            mic->hold_ms = WAKE_MIC_HOLD_MS;
+        } else {
+            mic->hold_ms -= block_ms;
+        }
+        if (mic->hold_ms > 0) return mic->channel;
+    }
+    bool left_louder = left >= right;
+    int stronger = left_louder ? left : right;
+    int weaker = left_louder ? right : left;
+    int floor = left_louder ? left_floor : right_floor;
+    if (left_cleaner || right_cleaner || (stronger >= floor && (stronger > 2 * mix || stronger > 2 * weaker))) {
+        mic->channel = left_cleaner || (!right_cleaner && left_louder) ? WAKE_MIC_LEFT : WAKE_MIC_RIGHT;
+        mic->hold_ms = WAKE_MIC_HOLD_MS;
+    } else {
+        *mic = (wake_mic_t){0};
+    }
+    return mic->channel;
 }
 
 static inline int voice_capture_gate(const voice_noise_t *noise, int configured, int focus_rms)
@@ -226,6 +272,15 @@ static inline int dialog_trailing_quiet_ms(int previous, bool voiced, bool new_w
     // WakeNet may finish on a block that VAD calls quiet during a follow-up.
     // Only silence after that block counts towards acknowledging the new wake.
     return voiced || new_wake ? 0 : previous + block_ms;
+}
+
+static inline int dialog_wake_quiet_ms(int previous, bool voiced, bool speech_like,
+                                       bool mic_above_floor, bool new_wake, int block_ms)
+{
+    // Preserve a faint command following a confirmed wake even if ordinary
+    // capture VAD did not count it as voiced.
+    bool speech = voiced || (speech_like && mic_above_floor);
+    return dialog_trailing_quiet_ms(previous, speech, new_wake, block_ms);
 }
 
 static inline int dialog_capture_silence_ms(bool heard_wake, int voiced_ms, bool recognized)

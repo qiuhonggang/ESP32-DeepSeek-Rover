@@ -301,6 +301,10 @@ static void test_intent(void)
     assert(volume.type == INTENT_VOLUME_SET && volume.volume == 2);
     assert(intent_from_transcript("我说，音量调到2%会怎么样？", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("静音", NULL).volume == 0);
+    volume = intent_from_transcript("把音量调到最大。", NULL);
+    assert(volume.type == INTENT_VOLUME_SET && volume.volume == 100);
+    volume = intent_from_transcript("声音开到100%。", NULL);
+    assert(volume.type == INTENT_VOLUME_SET && volume.volume == 100);
     assert(intent_from_transcript("你能告诉我怎么调大音量吗", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("音量调到101%", NULL).type == INTENT_CHAT);
     intent_t slow = intent_from_transcript("走慢一点", NULL);
@@ -388,9 +392,89 @@ static void test_microphone_filter(void)
     pcm_raise_quiet(weak_phrase, sizeof(weak_phrase) / sizeof(weak_phrase[0]), 120, 640);
     assert(weak_phrase[0] == 375 && weak_phrase[1] == -375);
     assert(voice_wake_gain_floor(&(voice_noise_t){0}) == 280);
-    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 64}) == 160);
-    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 450}) == 280);
+    voice_noise_t room = {.count = 16, .rms = 64};
+    int wake_floor = voice_wake_gain_floor(&room);
+    assert(wake_floor == 104 && voice_noise_gate(&room, 295) == 295);
+    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 16}) == 80);
+    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 450}) == 562);
+    int16_t distant[] = {120, -120, 120, -120};
+    pcm_raise_quiet(distant, sizeof(distant) / sizeof(distant[0]), wake_floor, PCM_GAIN_DEFAULT_Q8);
+    assert(distant[0] == 195 && distant[1] == -195);
+    int16_t wake_voice[] = {120, -120, 120, -120};
+    pcm_raise_wake(wake_voice, sizeof(wake_voice) / sizeof(wake_voice[0]), wake_floor);
+    assert(wake_voice[0] == 300 && wake_voice[1] == -300);
+    int16_t below_gate[] = {90, -90, 90, -90};
+    pcm_raise_wake(below_gate, sizeof(below_gate) / sizeof(below_gate[0]), wake_floor);
+    assert(below_gate[0] > 90 && below_gate[0] < 225);
+    int16_t room_only[] = {64, -64, 64, -64};
+    pcm_raise_wake(room_only, sizeof(room_only) / sizeof(room_only[0]), wake_floor);
+    assert(room_only[0] == 64 && room_only[1] == -64);
+    int16_t peak[1024] = {30000};
+    pcm_raise_wake(peak, sizeof(peak) / sizeof(peak[0]), wake_floor);
+    assert(peak[0] >= 32000);
+    for (int ms = 16; ms <= 32; ms *= 2) {
+        wake_mic_t mic = {0};
+        assert(wake_mic_select(&mic, 112, 120, 116, wake_floor, wake_floor, ms) == WAKE_MIC_MIX);
+        assert(wake_mic_select(&mic, 250, 200, 25, wake_floor, wake_floor, ms) == WAKE_MIC_LEFT);
+        for (int elapsed = 0; elapsed < 2 * WAKE_MIC_HOLD_MS; elapsed += ms) {
+            assert(wake_mic_select(&mic, 200, 250, 25, wake_floor, wake_floor, ms) == WAKE_MIC_LEFT);
+        }
+        for (int remaining = WAKE_MIC_HOLD_MS; remaining > ms; remaining -= ms) {
+            assert(wake_mic_select(&mic, 16, 20, 16, wake_floor, wake_floor, ms) == WAKE_MIC_LEFT);
+        }
+        assert(wake_mic_select(&mic, 16, 20, 16, wake_floor, wake_floor, ms) == WAKE_MIC_MIX);
+        assert(wake_mic_select(&mic, 60, 220, 140, wake_floor, wake_floor, ms) == WAKE_MIC_RIGHT);
+        mic = (wake_mic_t){0};
+        int loud_room_floor = voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 450});
+        assert(wake_mic_select(&mic, 445, 465, 60, loud_room_floor, loud_room_floor, ms) == WAKE_MIC_MIX);
+        assert(wake_mic_select(&mic, 120, 460, 239, wake_floor, loud_room_floor, ms) == WAKE_MIC_LEFT);
+        for (int remaining = WAKE_MIC_HOLD_MS; remaining > ms; remaining -= ms) {
+            assert(wake_mic_select(&mic, 460, 120, 239, loud_room_floor, wake_floor, ms) == WAKE_MIC_LEFT);
+        }
+        assert(wake_mic_select(&mic, 460, 120, 239, loud_room_floor, wake_floor, ms) == WAKE_MIC_RIGHT);
+    }
     puts("PASS microphone high-pass and bounded weak signal gain");
+}
+
+static void test_wake_mic_alignment(void)
+{
+    enum { BLOCK = 256, LAG = 3, PREFIX = WAKE_MIX_MAX_LAG };
+    static const int16_t waveform[] = {0, 470, 760, 760, 470, 0, -470, -760, -760, -470};
+    int16_t signal[3 * BLOCK + PREFIX];
+    uint32_t noise = 1;
+    for (size_t i = 0; i < sizeof(signal) / sizeof(signal[0]); ++i) {
+        noise = 1664525u * noise + 1013904223u;
+        signal[i] = waveform[i % (sizeof(waveform) / sizeof(waveform[0]))] + (int)(noise >> 26) - 32;
+    }
+    const int16_t *front = signal + PREFIX;
+    assert(estimate_wake_mix_lag(front, front, BLOCK, 65) == 0);
+    int16_t silence[BLOCK] = {0};
+    assert(estimate_wake_mix_lag(silence, silence, BLOCK, 65) == 0);
+    assert(estimate_wake_mix_lag(front, silence, BLOCK, 65) == 0);
+    for (int direction = -1; direction <= 1; direction += 2) {
+        const int16_t *left = front - (direction < 0 ? LAG : 0);
+        const int16_t *right = front - (direction > 0 ? LAG : 0);
+        int16_t output[BLOCK], mixed[BLOCK];
+        wake_mix_t mix = {0};
+        assert(!pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
+        int lag = estimate_wake_mix_lag(left + BLOCK, right + BLOCK, BLOCK, 65);
+        assert(lag == direction * LAG);
+        assert(pcm_align_wake_mix(&mix, left + BLOCK, right + BLOCK, BLOCK, lag, output));
+        for (size_t i = 16; i < BLOCK; ++i) assert(output[i] == front[BLOCK + i - LAG]);
+
+        assert(pcm_align_wake_mix(&mix, left + 2 * BLOCK, right + 2 * BLOCK, BLOCK, lag, output));
+        for (size_t i = 0; i < BLOCK; ++i) {
+            assert(output[i] == front[2 * BLOCK + i - LAG]); // Includes samples delayed across the frame boundary.
+            mixed[i] = (left[2 * BLOCK + i] + right[2 * BLOCK + i]) / 2;
+        }
+        int direct_rms = pcm_rms(mixed, BLOCK), aligned_rms = pcm_rms(output, BLOCK);
+        assert(2 * direct_rms > aligned_rms && 5 * direct_rms < 4 * aligned_rms);
+        printf("PASS wake mix alignment at lag %+d: direct RMS %d, aligned RMS %d\n", lag, direct_rms, aligned_rms);
+
+        assert(pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
+        for (size_t i = 16; i < BLOCK; ++i) assert(output[i] == (left[i] + right[i]) / 2);
+        assert(!pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
+    }
 }
 
 static void test_asr_window(void)
@@ -464,9 +548,9 @@ static void test_speaker_output(void)
     pcm[0] = INT16_MIN;
     pcm_speaker_render(&speaker, pcm, 1, 1, false, false, 25, stereo);
     assert(stereo[0] / 65536 < -16370 && stereo[0] / 65536 >= -16384);
-    pcm_speaker_render(&speaker, pcm + 1, FRAMES - 1, FRAMES - 1, false, false, 75, stereo);
-    pcm_speaker_render(&speaker, pcm, 1, 1, false, false, 75, stereo);
-    assert(stereo[0] == INT32_MIN && stereo[1] == INT32_MIN);
+    pcm_speaker_render(&speaker, pcm + 1, FRAMES - 1, FRAMES - 1, false, false, 100, stereo);
+    pcm_speaker_render(&speaker, pcm, 1, 1, false, false, 100, stereo);
+    assert(stereo[0] > INT32_MIN && stereo[0] / 65536 < -30000 && stereo[1] == stereo[0]);
     puts("PASS speaker startup silence, fades, zero volume and transient headroom");
 }
 
@@ -678,6 +762,20 @@ static void test_dialog_window(void)
         }
         assert(dialog_trailing_quiet_ms(quiet, true, false, block_ms) == 0);
         assert(dialog_trailing_quiet_ms(quiet, false, false, block_ms) == DIALOG_WAKE_ACK_QUIET_MS);
+
+        int wake_quiet = dialog_wake_quiet_ms(700, false, false, false, true, block_ms);
+        for (int elapsed = block_ms; elapsed <= DIALOG_WAKE_ACK_QUIET_MS; elapsed += block_ms) {
+            wake_quiet = dialog_wake_quiet_ms(wake_quiet, false, false, false, false, block_ms);
+            assert(wake_quiet == elapsed && dialog_rewake_only(true, elapsed - wake_quiet, false));
+        }
+        wake_quiet = 0;
+        for (int elapsed = block_ms; elapsed <= 224; elapsed += block_ms) {
+            wake_quiet = dialog_wake_quiet_ms(wake_quiet, false, true, true, false, block_ms);
+            assert(wake_quiet == 0); // Under ordinary VAD gate, but sustained after the wake.
+        }
+        assert(!dialog_rewake_only(true, 224 - wake_quiet, false));
+        assert(dialog_wake_quiet_ms(64, false, false, true, false, block_ms) == 64 + block_ms);
+        assert(dialog_wake_quiet_ms(64, false, true, false, false, block_ms) == 64 + block_ms);
     }
     assert(!dialog_rewake_only(false, 0, false));
     assert(dialog_rewake_only(true, 0, false));
@@ -785,7 +883,7 @@ static void test_barge_in(void)
 
     // A weak syllable between louder ones does not reset the onset. Once the
     // echo has drained, speech below the onset level can confirm recording.
-    for (int i = 0; i < 24; ++i) assert(!barge_in_step(&barge, 480, true, 530, 32));
+    while (barge.retry_ms > 0) assert(!barge_in_step(&barge, 480, true, 530, 32));
     assert(!barge_in_step(&barge, 1400, true, 530, 32));
     assert(!barge_in_step(&barge, 450, false, 530, 32));
     for (int elapsed = 32; elapsed < BARGE_VOICE_START_MS; elapsed += 32) {
@@ -853,12 +951,14 @@ static void test_tts_segments(void)
 
 static void test_sonar_clearance(void)
 {
-    assert(sonar_classify(false, 0, false) == SONAR_OPEN);
-    assert(sonar_classify(false, 38000, false) == SONAR_OPEN);
-    assert(sonar_classify(false, 1160, false) == SONAR_DISTANCE);
-    assert(sonar_classify(false, 45, false) == SONAR_FAULT);
-    assert(sonar_classify(true, 0, false) == SONAR_FAULT);
-    assert(sonar_classify(false, 0, true) == SONAR_FAULT);
+    assert(sonar_classify(0, false, 0) == SONAR_OPEN);
+    assert(sonar_classify(38000, false, 0) == SONAR_OPEN);
+    assert(sonar_classify(0, true, 49000) == SONAR_OPEN);
+    assert(sonar_classify(0, true, SONAR_STUCK_HIGH_US - 1) == SONAR_OPEN);
+    assert(sonar_classify(0, true, SONAR_STUCK_HIGH_US) == SONAR_HELD);
+    assert(sonar_classify(1160, false, 0) == SONAR_DISTANCE);
+    assert(sonar_classify(45, false, 0) == SONAR_FAULT);
+    assert(sonar_classify(0, true, 0) == SONAR_FAULT);
     assert(!sonar_obstacle(SONAR_OPEN, -1, 10));
     assert(!sonar_obstacle(SONAR_DISTANCE, 10, 10));
     assert(sonar_obstacle(SONAR_DISTANCE, 9, 10));
@@ -886,10 +986,12 @@ static void test_continuous_drive(void)
     target = drive_limit((drive_target_t){-200, 197}, 200, DRIVE_REVERSE_MAX);
     assert(target.left == -200 && target.right == 197);
     assert(!drive_front_blocked(SONAR_DISTANCE, 11, 10));
-    assert(drive_front_blocked(SONAR_DISTANCE, 10, 10));
+    assert(!drive_front_blocked(SONAR_DISTANCE, 10, 10));
+    assert(drive_front_blocked(SONAR_DISTANCE, 9, 10));
     assert(!drive_front_blocked(SONAR_OPEN, -1, 10));
     assert(drive_front_blocked(SONAR_PENDING, -1, 10));
     assert(drive_front_blocked(SONAR_FAULT, -1, 10));
+    assert(drive_front_blocked(SONAR_HELD, -1, 10));
     assert(drive_front_blocked(SONAR_STALE, -1, 10));
     assert(drive_input_fresh(DRIVE_WEB_LEASE_US - 1, DRIVE_WEB_LEASE_US));
     assert(!drive_input_fresh(DRIVE_WEB_LEASE_US, DRIVE_WEB_LEASE_US));
@@ -984,6 +1086,7 @@ int main(void)
     test_intent();
     test_speech_direction();
     test_microphone_filter();
+    test_wake_mic_alignment();
     test_speaker_output();
     test_asr_window();
     test_speech_focus();

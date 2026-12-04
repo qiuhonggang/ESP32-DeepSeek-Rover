@@ -89,7 +89,7 @@ static portMUX_TYPE state_lock = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE reference_lock = portMUX_INITIALIZER_UNLOCKED;
 static audio_status_t telemetry;
 static atomic_int volume;
-static uint32_t turn_id, rendered_turn_id;
+static uint32_t turn_id;
 static uint32_t next_id;
 static bool dialog_active;
 static dialog_window_t dialog_window;
@@ -103,7 +103,7 @@ static struct {
     size_t buffer_initial_samples;
     uint32_t generation, submitted_eof;
     unsigned tone_sample;
-    bool active, ended, started, isolated, buffering, in_flight;
+    bool active, ended, started, isolated, buffering, in_flight, cloud_stream;
 } play;
 static uint32_t finished_approach_prompt;
 static int16_t *play_pcm;
@@ -133,6 +133,7 @@ static const int16_t *raw_preroll_frame(unsigned index)
 static struct {
     int32_t rx[MAX_FRAME * 2], tx[MAX_FRAME * 2];
     int16_t wake[2048] __attribute__((aligned(16)));
+    int16_t wake_aligned[MAX_FRAME];
     int16_t mic_l[MAX_FRAME], mic_r[MAX_FRAME];
     int16_t mono[MAX_FRAME] __attribute__((aligned(16)));
     int16_t reference[MAX_FRAME] __attribute__((aligned(16)));
@@ -204,6 +205,7 @@ static void clear_play(playback_result_t result)
     play.ended = false;
     play.started = false;
     play.in_flight = false;
+    play.cloud_stream = false;
     telemetry.speaking = false;
 }
 
@@ -248,7 +250,6 @@ bool audio_listen_once(bool asr_only, bool compare_asr)
 static uint32_t next_turn_locked(void)
 {
     if (++next_id > INT32_MAX) next_id = 1;
-    rendered_turn_id = 0;
     return next_id;
 }
 
@@ -324,12 +325,17 @@ void audio_recover_playback(uint32_t id)
     taskEXIT_CRITICAL(&state_lock);
 }
 
-bool audio_discard_unheard_play(uint32_t id)
+bool audio_prepare_playback_retry(uint32_t id)
 {
     taskENTER_CRITICAL(&state_lock);
-    bool retry = id && turn_id == id && !telemetry.listening && rendered_turn_id != id &&
-                 (!play.active || (play.id == id && !play.in_flight));
-    if (retry && play.active) clear_play(PLAYBACK_CLOUD_ERROR);
+    bool retry = id && turn_id == id && !telemetry.listening && !force_listen &&
+                 (!play.active || play.id == id) &&
+                 !(play.id == id && telemetry.playback_result == PLAYBACK_I2S_ERROR);
+    if (retry) {
+        if (play.active) clear_play(PLAYBACK_CLOUD_ERROR);
+        dialog_window = (dialog_window_t){0};
+        response_pending = true;
+    }
     taskEXIT_CRITICAL(&state_lock);
     return retry;
 }
@@ -342,10 +348,10 @@ bool audio_turn_is_current(uint32_t id)
     return current;
 }
 
-static bool begin_play(uint32_t id, bool isolated, size_t start_samples, const atomic_bool *cancelled)
+static bool begin_play(uint32_t id, bool isolated, size_t start_samples, bool cloud_stream, const atomic_bool *cancelled)
 {
     taskENTER_CRITICAL(&state_lock);
-    bool accepted = (!cancelled || !atomic_load(cancelled)) && initialized && !telemetry.listening && !play.active &&
+    bool accepted = (!cancelled || !atomic_load(cancelled)) && initialized && !telemetry.listening && !force_listen && !play.active &&
                     (id == 0 || id == TEST_TONE_ID || id == WAKE_CUE_ID || id == turn_id);
     if (accepted) {
         play.id = id;
@@ -358,6 +364,7 @@ static bool begin_play(uint32_t id, bool isolated, size_t start_samples, const a
         play.active = true;
         play.started = false;
         play.isolated = isolated;
+        play.cloud_stream = cloud_stream;
         play.ended = id == TEST_TONE_ID;
         play.buffering = id != TEST_TONE_ID;
     }
@@ -367,17 +374,17 @@ static bool begin_play(uint32_t id, bool isolated, size_t start_samples, const a
 
 bool audio_begin_play(uint32_t id, bool isolated)
 {
-    return begin_play(id, isolated, PLAY_START_SAMPLES, NULL);
+    return begin_play(id, isolated, PLAY_START_SAMPLES, false, NULL);
 }
 
-bool audio_begin_stream_play(uint32_t id)
+bool audio_begin_cloud_play(uint32_t id, bool websocket)
 {
-    return begin_play(id, false, STREAM_PLAY_START_SAMPLES, NULL);
+    return begin_play(id, false, websocket ? STREAM_PLAY_START_SAMPLES : PLAY_START_SAMPLES, true, NULL);
 }
 
 bool audio_begin_local_play(uint32_t id, const atomic_bool *cancelled)
 {
-    return begin_play(id, false, LOCAL_PLAY_START_SAMPLES, cancelled);
+    return begin_play(id, false, LOCAL_PLAY_START_SAMPLES, false, cancelled);
 }
 
 bool audio_test_tone(void)
@@ -388,7 +395,7 @@ bool audio_test_tone(void)
 void audio_set_volume(int value)
 {
     if (value < 0) value = 0;
-    if (value > 75) value = 75;
+    if (value > SPEAKER_MAX_VOLUME) value = SPEAKER_MAX_VOLUME;
     atomic_store(&volume, value);
 }
 
@@ -664,6 +671,9 @@ static speaker_block_t fill_output(int64_t now)
     if (play.active && (!play.paused_id || play.id != play.paused_id)) {
         bool finished = play.ended && !play.length && !play.in_flight &&
             (!play.started || (!release_pending && speaker_dma_drained(eof, play.submitted_eof, tx_dma_depth)));
+        // Flash can still be generating text while the cloud PCM queue is empty.
+        // The network producer owns the stall timeout for that stream.
+        bool timed_out = !play.cloud_stream && now - play.last_rx > PLAY_IDLE_US;
         if (play.id != TEST_TONE_ID && !play.ended && play.started &&
             !play.buffering && play.length < (size_t)frame) {
             play.buffering = true;
@@ -706,7 +716,7 @@ static speaker_block_t fill_output(int64_t now)
                 else block.first_wake_reply = play.wake_dialog_id != 0;
             }
             play.started = true;
-        } else if (finished || now - play.last_rx > PLAY_IDLE_US) {
+        } else if (finished || timed_out) {
             completed = play.id;
             drained = finished;
             if (drained && dialog_active) {
@@ -981,6 +991,11 @@ static void setup_wake(srmodel_list_t *models)
         wake_model = NULL;
         ESP_LOGE("audio", "WakeNet unavailable. Check that srmodels.bin was flashed.");
     } else {
+        if (wake->get_det_threshold && wake->set_det_threshold) {
+            float original = wake->get_det_threshold(wake_model, 1);
+            if (original > 0.6f && original <= 1.0f)
+                wake->set_det_threshold(wake_model, original - 0.035f, 1);
+        }
         ESP_LOGI("audio", "WakeNet ready: %s (%s)", choice->phrase, name);
     }
 }
@@ -1000,7 +1015,7 @@ static bool keyword_detected(const int16_t *pcm, int gain_floor_rms)
         wake_used += count;
         offset += count;
         if (wake_used == wake_frame) {
-            pcm_raise_quiet(audio_buffers->wake, wake_frame, gain_floor_rms, PCM_GAIN_DEFAULT_Q8);
+            pcm_raise_wake(audio_buffers->wake, wake_frame, gain_floor_rms);
             detected |= wake->detect(wake_model, audio_buffers->wake) > 0;
             wake_used = 0;
         }
@@ -1093,7 +1108,6 @@ static void output_result(speaker_block_t block, bool ok, bool submitted_pcm)
         if (ok && submitted_pcm && block.first_wake_reply)
             telemetry.wake_cue_submit_ms = (esp_timer_get_time() - play.last_rx) / 1000;
         if (submitted_pcm && block.first_turn) {
-            rendered_turn_id = block.first_turn;
             if (play.first_rx) telemetry.play_buffer_ms = (esp_timer_get_time() - play.first_rx) / 1000;
         }
         if (ok) {
@@ -1133,10 +1147,12 @@ static void audio_task(void *unused)
     (void)unused;
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
     unsigned ring = 0, ring_size = 0, seen_reset = 0;
-    int quiet_ms = 0, capture_ms = 0, speech_ms = 0, capture_peak = 0;
+    int quiet_ms = 0, wake_quiet_ms = 0, capture_ms = 0, speech_ms = 0, capture_peak = 0;
     dialog_voice_t driving_voice = {0};
     unsigned driving_frames = 0, dialog_frames = 0;
-    voice_noise_t voice_noise = {0};
+    voice_noise_t voice_noise = {0}, wake_left_noise = {0}, wake_right_noise = {0}, wake_mix_noise = {0};
+    wake_mic_t wake_mic = {0};
+    wake_mix_t wake_mix = {0};
     bool heard_wake = false;
     int64_t last_keyword_at = 0;
     speech_focus_t focus = {0};
@@ -1268,7 +1284,14 @@ static void audio_task(void *unused)
         const int16_t *unseparated = voice == audio_buffers->array_output.samples ? audio_buffers->mono : voice;
         int level = voice == audio_buffers->mic_l ? left : voice == audio_buffers->mic_r ? right : pcm_rms(voice, frame);
         int focus_level = unseparated == voice ? level : pcm_rms(unseparated, frame);
-        if (!active && !playing && !echo_path) voice_noise_sample(&voice_noise, level);
+        int mix_rms = 0;
+        if (!active && !playing && !echo_path) {
+            mix_rms = unseparated == audio_buffers->mono ? focus_level : pcm_rms(audio_buffers->mono, frame);
+            voice_noise_sample(&voice_noise, level);
+            voice_noise_sample(&wake_left_noise, left);
+            voice_noise_sample(&wake_right_noise, right);
+            voice_noise_sample(&wake_mix_noise, mix_rms);
+        }
         listen_mode_t forced;
         uint32_t old = 0;
         bool reset = false;
@@ -1323,8 +1346,7 @@ static void audio_task(void *unused)
             next_wake = now + WAKE_DRAIN_US;
         }
 
-        // WakeNet hears the original mix before the separated signal catches
-        // up. Anchor source level to that same mix during and after the wake.
+        // Anchor direction and speaker focus to the unseparated audio track.
         bool clean_direction = !playing && !echo_path && allow_voice_trigger;
         speech_observation_t observation = {.rms = clean_direction ? focus_level : 0, .lag = SPEECH_LAG_UNKNOWN};
         int lag;
@@ -1370,8 +1392,42 @@ static void audio_task(void *unused)
         // Never use playback or its echo tail as keyword input.
         bool check_keyword = allow_voice_trigger && !playing && !echo_path &&
                              (active ? capture_ms < CAPTURE_LIMIT_MS && capture_can_rewake && !heard_wake : now >= next_wake);
-        int wake_floor = voice_wake_gain_floor(&voice_noise);
-        bool detected = keyword_detected(check_keyword ? unseparated : NULL, wake_floor);
+        int left_wake_floor = voice_wake_gain_floor(&wake_left_noise);
+        int right_wake_floor = voice_wake_gain_floor(&wake_right_noise);
+        int wake_floor = voice_wake_gain_floor(&wake_mix_noise);
+        const int16_t *wake_input = NULL;
+        if (check_keyword) {
+            if (active) {
+                mix_rms = unseparated == audio_buffers->mono ? focus_level : pcm_rms(audio_buffers->mono, frame);
+            }
+            wake_mic_channel_t channel = wake_mic_select(&wake_mic, left, right, mix_rms,
+                                                        left_wake_floor, right_wake_floor, block_ms);
+            wake_input = audio_buffers->mono;
+            if (channel == WAKE_MIC_MIX) {
+                int stronger = left > right ? left : right;
+                int lag = 0;
+                // Check for a delay only on a quiet, balanced pair that loses energy in the mix.
+                if (left >= left_wake_floor && right >= right_wake_floor && stronger < 1400 &&
+                    2 * left <= 3 * right && 2 * right <= 3 * left && 5 * mix_rms < 4 * stronger) {
+                    lag = estimate_wake_mix_lag(audio_buffers->mic_l, audio_buffers->mic_r,
+                                                frame, robot_config.mic_spacing_mm);
+                }
+                if (pcm_align_wake_mix(&wake_mix, audio_buffers->mic_l, audio_buffers->mic_r,
+                                       frame, lag, audio_buffers->wake_aligned)) {
+                    wake_input = audio_buffers->wake_aligned;
+                    int side_floor = left_wake_floor > right_wake_floor ? left_wake_floor : right_wake_floor;
+                    if (wake_floor < side_floor) wake_floor = side_floor;
+                }
+            } else {
+                wake_mix = (wake_mix_t){0};
+                wake_input = channel == WAKE_MIC_LEFT ? audio_buffers->mic_l : audio_buffers->mic_r;
+                wake_floor = channel == WAKE_MIC_LEFT ? left_wake_floor : right_wake_floor;
+            }
+        } else {
+            wake_mic = (wake_mic_t){0};
+            wake_mix = (wake_mix_t){0};
+        }
+        bool detected = keyword_detected(wake_input, wake_floor);
         bool keyword = check_keyword && detected;
         if (keyword) last_keyword_at = esp_timer_get_time();
         if (keyword && !forced && (!active || !heard_wake)) focus = focus_from_wake(ring, ring_size, block_ms);
@@ -1431,6 +1487,12 @@ static void audio_task(void *unused)
                     speech_ms += block_ms;
                 }
                 quiet_ms = dialog_trailing_quiet_ms(quiet_ms, voiced, new_keyword, block_ms);
+                if (heard_wake) {
+                    // Use the clearer side as evidence for a faint continued command.
+                    bool faint_voice = left >= left_wake_floor || right >= right_wake_floor;
+                    wake_quiet_ms = dialog_wake_quiet_ms(wake_quiet_ms, voiced, speech_like && !rejected,
+                                                        faint_voice, new_keyword, block_ms);
+                }
                 if (capture_uploaded && !(ready && send_pcm(active, rejected ? wake_silence : voice,
                                                             rejected ? wake_silence : unseparated))) {
                     send_event(UP_ABORT, active, DIR_UNKNOWN);
@@ -1441,22 +1503,24 @@ static void audio_task(void *unused)
             voice_command_t candidate = current_voice_command(match);
             int voiced_after_match_ms = (int)match.voiced_after_match_ms;
             bool short_candidate = candidate != VOICE_CMD_NONE && candidate != VOICE_CMD_NON_MOTION;
-            int wake_body_ms = capture_ms - quiet_ms - wake_at_ms;
-            bool weak_wake = capture_uploaded && speech_ms == DIALOG_TRIGGER_MS &&
-                             focus.rms > 0 && focus.rms < 280;
-            bool standalone_wake = !weak_wake &&
-                dialog_rewake_only(heard_wake, wake_body_ms, candidate != VOICE_CMD_NONE);
+            int ending_quiet_ms = heard_wake ? wake_quiet_ms : quiet_ms;
+            int wake_body_ms = capture_ms - ending_quiet_ms - wake_at_ms;
+            bool standalone_wake = dialog_rewake_only(heard_wake, wake_body_ms, candidate != VOICE_CMD_NONE);
             int silence = dialog_capture_silence_ms(heard_wake, speech_ms, short_candidate);
             if (standalone_wake) silence = DIALOG_WAKE_ACK_QUIET_MS;
             bool capped = capture_ms >= CAPTURE_LIMIT_MS;
-            bool ending = capped || quiet_ms >= silence;
-            if (!ending) decode_end = 0;
-            if (capped && !decode_deadline) decode_deadline = now + COMMAND_DRAIN_LIMIT_US;
+            bool ending = capped || ending_quiet_ms >= silence;
+            if (!ending) {
+                decode_end = 0;
+                decode_deadline = 0;
+            } else if (!decode_deadline) {
+                decode_deadline = now + COMMAND_DRAIN_LIMIT_US;
+            }
             // A stalled model must not hold an entire offline turn forever.
             // A pending decoder cannot already have a command (matches are terminal).
             if ((!capture_local && !capture_uploaded) ||
                 (ending && (!capture_local || voice_commands_settled(match, &decode_end) ||
-                            (capped && now >= decode_deadline)))) {
+                            now >= decode_deadline))) {
                 // Wait for the utterance to end. Leave longer phrases and
                 // continued speech to ASR even if the decoder found a word.
                 int max_command_ms = heard_wake ? WAKE_PREROLL_MS + 1360 : 1550;
@@ -1742,7 +1806,7 @@ static void audio_task(void *unused)
                 }
                 wake_at_ms = new_wake ? capture_ms : 0;
                 focus_shift_ms = 0;
-                quiet_ms = 0;
+                quiet_ms = wake_quiet_ms = 0;
                 capture_peak = level;
                 speech_ms = voice_barge ? BARGE_VOICE_START_MS + BARGE_VOICE_CONFIRM_MS :
                             new_wake || next_question || driving_speech ? DIALOG_TRIGGER_MS : 0;

@@ -13,6 +13,11 @@ typedef enum {
     VOICE_CMD_APPROACH,
     VOICE_CMD_EMERGENCY,
     VOICE_CMD_SUSTAIN,
+    VOICE_CMD_LOUDER,
+    VOICE_CMD_SOFTER,
+    VOICE_CMD_MUTE,
+    VOICE_CMD_RESTORE_VOLUME,
+    VOICE_CMD_MAX_VOLUME,
 } voice_command_t;
 
 typedef struct {

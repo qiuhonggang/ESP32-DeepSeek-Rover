@@ -17,11 +17,13 @@ def section(first, following):
 
 with tempfile.TemporaryDirectory(prefix="rover-recording-") as directory:
     work = Path(directory)
-    (work / "cloud_types.inc").write_text(section("typedef enum { JOB_VOICE", "static utterance_t recording;"))
+    (work / "model_path.h").write_text("#pragma once\ntypedef struct srmodel_list srmodel_list_t;\n")
+    (work / "cloud_types.inc").write_text('#include "voice_commands.h"\n' +
+                                         section("typedef enum { JOB_VOICE", "static utterance_t recording;"))
     (work / "cloud_capture.inc").write_text(
         section("static void release_payload(", "bool cloud_debug_text(")
         + section("bool cloud_uplink(", "static bool current(")
-        + section("static int request_transcript(", "static bool chat(")
+        + section("static int request_transcript(", "static const char *flash_finish_failure(")
     )
     (work / "esp_heap_caps.h").write_text("""
 #pragma once

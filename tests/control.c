@@ -405,6 +405,11 @@ static void delayed_web_input(void)
     assert(!control_web_update(FORWARD, 100, session, current, now / 1000));
     assert(!control_web_start(FORWARD, 100, session, current, now / 1000));
     assert(!chassis.moving);
+    assert(control_web_start(FORWARD, 100, session + 1, current, now / 1000));
+    now += DRIVE_WEB_LEASE_US;
+    assert(control_web_start(FORWARD, 100, session + 2, current, now / 1000));
+    assert(!control_web_keep(session + 1, current, now / 1000));
+    control_web_release(session + 2, current);
     puts("PASS delayed browser commands retain their original expiry and cannot restart after release");
 }
 
@@ -493,7 +498,29 @@ static void sustained_and_scans(void)
     chassis.sonar = SONAR_OPEN;
     assert(nav_roam_for_turn(130, 0));
     planner_step();
-    assert(chassis.moving);
+    assert(chassis.moving && chassis.last_action == FORWARD && !chassis.duration_ms);
+    planner_step();
+    assert(chassis.moving && chassis.last_action == FORWARD);
+    // Even if the obstacle no longer reflects after braking, detour once.
+    chassis.result = MOTION_ABORTED;
+    chassis.stop_reason = "obstacle";
+    chassis.moving = false;
+    planner_step();
+    ++chassis.measurement;
+    chassis.sample_age_ms = 0;
+    now += 200000;
+    planner_step();
+    assert(chassis.moving && (chassis.last_action == LEFT || chassis.last_action == RIGHT));
+    chassis.sonar = SONAR_DISTANCE;
+    chassis.cm = 4;
+    chassis.result = MOTION_ABORTED;
+    chassis.stop_reason = "obstacle";
+    chassis.moving = false;
+    planner_step();
+    ++chassis.measurement;
+    now += 200000;
+    planner_step();
+    assert(chassis.moving && chassis.last_action == BACK && chassis.duration_ms == ROAM_BACKOFF_MS);
     chassis.sonar = SONAR_FAULT;
     planner_step();
     assert(!chassis.moving && chassis.armed && !nav_continuous_active());
@@ -540,7 +567,7 @@ static void sustained_and_scans(void)
     }
     assert(observed);
     control_stop(SRC_WEB, false);
-    puts("PASS sustained forward across planner gaps, sonar faults, and retrying a failed map scan");
+    puts("PASS sustained forward, roam turns after an intermittent obstacle, close backoff, and failed map scan retry");
 }
 
 static char map_cell(cell_pos_t cell)

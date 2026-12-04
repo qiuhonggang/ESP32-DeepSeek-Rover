@@ -55,12 +55,12 @@ esp_err_t ledc_set_duty(int mode, int channel, uint32_t value);
 esp_err_t ledc_update_duty(int mode, int channel);
 uint32_t ulTaskNotifyTake(int clear, TickType_t ticks);
 int64_t esp_timer_get_time(void);
+void vTaskDelayUntil(TickType_t *next, TickType_t period);
 #define ledc_stop(mode, channel, level) ledc_set_duty(mode, channel, level)
 #define xTaskNotifyGive(task) ((void)(task))
 #define vTaskNotifyGiveFromISR(task, higher) ((void)(task), (void)(higher))
 #define xTaskGetCurrentTaskHandle() ((TaskHandle_t)1)
 #define xTaskGetTickCount() 0
-#define vTaskDelayUntil(next, delay) ((void)(next), (void)(delay))
 #define esp_rom_delay_us(delay) ((void)(delay))
 #define esp_err_to_name(error) ((void)(error), "fake error")
 #define gpio_config(config) ((void)(config), ESP_OK)

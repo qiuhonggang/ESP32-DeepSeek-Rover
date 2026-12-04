@@ -202,6 +202,7 @@ bool control_web_start(action_t action, int speed, int session, int request_epoc
     drive_target_t target = remote_target(action, speed);
     if (session <= 0 || !drive_has_input(target)) return false;
     control_lock();
+    control_tick_locked();
     uint32_t ticket = 0;
     if (control_motion_available_locked() && nav_planner_idle_locked() &&
         request_epoch == epoch && !session_retired(session)) {

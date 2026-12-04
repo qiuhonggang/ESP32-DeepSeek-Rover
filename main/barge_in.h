@@ -2,7 +2,7 @@
 #include <stdbool.h>
 
 enum {
-    BARGE_VOICE_START_MS = 96,
+    BARGE_VOICE_START_MS = 160,
     BARGE_VOICE_GAPS_MS = 64,
     BARGE_VOICE_CONFIRM_MS = 96,
     BARGE_ECHO_SETTLE_MS = 96,
@@ -53,7 +53,7 @@ static inline bool barge_in_step(barge_in_t *state, int rms, bool speech, int th
         state->silent_mic_ms = state->candidate_gaps_ms = 0;
         if (state->candidate_peak > state->echo_rms) state->echo_rms = state->candidate_peak;
         state->candidate_peak = 0;
-        state->retry_ms = 384;
+        state->retry_ms = state->wake_reply ? 384 : 1200;
         return false;
     }
 

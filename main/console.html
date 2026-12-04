@@ -148,7 +148,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
   <button id="set_clock" type="button" hidden>用当前手机或电脑时间校时</button>
   <div class="row"><button data-command="listen" class="primary">手动听一句</button><button data-command="stop_audio">停止语音</button></div>
       <label class="volume-control">播报音量 <output id="volume_display" for="live_volume">—</output>
-        <input id="live_volume" type="range" min="0" max="75" value="28">
+        <input id="live_volume" type="range" min="0" max="100" value="28">
       </label>
 </section>
 <details id="voice_details"><summary>录音、耗时与故障详情</summary><dl>
@@ -303,7 +303,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
           <label>双麦拾音孔中心距（mm）<input name="mic_spacing_mm" type="number" min="40" max="220" required></label>
           <label>收音门限（RMS）<input name="vad_rms" type="number" min="50" max="3500" required></label>
           <label>播报中插话门限（RMS）<input name="barge_rms" type="number" min="80" max="4500" required></label>
-          <label>播报音量（%）<input name="volume" type="number" min="0" max="75" required></label>
+          <label>播报音量（%）<input name="volume" type="number" min="0" max="100" required></label>
           <label>回声参考延迟帧<input name="ref_delay" type="number" min="0" max="3" required></label>
         </div>
         <label class="check"><input type="checkbox" name="quiet_pwm">降低电机啸叫（24 kHz 慢衰减，关闭时为 1 kHz）</label>
@@ -366,18 +366,22 @@ const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐
   forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距异常或采样过期，已停',
   approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
   approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
-  roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_measuring:'正在重新测距',
+  roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_backing:'前方太近，短距后退腾出转向空间',roam_measuring:'正在重新测距',
   roam_wait_clear:'前方太近或没有通道，等待空间',roam_no_route:'附近没有可确认的路线，已停车',
   roam_pose_lost:'行驶中断，地图位置需重新对齐',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
   drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
   asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_offline:'离线，需联网判断这句话',intent_done:'语音意图测试完成',tts_done:'播报测试完成',rewake:'已重新唤醒',
   interrupted:'已打断',audio_abort:'录音未提交',asr_error:'识别请求失败',asr_empty:'识别服务未转出文字',
-  no_memory:'内存不足，本轮未完成',reply_too_long:'回复超过本机容量',reply_incomplete:'云端回复达到长度上限',history_error:'对话记录保存失败',
+  no_memory:'内存不足，本轮未完成',reply_too_long:'回复超过本机容量',reply_incomplete:'Flash 达到长度限制',
+  reply_filtered:'Flash 回复被内容过滤',flash_generation_stopped:'Flash 生成中止',flash_stream_timeout:'Flash 长时间没有返回新文字',
+  flash_stream_incomplete:'Flash 文本流提前结束',history_error:'对话记录保存失败',
   local_command:'本地指令完成',silent_command:'语音指令已处理',asr_response:'识别响应不完整或格式异常',flash_error:'Flash 失败',
   sse_line_too_long:'云端流式数据过长，本轮回复未完成',tts_error:'合成失败',
+  tts_retry:'语音流中断，正在重新播报',tts_stream_incomplete:'语音流未完整返回',
+  tts_playback_error:'语音未完整送达喇叭',tts_audio_too_long:'合成音频超过本机容量',
   tts_timeout:'本地合成超时，可发起下一轮',tts_busy:'上一次本地合成仍在结束，暂时无法播报'};
-const cloudActive = new Set(['listening','asr','flash','tts','speaking']);
+const cloudActive = new Set(['listening','asr','flash','tts','speaking','tts_retry']);
 const voiceCommands = new Set(['listen','tone','wake_feedback','stop_audio','debug_asr','debug_chat','debug_tts','debug_stream','debug_intent','volume']);
 const cloudTests = '[data-command=debug_asr],[data-command=debug_chat],[data-command=debug_stream],[data-command=debug_intent]';
 const ttsPaths = {deepseek_ws:'DeepSeek WebSocket',deepseek_http:'DeepSeek HTTP',local:'乐鑫本地合成'};
@@ -566,22 +570,23 @@ function buttons(selector, disabled) {
 }
 function renderSonar(s, scope) {
   const reading = s.valid ? s.cm + ' cm' :
-    ({open:'量程内无回波',fault:'回波信号异常',stale:'采样已过期',pending:'待首次采样'})[s.sonar_state] || '无有效回波';
-  const gate = s.drive_blocked
+    ({open:'量程外或无回波',held:'超量程回波未结束',fault:'回波信号异常',stale:'采样已过期',pending:'待首次采样'})[s.sonar_state] || '无有效回波';
+  const gate = s.sonar_state === 'held' ? '测距暂不可用 · 可手动遥控' : s.drive_blocked
     ? ({distance:'近距离障碍 · 只能后退',fault:'回波信号异常 · 只能后退',
         stale:'测距过期 · 只能后退',pending:'等待测距 · 只能后退'})[s.sonar_state]
     : '可前进';
   if (scope === 'drive') {
-    show('drive_distance', s.valid ? reading : s.sonar_state === 'open' ? '无回波' : reading);
+    show('drive_distance', reading);
     show('drive_limit', s.stop_cm + ' cm');
     byId('clearance').hidden = !s.valid;
     if (s.valid) byId('clearance').value = Math.min(200, s.cm);
-    show('drive_gate', s.sonar_state === 'open' ? '本轮未收到回波，允许前进' : gate || '等待测距');
+    show('drive_gate', s.sonar_state === 'open' ? '量程内未检测到障碍，允许前进' : gate || '等待测距');
     return;
   }
   show('sonar', reading);
   show('sonar_gate', gate || '测距状态未知');
-  show('sonar_echo', s.echo_us > 0 ? s.echo_us + ' µs' : s.sonar_state === 'fault' ? '回波信号异常' : '未收到回波');
+  show('sonar_echo', s.sonar_state === 'held' ? 'Echo 持续高电平' :
+    s.echo_us > 0 ? s.echo_us + ' µs' : s.sonar_state === 'fault' ? '回波信号异常' : '无有效脉宽');
   show('sonar_seq', s.sample_age_ms >= 0 ? '#' + s.measurement + ' · ' + s.sample_age_ms + ' ms 前' : '待首次采样');
   show('sonar_limit', s.stop_cm + ' cm');
   if (s.sample_age_ms >= 0 && s.measurement !== lastMeasurement) {
@@ -697,6 +702,7 @@ function renderVoiceDetails(s, cloud) {
       '语音速度档 ' + paces[cloud.voice_pace]].join(' · ') : '—');
   const stages = [
     ttsPaths[cloud.tts_path],
+    cloud.tts_retried && '已尝试 HTTP 重新播报',
     cloud.first_play_ms && (cloud.asr_ms ? '说完→I²S ' : '开始→I²S ') + cloud.first_play_ms + ' ms',
     cloud.asr_ms && 'ASR ' + cloud.asr_ms + ' ms',
     cloud.flash_first_ms && 'Flash 首段 ' + cloud.flash_first_ms + ' ms',
@@ -710,6 +716,7 @@ function renderVoiceDetails(s, cloud) {
     '输入 ' + cloud.prompt_tokens + ' · 输出 ' + cloud.completion_tokens +
     (cloud.cached_tokens >= 0 ? ' · 缓存命中 ' + cloud.cached_tokens : '') : '—');
   show('wake', (s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
+    (s.wake_ready ? ' · WakeNet 命中 ' + (s.unseparated_wakes || 0) + ' 次 · 提示音入队 ' + (s.wake_cue || 0) + ' 次' : '') +
     (s.wake_ack_ms ? ' · 上次唤醒命中到应答确认 ' + s.wake_ack_ms + ' ms' : '') +
     (s.wake_cue_submit_ms ? ' · 应答音入队到提交播放 ' + s.wake_cue_submit_ms + ' ms' : '') +
     (s.require_wake ? ' · 每句话都要唤醒' : '') +
@@ -740,7 +747,9 @@ function renderVoice(s, detail) {
   clockButton.hidden = !s.wifi || s.clock !== false;
   clockButton.disabled = clockSyncPending;
   const localStatus = cloud.tts_path === 'local' && ['tts','speaking','tts_done','tts_error','tts_busy','tts_timeout','interrupted'].includes(cloud.phase);
-  if (['no_memory','reply_too_long','reply_incomplete','sse_line_too_long','tts_timeout','history_error','intent_offline','intent_done'].includes(cloud.phase)) show('cloud', cloudLabels[cloud.phase]);
+  if (['no_memory','reply_too_long','reply_incomplete','reply_filtered','flash_generation_stopped',
+    'flash_stream_timeout','flash_stream_incomplete','sse_line_too_long','tts_timeout','history_error',
+    'intent_offline','intent_done'].includes(cloud.phase)) show('cloud', cloudLabels[cloud.phase]);
   else if (!localStatus && !s.key_set) show('cloud', s.api_key_invalid ? '已保存的 API 密钥无效，请到设备设置重新填写' : '待填写 API 密钥');
   else if (!localStatus && !s.wifi) show('cloud', '待连接 Wi-Fi');
   else if (!localStatus && !s.clock) show('cloud', s.clock_timed_out ? '公网校时超时，可以手动校时' : 'Wi-Fi 已连接，正在同步时钟');

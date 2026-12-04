@@ -8,7 +8,8 @@ import tempfile
 
 root = Path(__file__).resolve().parents[1]
 cloud = (root / "main/cloud.c").read_text()
-parser = cloud[cloud.index("static bool flash_stream_event("):cloud.index("static bool stream_chat(")]
+reason = cloud[cloud.index("static const char *flash_finish_failure("):cloud.index("static bool chat(")]
+parser = reason + cloud[cloud.index("static bool flash_stream_event("):cloud.index("static bool stream_chat(")]
 sdk = r"""
 #pragma once
 #include "control_sdk.h"
@@ -103,6 +104,12 @@ int main(void)
     assert(!flash_stream_event("data: {\"choices\":[{\"finish_reason\":\"length\"}]}", reply,
                                sizeof(reply), &used, &done, &stopped, &error));
     assert(!strcmp(error, "reply_incomplete") && !stopped);
+    assert(!flash_stream_event("data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}", reply,
+                               sizeof(reply), &used, &done, &stopped, &error));
+    assert(!strcmp(error, "reply_filtered") && !stopped);
+    assert(!flash_stream_event("data: {\"choices\":[{\"finish_reason\":\"aborted\"}]}", reply,
+                               sizeof(reply), &used, &done, &stopped, &error));
+    assert(!strcmp(error, "flash_generation_stopped") && !stopped);
 
     dialog_v1_t old = {.version=1,.first=11,.count=2,.note="hello"};
     strcpy(old.rows[11].user,"old1"); strcpy(old.rows[11].reply,"reply1");
@@ -114,7 +121,7 @@ int main(void)
     boot();
     assert(memory->count == 3 && !strcmp(memory->rows[2].reply, reply) && !strcmp(memory->note,"hello"));
     char *request = harness_request("再详细讲", false, true, true, NULL);
-    assert(request && strstr(request,reply)); cJSON_free(request);
+    assert(request && strstr(request,reply) && !strstr(request,"\"max_tokens\"")); cJSON_free(request);
     for (int i = 0; i < MAX_TURNS; ++i) {
         char name[12]; snprintf(name,sizeof(name),"q%d",i); assert(harness_add_turn(name, reply));
     }

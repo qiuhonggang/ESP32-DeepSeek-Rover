@@ -381,13 +381,21 @@ static void volume_intent(const char *text, intent_t *intent)
     }
     if (!strcmp(text, "取消静音") || !strcmp(text, "恢复声音")) {
         intent->type = INTENT_VOLUME_SET;
-        intent->volume = 28;
+        intent->volume = SPEAKER_DEFAULT_VOLUME;
+        return;
+    }
+    const char *const maximum[] = {"音量最大", "音量调到最大", "音量调最大", "声音开到最大", "声音调到最大", "最大音量", NULL};
+    if (in(text, maximum)) {
+        intent->type = INTENT_VOLUME_SET;
+        intent->volume = SPEAKER_MAX_VOLUME;
         return;
     }
     const char *target = consume(text, "音量调到");
     if (!target) target = consume(text, "音量设为");
     if (!target) target = consume(text, "音量设置为");
     if (!target) target = consume(text, "声音调到");
+    if (!target) target = consume(text, "音量开到");
+    if (!target) target = consume(text, "声音开到");
     if (!target) return;
     int number = volume_number(target);
     if (number >= 0) {

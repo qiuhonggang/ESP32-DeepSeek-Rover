@@ -53,6 +53,15 @@ static const struct {
     {VOICE_CMD_APPROACH, "chao wo zhe bian zou", STOP},
     {VOICE_CMD_APPROACH, "lai wo zhe bian", STOP},
     {VOICE_CMD_APPROACH, "dao wo zhe bian lai", STOP},
+    {VOICE_CMD_LOUDER, "da sheng yi dian", STOP},
+    {VOICE_CMD_LOUDER, "tiao da yin liang", STOP},
+    {VOICE_CMD_SOFTER, "xiao sheng yi dian", STOP},
+    {VOICE_CMD_SOFTER, "tiao xiao yin liang", STOP},
+    {VOICE_CMD_MUTE, "jing yin", STOP},
+    {VOICE_CMD_RESTORE_VOLUME, "hui fu sheng yin", STOP},
+    {VOICE_CMD_RESTORE_VOLUME, "qu xiao jing yin", STOP},
+    {VOICE_CMD_MAX_VOLUME, "yin liang tiao dao zui da", STOP},
+    {VOICE_CMD_MAX_VOLUME, "yin liang zui da", STOP},
     // Let common questions and negations compete with short motor phrases.
     // These hits go through ordinary speech recognition, without moving.
     {VOICE_CMD_NON_MOTION, "qian jing", STOP},
@@ -113,9 +122,9 @@ bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_f
     }
     if (esp_mn_commands_update()) goto fail_commands;
     frame_samples = samples;
-    // Hold a full retained window plus 384 ms of live speech. The queue
+    // Hold a full retained window plus 800 ms of scheduling headroom. The queue
     // copies each frame, so the microphone can immediately reuse its buffers.
-    unsigned live_frames = (SAMPLE_RATE * 384 / 1000 + samples - 1) / samples;
+    unsigned live_frames = (SAMPLE_RATE * 800 / 1000 + samples - 1) / samples;
     frames = xQueueCreateWithCaps(history_frames + live_frames,
                                   offsetof(command_frame_t, pcm) + samples * sizeof(int16_t),
                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -186,7 +195,7 @@ static void decode_frame(const command_frame_t *packet)
         if (!match || !match->num) continue;
         int id = match->command_id[0];
         float confidence = match->prob[0];
-        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_SUSTAIN) {
+        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_MAX_VOLUME) {
             decoding.graph_command = (voice_command_t)id;
             decoding.graph_score = confidence > 0.0f && confidence <= 1.0f ? (int)(confidence * 100.0f + 0.5f) : 0;
         }
@@ -282,8 +291,9 @@ void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced)
     voice_commands_reset();
     taskENTER_CRITICAL(&result_lock);
     published.done = true;
-    ++overruns;
+    uint32_t count = ++overruns;
     taskEXIT_CRITICAL(&result_lock);
+    if (count == 1 || count % 8 == 0) ESP_LOGW("voice_cmd", "PCM queue overruns: %lu", (unsigned long)count);
 }
 
 voice_match_t voice_commands_snapshot(void)

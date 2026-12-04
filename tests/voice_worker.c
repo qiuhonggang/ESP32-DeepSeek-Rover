@@ -19,6 +19,7 @@ typedef struct {
 #define ESP_MN_PREFIX "mn"
 #define ESP_LOGI(...) ((void)0)
 #define ESP_LOGD(...) ((void)0)
+#define ESP_LOGW(...) ((void)0)
 enum { pdPASS = 1, pdTRUE = 1, portMAX_DELAY = 999, MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2 };
 typedef int portMUX_TYPE;
 #define portMUX_INITIALIZER_UNLOCKED 0

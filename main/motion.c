@@ -86,7 +86,8 @@ motion_status_t motion_status(void)
     copy.sonar = current_sonar(now);
     copy.valid = copy.sonar == SONAR_DISTANCE;
     if (!copy.valid) copy.cm = -1;
-    copy.blocked = copy.drive_blocked = drive_front_blocked(copy.sonar, copy.cm, robot_config.stop_cm);
+    copy.blocked = drive_front_blocked(copy.sonar, copy.cm, robot_config.stop_cm);
+    copy.drive_blocked = copy.sonar != SONAR_HELD && copy.blocked;
     taskEXIT_CRITICAL(&guard);
     return copy;
 }
@@ -125,7 +126,7 @@ static bool arm_allowed_locked(int64_t now, bool startup)
 {
     return initialized && !status.output_fault && !status.moving &&
            status.result != MOTION_RUNNING && now >= brake_until &&
-           (!startup || shift_allowed(FORWARD, SRC_WEB, false, now));
+           (!startup || current_sonar(now) == SONAR_HELD || shift_allowed(FORWARD, SRC_WEB, false, now));
 }
 
 bool motion_arm(bool startup)
@@ -147,11 +148,15 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     int maximum = action == FORWARD ? 700 : 390;
     if (source == SRC_NAV) maximum = action == FORWARD ? 1800 : 1700;
     if (source == SRC_APPROACH || source == SRC_CONTINUOUS || source == SRC_ROAM) {
-        if (action != FORWARD && action != LEFT && action != RIGHT) return 0;
+        if (action != FORWARD && action != LEFT && action != RIGHT &&
+            !(source == SRC_ROAM && action == BACK)) return 0;
         maximum = action == FORWARD ? APPROACH_LIMIT_MS : 650;
         if (source == SRC_ROAM && !leased) maximum = action == FORWARD ? 1800 : 1700;
-        if ((source == SRC_APPROACH || (source == SRC_ROAM && leased)) &&
-            speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
+        if ((source == SRC_APPROACH || leased) && speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
+        if (action == BACK) {
+            maximum = ROAM_BACKOFF_MS;
+            if (speed > ROAM_BACKOFF_PWM) speed = ROAM_BACKOFF_PWM;
+        }
     }
     if (source == SRC_CONTINUOUS && action != FORWARD) return 0;
     if (wheel >= 0) maximum = 240;
@@ -208,17 +213,18 @@ bool motion_renew(uint32_t ticket)
     int lease = command.lease_ms;
     bool active = lease && ticket && status.ticket == ticket && status.result == MOTION_RUNNING &&
                   status.armed && command.action != STOP && (!command.started || now < command.until);
-    if (active && command.started) {
-        command.until = now + lease * 1000;
-    }
+    if (active && command.started) command.until = now + lease * 1000;
     taskEXIT_CRITICAL(&guard);
     return active;
 }
 
 static bool drive_allowed_locked(drive_target_t target, int64_t now)
 {
+    sonar_state_t sonar = current_sonar(now);
+    // A triggered pulse that never falls can be a module's no-target behavior.
+    // Only dead-man remote control can drive in this ambiguous state.
     return (target.left <= 0 && target.right <= 0) ||
-           !drive_front_blocked(current_sonar(now), status.cm, robot_config.stop_cm);
+           sonar == SONAR_HELD || !drive_front_blocked(sonar, status.cm, robot_config.stop_cm);
 }
 
 static bool drive_active_locked(uint32_t ticket, int64_t now)
@@ -317,6 +323,7 @@ static void sonar_task(void *unused)
     (void)unused;
     sonar_handle = xTaskGetCurrentTaskHandle();
     TickType_t next = xTaskGetTickCount();
+    int64_t triggered_high_since = 0;
     while (true) {
         ulTaskNotifyTake(pdTRUE, 0);
         bool idle_high = gpio_get_level(PIN_ECHO);
@@ -333,9 +340,15 @@ static void sonar_task(void *unused)
 
         taskENTER_CRITICAL(&guard);
         echo_open = false;
+        bool high = gpio_get_level(PIN_ECHO);
+        int64_t now = esp_timer_get_time();
+        // Don't re-trigger while a previous overrange pulse is high. Its start time
+        // survives these rounds so a line that never falls still becomes a fault.
+        if (!high) triggered_high_since = 0;
+        else if (!idle_high) triggered_high_since = echo_width ? 0 : echo_rise;
         int width_us = (int)echo_width;
-        sonar_state_t sonar = sonar_classify(idle_high, width_us, gpio_get_level(PIN_ECHO));
-        record_sonar_locked(width_us, sonar, esp_timer_get_time());
+        sonar_state_t sonar = sonar_classify(width_us, high, triggered_high_since ? now - triggered_high_since : 0);
+        record_sonar_locked(width_us, sonar, now);
         taskEXIT_CRITICAL(&guard);
         vTaskDelayUntil(&next, pdMS_TO_TICKS(70));
     }

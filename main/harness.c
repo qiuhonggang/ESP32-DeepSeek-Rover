@@ -264,7 +264,6 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
     bool detailed = !action_only && requests_detail(text);
     cJSON *messages = cJSON_AddArrayToObject(body, "messages");
     bool ok = messages && cJSON_AddStringToObject(body, "model", "deepseek-flash") &&
-        cJSON_AddNumberToObject(body, "max_tokens", action_only ? 48 : detailed ? 200 : 56) &&
         cJSON_AddBoolToObject(body, "stream", streamed) &&
         cJSON_AddStringToObject(cJSON_AddObjectToObject(body, "thinking"), "type", "disabled");
     if (ok && streamed) ok = cJSON_AddTrueToObject(cJSON_AddObjectToObject(body, "stream_options"), "include_usage") != NULL;
@@ -282,8 +281,9 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
             cJSON_Delete(snapshot);
         }
         if (ok) ok = message(messages, "system", detailed ?
-            "这轮明确要求展开。多讲几句，把要点说明白，省去客套开场和无关反问。" :
-            "只回答这轮的问题。通常一句，约8到25字，确有必要才用两句。故事也先讲一个简短情节。省去客套、复述和结束反问。"
+            "这轮明确要求展开。用几句完整的短句把要点说清楚，省去客套开场和无关反问。" :
+            "只回答这轮的问题。通常用一句完整的话，约8到25字，确有必要才用两句。先删次要细节，把最后一句说完。"
+            "故事也先讲一个简短情节。省去客套、复述和结束反问。"
             "这轮只有明确要求详细讲或展开时，才可以多说。");
     }
     char *rendered = ok && message(messages, "user", text) ? cJSON_PrintUnformatted(body) : NULL;

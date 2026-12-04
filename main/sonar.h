@@ -1,12 +1,19 @@
 #pragma once
 #include <stdbool.h>
+#include <stdint.h>
 
-typedef enum { SONAR_PENDING, SONAR_DISTANCE, SONAR_OPEN, SONAR_FAULT, SONAR_STALE } sonar_state_t;
+typedef enum { SONAR_PENDING, SONAR_DISTANCE, SONAR_OPEN, SONAR_FAULT, SONAR_STALE, SONAR_HELD } sonar_state_t;
+enum { SONAR_RANGE_US = 23500, SONAR_STUCK_HIGH_US = 300000 };
 
-static inline sonar_state_t sonar_classify(bool idle_high, int width_us, bool echo_high)
+static inline sonar_state_t sonar_classify(int width_us, bool echo_high, int64_t triggered_high_us)
 {
-    if (idle_high || echo_high || (width_us > 0 && width_us < 100)) return SONAR_FAULT;
-    return width_us == 0 || width_us > 23500 ? SONAR_OPEN : SONAR_DISTANCE;
+    if (echo_high) {
+        // A pulse known to have risen after our trigger can outlast the ranging window.
+        if (triggered_high_us <= SONAR_RANGE_US) return SONAR_FAULT;
+        return triggered_high_us < SONAR_STUCK_HIGH_US ? SONAR_OPEN : SONAR_HELD;
+    }
+    if (width_us > 0 && width_us < 100) return SONAR_FAULT;
+    return width_us == 0 || width_us > SONAR_RANGE_US ? SONAR_OPEN : SONAR_DISTANCE;
 }
 
 static inline bool sonar_can_guard(sonar_state_t state)
@@ -37,6 +44,6 @@ static inline bool sonar_roam_can_turn(sonar_state_t state, int cm)
 
 static inline const char *sonar_state_name(sonar_state_t state)
 {
-    const char *const names[] = {"pending", "distance", "open", "fault", "stale"};
+    const char *const names[] = {"pending", "distance", "open", "fault", "stale", "held"};
     return names[state];
 }
