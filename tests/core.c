@@ -19,13 +19,13 @@ static void test_grid(void)
     cell_pos_t goal = grid_offset(east, EAST);
     cell_pos_t next, target;
     grid_set(&grid, home, CELL_FREE);
-    grid_observe(&grid, home, EAST, 101, 25, 25);
+    grid_observe(&grid, home, EAST, 101, 25, 25, false);
     assert(grid_get(&grid, east) == CELL_FREE && grid_get(&grid, goal) == CELL_FREE);
     assert(grid_get(&grid, grid_offset(grid_offset(goal, EAST), EAST)) == CELL_BLOCKED);
     assert(grid_get(&grid, grid_offset(home, NORTH)) == CELL_UNKNOWN);
     assert(grid_next_step(&grid, home, &goal, &next, &target));
     assert(grid_equal(next, east) && grid_equal(target, goal));
-    grid_observe(&grid, home, EAST, -1, 25, 25);
+    grid_observe(&grid, home, EAST, -1, 25, 25, false);
     assert(grid_get(&grid, east) == CELL_FREE);
 
     grid_set(&grid, east, CELL_BLOCKED);
@@ -38,7 +38,25 @@ static void test_grid(void)
     for (heading_t heading = NORTH; heading <= WEST; ++heading) grid_mark_scanned(&grid, home, heading);
     assert(grid_next_step(&grid, home, NULL, &next, &target));
     assert(grid_equal(next, south) && grid_equal(target, south));
-    puts("PASS grid ray, unknown space, obstacle replanning and frontier search");
+    grid_t partial = {0};
+    cell_pos_t north = grid_offset(home, NORTH);
+    grid_set(&partial, home, CELL_FREE);
+    grid_set(&partial, north, CELL_FREE);
+    grid_set(&partial, east, CELL_FREE);
+    grid_set(&partial, south, CELL_BLOCKED);
+    grid_set(&partial, grid_offset(home, WEST), CELL_BLOCKED);
+    assert(grid_pending_scans(&partial, home, 0) == 0);
+    uint8_t skipped[GRID_COUNT] = {0};
+    assert(grid_next_step_with_skips(&partial, home, NULL, EAST, skipped, &next, &target));
+    assert(grid_equal(next, east) && grid_equal(target, east));
+    skipped[home.y * GRID_SIDE + home.x] = 1u << EAST;
+    assert(grid_next_step_with_skips(&partial, home, NULL, EAST, skipped, &next, &target));
+    assert(grid_equal(next, north) && grid_equal(target, north));
+    assert(!grid_next_step_with_skips(&partial, home, &east, EAST, skipped, &next, NULL));
+    grid_set(&partial, east, CELL_BLOCKED);
+    grid_observe(&partial, home, EAST, 120, 25, 16, true);
+    assert(grid_get(&partial, east) == CELL_BLOCKED && grid_get(&partial, goal) == CELL_UNKNOWN);
+    puts("PASS grid rays, map obstacles, skipped bearings and straight-first frontier search");
 }
 
 static void test_intent(void)

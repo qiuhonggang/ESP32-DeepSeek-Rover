@@ -20,7 +20,9 @@ static int64_t restart_at;
 static void (*planner)(void *);
 static jmp_buf planner_yield;
 static const drive_target_t forward = {100, 100};
-robot_config_t robot_config = {.cell_cm = 25, .nav_speed = 140, .turn_left_ms = 330, .turn_right_ms = 360};
+robot_config_t robot_config = {
+    .cell_cm = 25, .stop_cm = 10, .step_ms = 690, .nav_speed = 140, .turn_left_ms = 330, .turn_right_ms = 360,
+};
 
 void control_test_log_error(const char *tag, const char *message)
 {
@@ -497,13 +499,14 @@ static void sustained_and_scans(void)
     assert(!chassis.moving && chassis.armed && !nav_continuous_active());
 
     assert(nav_set_origin(true, NORTH) && nav_explore());
-    for (int i = 0; i < 80; ++i) {
+    for (int i = 0; i < 220; ++i) {
         now += 25000;
         if (i % 3 == 0) ++chassis.measurement;
         planner_step();
+        assert(!chassis.moving);
     }
     cJSON *state = nav_json(NULL);
-    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "scan_no_echo"));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "sonar_fault"));
     cJSON_Delete(state);
     chassis.sonar = SONAR_OPEN;
     assert(nav_explore());
@@ -538,6 +541,85 @@ static void sustained_and_scans(void)
     assert(observed);
     control_stop(SRC_WEB, false);
     puts("PASS sustained forward across planner gaps, sonar faults, and retrying a failed map scan");
+}
+
+static char map_cell(cell_pos_t cell)
+{
+    cJSON *state = nav_json(NULL);
+    cJSON *rows = cJSON_GetObjectItemCaseSensitive(state, "cells");
+    char value = cJSON_GetArrayItem(rows, cell.y)->valuestring[cell.x];
+    cJSON_Delete(state);
+    return value;
+}
+
+static void sonar_step(sonar_state_t sonar, int cm, int age_ms)
+{
+    now += 40000;
+    ++chassis.measurement;
+    chassis.sonar = sonar;
+    chassis.valid = sonar == SONAR_DISTANCE;
+    chassis.cm = cm;
+    chassis.blocked = sonar_obstacle(sonar, cm, robot_config.stop_cm);
+    chassis.sample_age_ms = age_ms;
+    planner_step();
+}
+
+static void mapped_exploration(void)
+{
+    const cell_pos_t home = {GRID_CENTER, GRID_CENTER};
+    const cell_pos_t north = grid_offset(home, NORTH);
+    const cell_pos_t east = grid_offset(home, EAST);
+    chassis.sonar = SONAR_OPEN;
+    assert(nav_set_origin(true, NORTH) && nav_explore());
+    for (int i = 0; i < 24 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == RIGHT && map_cell(north) == '?');
+    chassis.result = MOTION_DONE;
+    chassis.moving = false;
+    planner_step();
+    for (int i = 0; i < 24 && map_cell(east) == '?'; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    assert(map_cell(east) == '.' && map_cell(north) == '?' && !chassis.moving);
+    control_stop(SRC_WEB, false);
+
+    assert(nav_set_origin(false, NORTH) && nav_explore());
+    for (int i = 0; i < 24 && map_cell(north) == '?'; ++i) sonar_step(SONAR_DISTANCE, 30, 0);
+    assert(map_cell(north) == '#' && !chassis.moving);
+    control_stop(SRC_WEB, false);
+
+    assert(nav_roam_for_turn(130, 0));
+    for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    assert(chassis.moving && chassis.last_action == RIGHT && map_cell(north) == '#');
+    chassis.result = MOTION_DONE;
+    chassis.moving = false;
+    planner_step();
+    for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == robot_config.step_ms);
+
+    chassis.result = MOTION_DONE;
+    chassis.moving = false;
+    chassis.braking = true;
+    planner_step();
+    for (int i = 0; i < 5; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    chassis.braking = false;
+    now += 240000;
+    planner_step();
+    assert(!chassis.moving);
+    for (int i = 0; i < 4; ++i) sonar_step(SONAR_DISTANCE, 100, 400);
+    assert(!chassis.moving);
+    for (int i = 0; i < 2; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    assert(!chassis.moving);
+    sonar_step(SONAR_DISTANCE, 100, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD);
+
+    chassis.result = MOTION_ABORTED;
+    chassis.stop_reason = "obstacle";
+    chassis.moving = false;
+    planner_step();
+    assert(!nav_continuous_active());
+    cJSON *state = nav_json(NULL);
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(state, "pose")));
+    assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "roam_pose_lost"));
+    cJSON_Delete(state);
+    puts("PASS mapping continues after one blind bearing; mapped roam preserves obstacles and waits for fresh samples");
 }
 
 static bool web_cmd(const char *cmd, action_t action, int token, int64_t stamp)
@@ -652,6 +734,7 @@ int main(int argc, char **argv)
     wifi_loss();
     restore_old_scan_flags();
     sustained_and_scans();
+    mapped_exploration();
     web_command_order();
     provisioning_and_restart();
 }

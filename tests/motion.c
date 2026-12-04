@@ -152,6 +152,9 @@ int main(void)
     motion_stop(false);
     record_sonar_locked(0, SONAR_OPEN, now);
     assert(!motion_submit(FORWARD, 130, 200, SRC_NAV, -1));
+    assert(!motion_submit(FORWARD, 130, 200, SRC_ROAM, -1));
+    assert(motion_submit(FORWARD, 130, 0, SRC_ROAM, -1));
+    motion_stop(false);
     ticket = motion_submit(FORWARD, 130, 0, SRC_CONTINUOUS, -1);
     assert(ticket);
     if (!setjmp(finished))

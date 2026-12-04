@@ -43,12 +43,13 @@ static sonar_state_t current_sonar(int64_t now)
     return now - last_measurement >= MAX_SAMPLE_AGE_US ? SONAR_STALE : status.sonar;
 }
 
-static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
+static bool shift_allowed(action_t action, motion_source_t source, bool timed, int64_t now)
 {
     if (action == BACK) return true;
     sonar_state_t sonar = current_sonar(now);
     if (!sonar_can_guard(sonar)) return false;
-    if (action == FORWARD && source == SRC_NAV && sonar != SONAR_DISTANCE) return false;
+    if (action == FORWARD && (source == SRC_NAV || (source == SRC_ROAM && timed)) &&
+        sonar != SONAR_DISTANCE) return false;
     int minimum = robot_config.stop_cm;
     if (source == SRC_ROAM) {
         if (action != FORWARD) return sonar_roam_can_turn(sonar, status.cm);
@@ -124,7 +125,7 @@ static bool arm_allowed_locked(int64_t now, bool startup)
 {
     return initialized && !status.output_fault && !status.moving &&
            status.result != MOTION_RUNNING && now >= brake_until &&
-           (!startup || shift_allowed(FORWARD, SRC_WEB, now));
+           (!startup || shift_allowed(FORWARD, SRC_WEB, false, now));
 }
 
 bool motion_arm(bool startup)
@@ -175,7 +176,7 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     bool waiting_for_brake = (source == SRC_VOICE || source == SRC_CONTINUOUS) &&
                              command.action == STOP && now < brake_until;
     if (status.armed && status.result != MOTION_RUNNING &&
-        (stopped || waiting_for_brake) && shift_allowed(action, source, now)) {
+        (stopped || waiting_for_brake) && shift_allowed(action, source, !leased, now)) {
         command.action = action;
         command.source = source;
         command.speed = speed;
@@ -417,7 +418,7 @@ static void motor_task(void *unused)
         int64_t now = esp_timer_get_time();
         if (command.action != STOP) {
             bool clear = command.driving ? drive_allowed_locked(command.target, now) :
-                                           shift_allowed(command.action, command.source, now);
+                                           shift_allowed(command.action, command.source, !command.lease_ms, now);
             if (!status.armed || !clear) {
                 sonar_state_t sonar = current_sonar(now);
                 const char *reason = !status.armed ? "lock" : sonar == SONAR_DISTANCE ? "obstacle" : "echo";

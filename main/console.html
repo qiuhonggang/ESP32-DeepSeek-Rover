@@ -357,17 +357,18 @@ const remoteRequestMs = 240, remoteRenewMs = 55;
 try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
 const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐',stopped:'已停车',exploring:'正在探索',planning:'正在规划',
-  orienting:'正在转向',measuring:'正在测距',moving:'正在行驶',replanning:'障碍变化，重新规划',no_route:'暂无可通行路线',
+  orienting:'正在转向',measuring:'正在测距',moving:'正在行驶',replanning:'正在重新规划路线',no_route:'暂无可通行路线',
   exploration_done:'可到达区域扫描结束',arrived:'已到达估计目标格',step_limit:'达到本轮步数上限',
   locked:'电机已锁定',motion_timeout:'动作超时',motion_aborted:'动作中断',turn_blocked:'转向被拦截',
   motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限',
-  scan_no_echo:'当前方向未取得有效测距，检查后可重新扫描', sonar_fault:'测距故障，已停车', sonar_stale:'测距采样过期，已停车',
+  scan_no_echo:'部分方向未取得有效测距，本轮暂无可继续路线', sonar_fault:'测距故障，已停车', sonar_stale:'测距采样过期，已停车',
   approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向靠近',
   forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距异常或采样过期，已停',
   approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
   approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
-  roam_moving:'自由探索中',roam_turning:'遇到障碍，原地转向',roam_measuring:'正在重新测距',
-  roam_wait_clear:'前方太近或没有通道，等待空间',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
+  roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_measuring:'正在重新测距',
+  roam_wait_clear:'前方太近或没有通道，等待空间',roam_no_route:'附近没有可确认的路线，已停车',
+  roam_pose_lost:'行驶中断，地图位置需重新对齐',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
   drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
   asr_done:'语音识别完成',flash_done:'Flash 文字测试完成',intent_offline:'离线，需联网判断这句话',intent_done:'语音意图测试完成',tts_done:'播报测试完成',rewake:'已重新唤醒',
