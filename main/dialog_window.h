@@ -3,7 +3,8 @@
 #include <stdint.h>
 
 enum { DIALOG_WAIT_MS = 8000, DIALOG_TRIGGER_MS = 64, DIALOG_START_MS = 96, DIALOG_GAP_MS = 64,
-       DIALOG_WAKE_ACK_QUIET_MS = 480 };
+       DIALOG_WAKE_ACK_QUIET_MS = 480, DIALOG_OFFLINE_ACK_QUIET_MS = 320,
+       DIALOG_OFFLINE_ACK_DRAIN_US = 320000 };
 
 enum { VOICE_NOISE_FRAMES = 48, VOICE_NOISE_BINS = 256, VOICE_NOISE_BIN_RMS = 32 };
 enum { SPEECH_LAG_UNKNOWN = 127 };
@@ -70,6 +71,31 @@ static inline int speech_bearing_lag(const speech_bearing_t *b, uint32_t turn, i
     if (corroborating_lag != SPEECH_LAG_UNKNOWN && count == b->used &&
         side == ((corroborating_lag > 0) - (corroborating_lag < 0))) return side;
     return SPEECH_LAG_UNKNOWN;
+}
+
+static inline int speech_approach_lag(const speech_bearing_t *b, uint32_t turn, int64_t speech_end)
+{
+    int lag = speech_bearing_lag(b, turn, speech_end, SPEECH_LAG_UNKNOWN);
+    if (lag != SPEECH_LAG_UNKNOWN || b->turn != turn || b->used != 3 ||
+        speech_end - b->last_us > 650000) return lag;
+    // Three independently located frames on the same side are enough to turn.
+    // Leave ambiguous center or mixed-side speech to the ordinary estimator.
+    if (b->lag[0] > 0 && b->lag[1] > 0 && b->lag[2] > 0) return 1;
+    if (b->lag[0] < 0 && b->lag[1] < 0 && b->lag[2] < 0) return -1;
+    return SPEECH_LAG_UNKNOWN;
+}
+
+static inline float speech_approach_offset(const speech_bearing_t *bearing, int side)
+{
+    if (!side) return 0;
+    int sum = 0, samples = 0;
+    for (unsigned i = 0; i < bearing->used; ++i) {
+        int lag = bearing->lag[i];
+        if (lag * side <= 0) continue;
+        sum += lag;
+        ++samples;
+    }
+    return samples ? (float)sum / samples : 0;
 }
 
 static inline speech_focus_t speech_focus_select(const speech_observation_t *frames, unsigned count)
@@ -164,7 +190,15 @@ static inline int voice_wake_gain_floor(const voice_noise_t *noise)
     int margin = noise->rms / 4;
     if (margin < 40) margin = 40;
     int floor = noise->rms + margin;
-    return floor < 80 ? 80 : floor;
+    return floor < 64 ? 64 : floor;
+}
+
+static inline bool voice_wake_signal_present(const voice_noise_t *noise, int rms)
+{
+    if (noise->count < 16) return rms >= 280;
+    int margin = noise->rms / 8;
+    if (margin < 24) margin = 24;
+    return rms >= noise->rms + margin && rms >= 48;
 }
 
 typedef enum { WAKE_MIC_MIX, WAKE_MIC_LEFT, WAKE_MIC_RIGHT } wake_mic_channel_t;
@@ -257,6 +291,22 @@ static inline bool dialog_wait_step(dialog_window_t *window, int64_t now_us, boo
     if (!dialog_voice_step(&window->voice, now_us >= window->opens_us && eligible, voiced, block_ms, DIALOG_START_MS)) return false;
     *window = (dialog_window_t){0};
     return true;
+}
+
+enum { DIALOG_NEAR_SPEECH_MS = 192 };
+
+static inline bool dialog_near_step(dialog_voice_t *voice, bool eligible, bool voiced,
+                                    int lag, int left_rms, int right_rms,
+                                    const voice_noise_t *left_noise, const voice_noise_t *right_noise,
+                                    int block_ms)
+{
+    int left_floor = voice_noise_gate(left_noise, 180);
+    int right_floor = voice_noise_gate(right_noise, 180);
+    // A stable stereo center is usable for a conversation trigger. It cannot
+    // distinguish a speaker in front from one behind the chassis.
+    bool nearby = lag >= -1 && lag <= 1 && left_rms >= left_floor && right_rms >= right_floor &&
+                  left_rms <= 2 * right_rms && right_rms <= 2 * left_rms;
+    return dialog_voice_step(voice, eligible && (!voiced || nearby), voiced, block_ms, DIALOG_NEAR_SPEECH_MS);
 }
 
 static inline bool dialog_rewake_only(bool heard_wake, int body_ms, bool recognized)

@@ -23,13 +23,18 @@
 #define MAP_VERSION 1
 #define SOUND_FRESH_US 4000000
 #define SOUND_WAIT_US 10000000
-#define SOUND_FORWARD_MS 480
-#define SOUND_LISTEN_US 235000
+#define SOUND_TURN_SETTLE_US 235000
+#define SOUND_BLOCK_LISTEN_US 550000
+#define SOUND_CENTER_DEGREES 15
+#define SOUND_BYPASS_MAX_STEPS 3
 #define ORIENT_TIMEOUT_US 4200000
 #define ROAM_RECHECK_US 5000000
+#define ROAM_SETTLE_US 150000
+#define ROAM_BACKOFF_BUDGET_MS (4 * ROAM_BACKOFF_MS)
 
 typedef enum { NAV_IDLE, NAV_EXPLORE, NAV_GOAL, NAV_RECHECK, NAV_APPROACH, NAV_FORWARD, NAV_ROAM } nav_mode_t;
-typedef enum { DECIDE, ORIENT, MEASURE, WAIT_CLEAR } nav_phase_t;
+typedef enum { DECIDE, ORIENT, MEASURE, WAIT_CLEAR, WAIT_SONAR } nav_phase_t;
+typedef enum { TRACK_SOUND, CHECK_SOUND_OBSTACLE, BYPASS_SOUND_OBSTACLE, CROSS_SOUND_OBSTACLE } approach_phase_t;
 
 static const cell_pos_t HOME = {GRID_CENTER, GRID_CENTER};
 typedef struct {
@@ -46,30 +51,33 @@ static bool map_task_ready;
 static atomic_bool continuous_active;
 static atomic_uint following_turn;
 static struct {
-    cell_pos_t pos, previous, goal, next, target;
-    heading_t heading, desired;
+    cell_pos_t pos, goal, next, target;
+    heading_t heading, desired, retrace_heading;
     nav_mode_t mode;
     nav_phase_t phase;
     action_t issued;
     uint32_t ticket, measure_seq;
     direction_t approach_direction;
+    approach_phase_t approach_phase;
     action_t approach_detour;
-    int approach_turns;
+    int approach_angle, approach_bypasses;
+    bool approach_near, approach_backed, approach_sideways, approach_lateral_blocked, approach_switched_side;
     int64_t sound_at, sound_wake_until;
     int64_t listen_from;
     uint32_t prompt_turn;
     int approach_speed;
-    int roam_turns;
+    int roam_turns, roam_fresh_samples;
+    int roam_reverse_ms, roam_reverse_stalls, roam_reverse_cm;
     action_t roam_turn;
-    bool roam_detour, roam_backed, roam_waiting;
+    bool roam_detour, roam_reverse_sample, roam_waiting;
     uint8_t roam_tried, recheck_pending;
     int64_t roam_probe_at;
-    bool visited[GRID_COUNT];
+    uint8_t visited[GRID_COUNT];
     int readings[3], count;
     uint8_t skipped_scans[GRID_COUNT];
-    bool incomplete_scan, has_previous;
+    bool incomplete_scan;
     bool pose, scanning;
-    int steps;
+    int steps, retrace_steps;
     int64_t settle, deadline, run_until;
     const char *message;
 } nav = {.message = "origin_required"};
@@ -89,13 +97,18 @@ static void finish_mapped_motion(motion_status_t chassis)
         return;
     }
     if (nav.issued == FORWARD) {
-        nav.previous = nav.pos;
-        nav.has_previous = true;
+        if (nav.retrace_heading != nav.heading) nav.retrace_steps = 0;
+        nav.retrace_heading = nav.heading;
+        ++nav.retrace_steps;
         nav.pos = nav.next;
         grid_set(&saved_map.grid, nav.pos, CELL_FREE);
+        if (nav.mode == NAV_ROAM) {
+            unsigned index = nav.pos.y * GRID_SIDE + nav.pos.x;
+            if (nav.visited[index] < UINT8_MAX) ++nav.visited[index];
+        }
     } else if (nav.issued == BACK) {
         nav.pos = nav.next;
-        nav.has_previous = false;
+        if (nav.retrace_steps > 0) --nav.retrace_steps;
     } else if (nav.issued == LEFT || nav.issued == RIGHT) {
         nav.heading = (nav.heading + (nav.issued == LEFT ? 3 : 1)) % 4;
     }
@@ -147,7 +160,7 @@ bool nav_set_origin(bool clear, heading_t heading)
         nav.target = HOME;
         nav.heading = heading;
         nav.pose = true;
-        nav.has_previous = false;
+        nav.retrace_steps = 0;
         nav.message = "origin_set";
         grid_set(&saved_map.grid, HOME, CELL_FREE);
     }
@@ -199,15 +212,19 @@ bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn)
     control_lock();
     motion_status_t chassis = motion_status();
     bool accepted = control_motion_available_locked() && nav_planner_idle_locked() && audio_turn_is_current(turn) &&
-        chassis.armed && sonar_can_guard(chassis.sonar) && !chassis.blocked && chassis.result != MOTION_RUNNING;
+        chassis.armed && sonar_can_guard(chassis.sonar) && chassis.result != MOTION_RUNNING;
     if (accepted) {
         nav.mode = NAV_APPROACH;
         nav.pose = false;
         nav.ticket = 0;
         nav.approach_speed = speed;
         nav.approach_direction = direction;
+        nav.approach_phase = TRACK_SOUND;
         nav.approach_detour = STOP;
-        nav.approach_turns = 0;
+        nav.approach_angle = 45;
+        nav.approach_bypasses = 0;
+        nav.approach_near = nav.approach_backed = false;
+        nav.approach_sideways = nav.approach_lateral_blocked = nav.approach_switched_side = false;
         nav.sound_at = esp_timer_get_time();
         nav.sound_wake_until = nav.sound_at + SOUND_WAIT_US;
         nav.prompt_turn = direction == DIR_UNKNOWN && audio_approach_prompt(turn) ? turn : 0;
@@ -237,11 +254,17 @@ void nav_approach_prompt_done(uint32_t turn, int64_t listen_from_us)
     control_unlock();
 }
 
-void nav_observe_sound(uint32_t turn, direction_t direction, int64_t now)
+void nav_observe_sound(uint32_t turn, int bearing_deg, bool near, int64_t now)
 {
-    if (!turn || direction == DIR_UNKNOWN || !control_try_lock()) return;
-    if (turn == nav_sound_turn() && !nav.ticket && now >= nav.listen_from && now >= nav.settle - 100000) {
+    if (!turn || bearing_deg < -90 || bearing_deg > 90 || !control_try_lock()) return;
+    bool tracking_forward = nav.issued == FORWARD && nav.approach_phase == TRACK_SOUND;
+    if (turn == nav_sound_turn() && (!nav.ticket || tracking_forward) &&
+        now >= nav.listen_from && now >= nav.settle) {
+        direction_t direction = bearing_deg > SOUND_CENTER_DEGREES ? DIR_LEFT :
+                                bearing_deg < -SOUND_CENTER_DEGREES ? DIR_RIGHT : DIR_CENTER;
         nav.approach_direction = direction;
+        nav.approach_angle = bearing_deg < 0 ? -bearing_deg : bearing_deg;
+        nav.approach_near = !nav.ticket && near && direction == DIR_CENTER;
         nav.sound_at = now;
         nav.sound_wake_until = now + SOUND_WAIT_US;
     }
@@ -283,10 +306,13 @@ static bool roam_locked(int speed, uint32_t turn)
         nav.ticket = 0;
         nav.approach_speed = speed;
         nav.roam_turns = 0;
-        nav.roam_detour = nav.roam_backed = nav.roam_waiting = false;
+        nav.roam_detour = nav.roam_reverse_sample = nav.roam_waiting = false;
+        nav.roam_reverse_ms = nav.roam_reverse_stalls = nav.roam_reverse_cm = 0;
         nav.roam_turn = RIGHT;
         nav.roam_tried = 0;
         nav.roam_probe_at = 0;
+        memset(nav.visited, 0, sizeof(nav.visited));
+        if (nav.pose) nav.visited[nav.pos.y * GRID_SIDE + nav.pos.x] = 1;
         nav.measure_seq = chassis.measurement;
         nav.target = nav.pos;
         nav.settle = 0;
@@ -386,6 +412,8 @@ bool nav_continuous_active(void)
 {
     return atomic_load(&continuous_active);
 }
+
+bool nav_roam_active_locked(void) { return nav.mode == NAV_ROAM; }
 
 static bool stop_continuous(bool keep_forward)
 {
@@ -626,33 +654,124 @@ static const char *approach_abort_reason(const char *reason)
     return "approach_refused";
 }
 
+static void approach_settle(int64_t now, motion_status_t chassis, const char *message)
+{
+    nav.ticket = 0;
+    nav.measure_seq = chassis.measurement;
+    nav.settle = now + SOUND_TURN_SETTLE_US;
+    nav.approach_near = false;
+    nav.message = message;
+}
+
+static bool approach_move(action_t action, int speed, int ms, const char *message)
+{
+    nav.ticket = motion_submit(action, speed, ms, SRC_APPROACH, -1);
+    if (!nav.ticket) return false;
+    nav.issued = action;
+    nav.message = message;
+    return true;
+}
+
+static void approach_bypass(motion_status_t chassis, bool obstacle)
+{
+    if (!obstacle && nav.approach_sideways) {
+        int steps = nav.approach_bypasses + 1;
+        if (steps > SOUND_BYPASS_MAX_STEPS) steps = SOUND_BYPASS_MAX_STEPS;
+        approach_move(FORWARD, robot_config.nav_speed, robot_config.step_ms * steps, "approach_bypassing");
+    } else if (chassis.blocked && !nav.approach_backed) {
+        nav.approach_backed = approach_move(BACK, ROAM_BACKOFF_PWM, ROAM_BACKOFF_MS, "approach_backing");
+    } else if (nav.approach_sideways) {
+        nav.approach_lateral_blocked = true;
+        nav.approach_phase = CROSS_SOUND_OBSTACLE;
+    } else if (!chassis.blocked) {
+        if (nav.approach_detour == STOP) nav.approach_detour = nav.approach_direction == DIR_LEFT ? LEFT : RIGHT;
+        int ms = nav.approach_detour == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
+        nav.approach_sideways = approach_move(nav.approach_detour, robot_config.nav_speed, ms, "approach_detour");
+    } else {
+        nav.message = "approach_wait_clear";
+    }
+}
+
+static void approach_cross_obstacle(motion_status_t chassis, bool obstacle)
+{
+    if (nav.approach_sideways) {
+        action_t turn = nav.approach_detour == LEFT ? RIGHT : LEFT;
+        int ms = turn == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
+        if (approach_move(turn, robot_config.nav_speed, ms, "approach_detour")) {
+            nav.approach_sideways = false;
+        } else if (chassis.blocked && !nav.approach_backed) {
+            nav.approach_backed = approach_move(BACK, ROAM_BACKOFF_PWM, ROAM_BACKOFF_MS, "approach_backing");
+        }
+    } else if (obstacle) {
+        if (nav.approach_lateral_blocked) {
+            if (nav.approach_switched_side) {
+                nav.message = "approach_wait_clear";
+                return;
+            }
+            nav.approach_detour = nav.approach_detour == LEFT ? RIGHT : LEFT;
+            nav.approach_switched_side = true;
+            nav.approach_lateral_blocked = false;
+        }
+        nav.approach_phase = BYPASS_SOUND_OBSTACLE;
+        approach_bypass(chassis, true);
+    } else {
+        // Travel past its edge before steering diagonally back toward the caller.
+        approach_move(FORWARD, robot_config.nav_speed, robot_config.step_ms * 2, "approach_bypassing");
+    }
+}
+
 static void voice_drive_tick(int64_t now, motion_status_t chassis)
 {
-    const int clearance = sonar_approach_clearance(robot_config.stop_cm);
-    if (!chassis.armed || chassis.blocked) {
-        end(!chassis.armed ? "locked" : sonar_can_guard(chassis.sonar) ? "approach_obstacle" : "approach_no_echo", false);
+    if (!chassis.armed || !sonar_can_guard(chassis.sonar)) {
+        end(chassis.armed ? "approach_no_echo" : "locked", false);
         return;
     }
-    if (!sonar_can_guard(chassis.sonar)) {
-        end("approach_no_echo", false);
-        return;
-    }
+    bool obstacle = drive_front_blocked(chassis.sonar, chassis.cm, sonar_approach_clearance(robot_config.stop_cm));
+    bool fresh = nav.approach_direction != DIR_UNKNOWN && now - nav.sound_at < SOUND_FRESH_US;
+    bool tracking_forward = nav.approach_phase == TRACK_SOUND && nav.issued == FORWARD;
     if (nav.ticket) {
         if (chassis.ticket != nav.ticket) {
             end("approach_refused", false);
-            return;
-        }
-        if (chassis.result == MOTION_RUNNING) return;
-        bool near_obstacle = nav.issued == FORWARD && chassis.stop_reason &&
-            !strcmp(chassis.stop_reason, "obstacle");
-        if (chassis.result != MOTION_DONE && !near_obstacle) {
+        } else if ((chassis.result == MOTION_RUNNING && nav.issued == FORWARD && obstacle) ||
+                   (chassis.result == MOTION_ABORTED && chassis.stop_reason && !strcmp(chassis.stop_reason, "obstacle"))) {
+            if (chassis.result == MOTION_RUNNING) motion_stop(false);
+            if (nav.issued == FORWARD && nav.approach_phase == BYPASS_SOUND_OBSTACLE) {
+                nav.approach_phase = CROSS_SOUND_OBSTACLE;
+                nav.approach_lateral_blocked = true;
+            } else {
+                if (nav.issued == LEFT || nav.issued == RIGHT) nav.approach_sideways = false;
+                nav.approach_phase = CHECK_SOUND_OBSTACLE;
+            }
+            approach_settle(now, chassis, "approach_check_obstacle");
+        } else if (chassis.result == MOTION_RUNNING) {
+            if (tracking_forward && (!fresh || nav.approach_direction != DIR_CENTER)) {
+                motion_stop(false);
+                approach_settle(now, chassis, "approach_measuring");
+            } else if (tracking_forward) {
+                if (chassis.elapsed_ms >= robot_config.step_ms) {
+                    nav.approach_backed = false;
+                    nav.approach_detour = STOP;
+                    nav.approach_bypasses = 0;
+                }
+                motion_renew(nav.ticket);
+            }
+        } else if (chassis.result == MOTION_DONE && !tracking_forward) {
+            if (nav.issued == FORWARD && nav.approach_phase == BYPASS_SOUND_OBSTACLE) {
+                nav.approach_phase = CROSS_SOUND_OBSTACLE;
+                if (nav.approach_bypasses < SOUND_BYPASS_MAX_STEPS) ++nav.approach_bypasses;
+            } else if (nav.issued == FORWARD) {
+                // Reacquire the bearing from the far side of the obstacle.
+                nav.approach_phase = TRACK_SOUND;
+                nav.approach_direction = DIR_UNKNOWN;
+                nav.approach_detour = STOP;
+                nav.approach_bypasses = 0;
+                nav.approach_backed = false;
+                nav.approach_lateral_blocked = nav.approach_switched_side = false;
+            }
+            approach_settle(now, chassis, "approach_measuring");
+        } else {
             end(approach_abort_reason(chassis.stop_reason), false);
-            return;
         }
-        nav.ticket = 0;
-        nav.measure_seq = chassis.measurement;
-        nav.settle = now + SOUND_LISTEN_US;
-        nav.message = "approach_measuring";
         return;
     }
     if (now >= nav.sound_wake_until) {
@@ -663,49 +782,36 @@ static void voice_drive_tick(int64_t now, motion_status_t chassis)
     if (nav.settle && (chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
                       chassis.sample_age_ms > (now - nav.settle) / 1000)) return;
 
-    bool obstacle = drive_front_blocked(chassis.sonar, chassis.cm, clearance);
-    if (nav.approach_direction == DIR_UNKNOWN || now - nav.sound_at >= SOUND_FRESH_US) {
+    if (!fresh) {
         nav.message = "approach_wait_sound";
-        return;
-    }
-    action_t action = FORWARD;
-    if (obstacle) {
-        if (nav.approach_turns++ >= 6) {
-            end("approach_obstacle", false);
-            return;
+    } else if (nav.approach_phase == TRACK_SOUND && obstacle) {
+        nav.approach_phase = CHECK_SOUND_OBSTACLE;
+        approach_settle(now, chassis, "approach_check_obstacle");
+    } else if (nav.approach_phase == CHECK_SOUND_OBSTACLE && obstacle) {
+        if (nav.approach_near && nav.sound_at >= nav.settle) {
+            end("approach_near_source", false);
+        } else if (now >= nav.settle + SOUND_BLOCK_LISTEN_US) {
+            nav.approach_phase = BYPASS_SOUND_OBSTACLE;
+            approach_bypass(chassis, true);
         }
-        if (nav.approach_detour == STOP) {
-            nav.approach_detour = nav.approach_direction == DIR_LEFT ? LEFT : RIGHT;
-        }
-        action = nav.approach_detour;
-    } else if (nav.approach_detour == STOP) {
-        if (nav.approach_direction == DIR_LEFT) action = LEFT;
-        else if (nav.approach_direction == DIR_RIGHT) action = RIGHT;
-    }
-
-    int duration_ms = SOUND_FORWARD_MS;
-    int speed = nav.approach_speed;
-    if (action != FORWARD) {
-        duration_ms = (action == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms) / 3;
-        speed = robot_config.nav_speed;
-    }
-    nav.ticket = motion_submit(action, speed, duration_ms, SRC_APPROACH, -1);
-    if (!nav.ticket) {
-        end("approach_refused", false);
-        return;
-    }
-    nav.issued = action;
-    if (action != FORWARD) {
-        nav.approach_direction = DIR_CENTER;
-        nav.message = obstacle ? "approach_detour" : "approach_turning";
+    } else if (nav.approach_phase == BYPASS_SOUND_OBSTACLE) {
+        if (!obstacle && !nav.approach_sideways) nav.approach_phase = TRACK_SOUND;
+        else approach_bypass(chassis, obstacle);
+    } else if (nav.approach_phase == CROSS_SOUND_OBSTACLE) {
+        approach_cross_obstacle(chassis, obstacle);
     } else {
-        // A lateral microphone pair cannot distinguish front from rear on
-        // the centerline. One bearing permits one short advance. Stop and
-        // obtain new speech before authorizing the next one.
-        nav.approach_direction = DIR_UNKNOWN;
-        nav.approach_detour = STOP;
-        nav.approach_turns = 0;
-        nav.message = "approach_moving";
+        nav.approach_phase = TRACK_SOUND;
+        if (nav.approach_direction == DIR_CENTER) {
+            approach_move(FORWARD, nav.approach_speed, 0, "approach_moving");
+        } else {
+            action_t turn = nav.approach_direction == DIR_LEFT ? LEFT : RIGHT;
+            int calibrated = turn == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
+            int ms = calibrated * nav.approach_angle / 90;
+            if (ms < calibrated / 4) ms = calibrated / 4;
+            if (approach_move(turn, robot_config.nav_speed, ms, "approach_turning")) {
+                nav.approach_direction = DIR_CENTER;
+            }
+        }
     }
 }
 
@@ -718,18 +824,23 @@ static void continuous_tick(motion_status_t chassis)
     }
 }
 
-static bool mapped_roam_choose_heading(int64_t now)
+static bool mapped_roam_choose_heading(int64_t now, bool only_unvisited)
 {
-    nav.roam_tried |= (uint8_t)(1u << nav.heading);
+    if (!only_unvisited) nav.roam_tried |= (uint8_t)(1u << nav.heading);
     cell_t best = CELL_BLOCKED;
+    int best_visits = UINT8_MAX + 1;
     for (unsigned i = 1; i < GRID_HEADINGS; ++i) {
         heading_t candidate = grid_heading_by_turn(nav.heading, i);
         if (nav.roam_tried & (1u << candidate)) continue;
-        cell_t cell = grid_get(&saved_map.grid, grid_offset(nav.pos, candidate));
-        if (cell == CELL_BLOCKED || (cell == CELL_UNKNOWN && best == CELL_UNKNOWN)) continue;
+        cell_pos_t next = grid_offset(nav.pos, candidate);
+        cell_t cell = grid_get(&saved_map.grid, next);
+        if (cell == CELL_BLOCKED) continue;
+        int visits = nav.visited[map_index(next)];
+        if ((only_unvisited && visits) || visits > best_visits ||
+            (visits == best_visits && (best == CELL_FREE || cell == CELL_UNKNOWN))) continue;
         nav.desired = candidate;
         best = cell;
-        if (best == CELL_FREE) break;
+        best_visits = visits;
     }
     if (best == CELL_BLOCKED) return false;
     nav.target = grid_offset(nav.pos, nav.desired);
@@ -754,29 +865,68 @@ static bool start_grid_step(action_t action, motion_source_t source, cell_pos_t 
 
 static bool mapped_roam_backtrack(int64_t now)
 {
-    // Reverse only over the immediately preceding calibrated forward step.
-    if (nav.roam_backed || !nav.has_previous || robot_config.nav_speed > DRIVE_REVERSE_MAX) return false;
+    // Only retrace completed straight steps at the same calibrated PWM.
+    if (!nav.retrace_steps || nav.retrace_heading != nav.heading || robot_config.nav_speed > DRIVE_REVERSE_MAX) return false;
     cell_pos_t rear = grid_offset(nav.pos, (nav.heading + 2) % GRID_HEADINGS);
-    if (!grid_equal(rear, nav.previous) || grid_get(&saved_map.grid, rear) != CELL_FREE) return false;
+    if (grid_get(&saved_map.grid, rear) != CELL_FREE) return false;
     if (!start_grid_step(BACK, SRC_ROAM_BACKTRACK, rear, now, "roam_backing")) return false;
-    nav.roam_backed = true;
     nav.target = rear;
     return true;
 }
 
-static void mapped_roam_tick(int64_t now, motion_status_t chassis)
+static bool roam_ready(int64_t now, motion_status_t chassis)
 {
-    if (!chassis.armed) {
+    if (!chassis.armed || chassis.output_fault) {
         end("locked", false);
-        return;
+        return false;
     }
     if (!sonar_can_guard(chassis.sonar)) {
-        end(sonar_stop_reason(chassis.sonar, "sonar_fault"), false);
-        return;
+        if (nav.phase != WAIT_SONAR) {
+            if (nav.ticket && nav.pose) finish_mapped_motion(chassis);
+            nav.ticket = 0;
+            motion_stop(false);
+            nav.phase = WAIT_SONAR;
+        }
+        nav.measure_seq = chassis.measurement;
+        nav.roam_fresh_samples = 0;
+        nav.message = chassis.sonar == SONAR_PENDING || chassis.sonar == SONAR_STALE ?
+            "roam_sonar_stale" : "roam_sonar_fault";
+        return false;
     }
+    if (nav.phase != WAIT_SONAR) return true;
+    if (chassis.braking || chassis.moving || chassis.sample_age_ms < 0 ||
+        chassis.measurement == nav.measure_seq) return false;
+    nav.measure_seq = chassis.measurement;
+    if (++nav.roam_fresh_samples >= 3) {
+        nav.phase = nav.pose ? ORIENT : DECIDE;
+        nav.desired = nav.heading;
+        nav.target = nav.pos;
+        nav.settle = now;
+        nav.deadline = now + ORIENT_TIMEOUT_US;
+        nav.message = "roam_measuring";
+    }
+    return false;
+}
+
+static void mapped_roam_tick(int64_t now, motion_status_t chassis)
+{
+    if (!roam_ready(now, chassis)) return;
     if (nav.ticket) {
         if (chassis.ticket == nav.ticket && chassis.result == MOTION_RUNNING) {
             if (now > nav.deadline) end("roam_pose_lost", false);
+            return;
+        }
+        if (chassis.ticket == nav.ticket && chassis.result == MOTION_ABORTED &&
+            chassis.stop_reason && !strcmp(chassis.stop_reason, "obstacle")) {
+            // The partial step can't update the grid. Continue using live sonar.
+            nav.pose = false;
+            nav.ticket = 0;
+            nav.phase = DECIDE;
+            nav.roam_detour = true;
+            nav.measure_seq = chassis.measurement;
+            nav.settle = now + ROAM_SETTLE_US;
+            nav.target = nav.pos;
+            nav.message = "roam_recovering";
             return;
         }
         if (chassis.ticket != nav.ticket || chassis.result != MOTION_DONE) {
@@ -786,13 +936,14 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
         finish_mapped_motion(chassis);
         nav.ticket = 0;
         if (nav.issued == FORWARD || nav.issued == BACK) {
-            if (nav.issued == FORWARD) nav.roam_backed = nav.roam_waiting = false;
+            if (nav.issued == FORWARD) nav.roam_waiting = false;
             nav.roam_tried = 0;
             nav.target = nav.pos;
             nav.desired = nav.heading;
         }
         nav.phase = ORIENT;
-        nav.settle = nav.desired == nav.heading ? 0 : now + 150000;
+        nav.measure_seq = chassis.measurement;
+        nav.settle = nav.desired == nav.heading ? 0 : now + ROAM_SETTLE_US;
         nav.deadline = now + ORIENT_TIMEOUT_US;
         nav.message = "roam_measuring";
         return;
@@ -806,20 +957,29 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
     int required_cm = robot_config.cell_cm + clearance;
     bool recheck_blocked = nav.roam_waiting && grid_contains(next);
     if (nav.phase == WAIT_CLEAR) {
+        bool fresh = chassis.measurement != nav.measure_seq && chassis.sample_age_ms >= 0;
         bool open = candidate && chassis.sonar == SONAR_OPEN;
         bool measured_clear = (candidate || recheck_blocked) && chassis.valid && chassis.cm >= required_cm;
-        if (chassis.measurement != nav.measure_seq && (open || measured_clear)) {
+        if (fresh && (open || measured_clear)) {
             start_measure(now, chassis.measurement);
+        } else if (fresh && !sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
+            mapped_roam_backtrack(now);
         } else if (now >= nav.roam_probe_at && sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
-            if (!mapped_roam_choose_heading(now)) {
+            if (!mapped_roam_choose_heading(now, false)) {
                 nav.roam_tried = 0;
-                if (!mapped_roam_choose_heading(now)) nav.roam_probe_at = now + ROAM_RECHECK_US;
+                if (!mapped_roam_choose_heading(now, false)) nav.roam_probe_at = now + ROAM_RECHECK_US;
             }
         }
         return;
     }
     if (nav.phase == ORIENT) {
-        orient(now, chassis, SRC_ROAM);
+        if (nav.desired != nav.heading && (chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
+                                          chassis.sample_age_ms > (now - nav.settle) / 1000)) return;
+        if (nav.desired != nav.heading && !sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
+            if (!mapped_roam_backtrack(now)) roam_wait(now);
+        } else {
+            orient(now, chassis, SRC_ROAM);
+        }
         return;
     }
 
@@ -834,88 +994,110 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
             grid_observe(&saved_map.grid, nav.pos, nav.heading, cm, robot_config.cell_cm, robot_config.stop_cm + 6, true);
             grid_mark_scanned(&saved_map.grid, nav.pos, nav.heading);
         }
+        if (!nav.roam_waiting && nav.visited[map_index(next)] && mapped_roam_choose_heading(now, true)) return;
         if (start_grid_step(FORWARD, SRC_ROAM, next, now, "roam_moving")) nav.target = next;
         else start_measure(now, chassis.measurement);
         return;
     }
     if (!sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
         if (!mapped_roam_backtrack(now)) roam_wait(now);
-    } else if (nav.roam_waiting || !mapped_roam_choose_heading(now)) {
+    } else if (!mapped_roam_choose_heading(now, false)) {
         roam_wait(now);
     }
+}
+
+static int roam_reverse_duration(void)
+{
+    // Without rear sensing, keep the total retreat within a calibrated step's runtime.
+    int budget = robot_config.step_ms < ROAM_BACKOFF_BUDGET_MS ? robot_config.step_ms : ROAM_BACKOFF_BUDGET_MS;
+    int remaining = budget - nav.roam_reverse_ms;
+    if (nav.roam_reverse_stalls >= 2 || remaining < 80) return 0;
+    return remaining < ROAM_BACKOFF_MS ? remaining : ROAM_BACKOFF_MS;
 }
 
 static void roam_tick(int64_t now, motion_status_t chassis)
 {
     const int clearance = sonar_roam_clearance(robot_config.stop_cm);
-    if (!chassis.armed) {
-        end("locked", false);
-        return;
-    }
-    if (!sonar_can_guard(chassis.sonar)) {
-        end(sonar_stop_reason(chassis.sonar, "sonar_fault"), false);
-        return;
-    }
+    if (!roam_ready(now, chassis)) return;
     if (nav.ticket) {
         if (chassis.ticket != nav.ticket) {
             end("approach_refused", false);
             return;
         }
         if (chassis.result == MOTION_RUNNING) {
-            if (!chassis.duration_ms && !motion_renew(nav.ticket)) end("drive_lease_expired", false);
+            if (!chassis.duration_ms && motion_renew(nav.ticket) && chassis.elapsed_ms >= robot_config.step_ms) {
+                nav.roam_reverse_ms = nav.roam_reverse_stalls = 0;
+            }
             return;
         }
-        bool obstacle = chassis.stop_reason && !strcmp(chassis.stop_reason, "obstacle");
-        if (chassis.result != MOTION_DONE && !obstacle) {
+        const char *reason = chassis.result == MOTION_ABORTED ? chassis.stop_reason : NULL;
+        bool obstacle = reason && !strcmp(reason, "obstacle");
+        bool lease_expired = reason && !strcmp(reason, "lease");
+        if (chassis.result != MOTION_DONE && !obstacle && !lease_expired) {
             end(approach_abort_reason(chassis.stop_reason), false);
             return;
         }
         if (obstacle) nav.roam_detour = true;
-        else if (nav.issued == LEFT || nav.issued == RIGHT) nav.roam_detour = false;
+        else if (nav.issued == LEFT || nav.issued == RIGHT) {
+            nav.roam_detour = false;
+            nav.roam_reverse_stalls = 0;
+        } else if (nav.issued == BACK) {
+            nav.roam_turns = 0;
+        }
         nav.ticket = 0;
         nav.target = nav.pos;
         nav.measure_seq = chassis.measurement;
-        nav.settle = nav.issued == FORWARD && !obstacle ? 0 : now + 150000;
+        nav.settle = now + ROAM_SETTLE_US;
         nav.message = "roam_measuring";
         return;
     }
-    if (now < nav.settle || chassis.braking) return;
+    if (now < nav.settle || chassis.braking || chassis.moving) return;
     if (nav.settle && (chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
                        chassis.sample_age_ms > (now - nav.settle) / 1000)) return;
+    if (nav.roam_reverse_sample) {
+        if (chassis.valid && chassis.cm <= nav.roam_reverse_cm) ++nav.roam_reverse_stalls;
+        else nav.roam_reverse_stalls = 0;
+        nav.roam_reverse_cm = chassis.cm;
+        nav.roam_reverse_sample = false;
+    } else if (nav.phase == WAIT_CLEAR && chassis.valid && chassis.cm > nav.roam_reverse_cm) {
+        nav.roam_reverse_stalls = 0;
+        nav.roam_reverse_cm = chassis.cm;
+    }
+
+    bool clear = !drive_front_blocked(chassis.sonar, chassis.cm, clearance);
+    bool can_turn = sonar_roam_can_turn(chassis.sonar, chassis.cm);
+    int reverse_ms = can_turn ? 0 : roam_reverse_duration();
     if (nav.phase == WAIT_CLEAR) {
-        if (!drive_front_blocked(chassis.sonar, chassis.cm, clearance)) {
+        if (clear) {
             nav.roam_detour = false;
-        } else if (now >= nav.roam_probe_at && sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
-            nav.roam_turns = 3; // Probe one more direction before waiting again.
-        } else {
+        } else if (can_turn && now >= nav.roam_probe_at) {
+            nav.roam_turns = 0;
+        } else if (!reverse_ms) {
             return;
         }
         nav.phase = DECIDE;
     }
-    bool straight = (!nav.roam_detour || nav.roam_turns >= 4) &&
-                    !drive_front_blocked(chassis.sonar, chassis.cm, clearance);
     int speed = nav.approach_speed, duration = 0;
-    if (straight) {
+    if (clear && (!nav.roam_detour || chassis.valid)) {
         nav.issued = FORWARD;
         nav.roam_turns = 0;
-        nav.roam_detour = nav.roam_backed = false;
+        nav.roam_detour = false;
         nav.message = "roam_moving";
-    } else if (!sonar_roam_can_turn(chassis.sonar, chassis.cm) && !nav.roam_backed) {
-        nav.issued = BACK;
-        speed = ROAM_BACKOFF_PWM;
-        duration = ROAM_BACKOFF_MS;
-        nav.message = "roam_backing";
-    } else {
-        if (nav.roam_turns >= 4 || !sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
-            roam_wait(now);
-            return;
-        }
+    } else if (can_turn && nav.roam_turns < GRID_HEADINGS - 1) {
         nav.issued = nav.roam_turn;
         if (nav.roam_turns == 0) nav.issued = nav.roam_turn == LEFT ? RIGHT : LEFT;
         duration = nav.issued == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
         speed = robot_config.nav_speed;
         if (speed < APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
         nav.message = "roam_turning";
+    } else if (reverse_ms) {
+        nav.issued = BACK;
+        speed = ROAM_BACKOFF_PWM;
+        duration = reverse_ms;
+        nav.message = "roam_backing";
+    } else {
+        roam_wait(now);
+        return;
     }
     nav.ticket = motion_submit(nav.issued, speed, duration, SRC_ROAM, -1);
     if (!nav.ticket) {
@@ -923,7 +1105,9 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         nav.message = "roam_measuring";
         nav.settle = now + 100000;
     } else if (nav.issued == BACK) {
-        nav.roam_detour = nav.roam_backed = true;
+        nav.roam_detour = nav.roam_reverse_sample = true;
+        nav.roam_reverse_ms += duration;
+        nav.roam_reverse_cm = chassis.cm;
     } else if (nav.issued != FORWARD) {
         nav.roam_turn = nav.issued;
         ++nav.roam_turns;

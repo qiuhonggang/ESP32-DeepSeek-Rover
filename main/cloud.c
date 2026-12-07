@@ -61,7 +61,7 @@ typedef struct {
     direction_t direction;
     job_type_t type;
     voice_command_t command;
-    bool wake_detected, stop_only, compare_asr, acoustic_forward, followup;
+    bool wake_detected, stop_only, compare_asr, acoustic_forward, followup, hands_free;
     recording_raw_t raw;
     uint8_t *data;
 } utterance_t;
@@ -337,6 +337,7 @@ bool cloud_uplink(const uplink_t *packet)
         if (!pcm) { memory_error("recording"); return false; }
         recording = (utterance_t){.data = pcm, .id = packet->id, .type = packet->asr_only ? JOB_ASR_ONLY : JOB_VOICE,
                                    .compare_asr = packet->asr_only && packet->compare_asr,
+                                   .hands_free = packet->hands_free,
                                    .raw.enabled = packet->keep_unseparated};
         xSemaphoreTake(status_lock, portMAX_DELAY);
         has_hardware = false;
@@ -374,6 +375,7 @@ bool cloud_uplink(const uplink_t *packet)
         job.speech_end_ms = packet->at_ms;
         job.direction = packet->direction;
         job.wake_detected = packet->wake_detected;
+        job.hands_free = job.hands_free && !job.wake_detected;
         job.stop_only = packet->stop_only;
         job.acoustic_forward = packet->acoustic_forward;
         job.followup = packet->followup;
@@ -1586,10 +1588,11 @@ static const char *perform_local(intent_t intent, uint32_t id, const local_clip_
 
 static const char *start_approach(direction_t direction, uint32_t turn)
 {
+    if (nav_approach_for_turn(direction, voice_pwm(PACE_SLOW), turn)) {
+        return direction == DIR_UNKNOWN ? "再叫一声，我在听方向。" : "我朝你这边来。";
+    }
     const char *blocked = drive_block_reason(FORWARD);
-    if (blocked) return blocked;
-    if (!nav_approach_for_turn(direction, voice_pwm(PACE_SLOW), turn)) return "车轮正忙，等停稳再叫我。";
-    return direction == DIR_UNKNOWN ? "再叫一声，我在听方向。" : "我朝你这边来，再叫我就继续走。";
+    return blocked ? blocked : "车轮正忙，等停稳再叫我。";
 }
 
 static const char *perform(intent_t intent, const char *text, direction_t direction, uint32_t turn)
@@ -1921,17 +1924,18 @@ static void handle(utterance_t *job, char *reply)
         audio_end_dialog(id);
         return;
     }
-    if (parsed.type == INTENT_REPEAT_WAKE) {
+    if (parsed.type == INTENT_REPEAT_WAKE && !job->hands_free) {
         report_intent(parsed, true);
         status("rewake", 200, text, "");
         if (!audio_rewake_for_turn(id)) audio_offer_followup(id);
         return;
     }
-    const char *local = motion_feedback_reply(parsed.feedback);
-    if (parsed.needs_acoustic_forward && !job->acoustic_forward) {
+    bool needs_wake = job->hands_free && !intent_hands_free_allows(parsed.type);
+    const char *local = needs_wake ? "请先说唤醒词，再告诉我要做什么。" : motion_feedback_reply(parsed.feedback);
+    if (!needs_wake && parsed.needs_acoustic_forward && !job->acoustic_forward) {
         parsed = (intent_t){.type = INTENT_CHAT};
-        local = robot_config.require_wake ? "没听清，请唤醒我后说往前走。" : "没听清，请再说一次往前走。";
-    } else if (job->acoustic_forward && parsed.type == INTENT_DRIVE && parsed.action != FORWARD) {
+        local = robot_config.wake_mode == VOICE_WAKE_EVERY_TURN ? "没听清，请唤醒我后说往前走。" : "没听清，请再说一次往前走。";
+    } else if (!needs_wake && job->acoustic_forward && parsed.type == INTENT_DRIVE && parsed.action != FORWARD) {
         parsed = (intent_t){.type = INTENT_CHAT};
         local = "方向没听清，请再说一次。";
     }
@@ -1947,7 +1951,7 @@ static void handle(utterance_t *job, char *reply)
         local = esp_timer_get_time() - job->captured_at > 12000000 ?
             "等得有点久，你再叫我一次吧。" : perform(parsed, text, job->direction, id);
     }
-    if (!local && intent_model_candidate(text, parsed)) {
+    if (!local && !job->hands_free && intent_model_candidate(text, parsed)) {
         status("flash", 0, text, "");
         bool classified = chat(text, true, id, NULL, reply, ROVER_REPLY_BYTES, action, sizeof(action), pace, sizeof(pace));
         if (!current(id)) return;

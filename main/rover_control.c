@@ -112,13 +112,24 @@ void control_voice_capture(void)
     control_unlock();
 }
 
+bool control_hands_free_idle(void)
+{
+    if (!control_try_lock()) return false;
+    motion_status_t chassis = motion_status();
+    bool idle = control_motion_available_locked() && nav_idle_locked() &&
+                !chassis.moving && !chassis.braking && chassis.result != MOTION_RUNNING;
+    control_unlock();
+    return idle;
+}
+
 void control_wifi_lost(void)
 {
     control_lock();
     motion_status_t chassis = motion_status();
     bool gamepad_driving = remote.source == SRC_GAMEPAD && chassis.ticket == remote.ticket &&
                            chassis.result == MOTION_RUNNING;
-    if (!gamepad_driving) stop_locked(false);
+    bool local_roam = nav_roam_active_locked() && audio_local_commands_ready();
+    if (!gamepad_driving && !local_roam) stop_locked(false);
     audio_network_lost();
     control_unlock();
 }

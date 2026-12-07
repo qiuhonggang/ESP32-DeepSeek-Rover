@@ -6,7 +6,8 @@
 void nav_start(void);
 uint32_t nav_sound_turn(void);
 void nav_approach_prompt_done(uint32_t turn, int64_t listen_from_us);
-void nav_observe_sound(uint32_t turn, direction_t direction, int64_t now);
+// Positive angles are on the chassis' left.
+void nav_observe_sound(uint32_t turn, int bearing_deg, bool near, int64_t now);
 bool nav_continuous_active(void);
 bool nav_stop_continuous(void);
 bool nav_stop_other_continuous(void);
@@ -35,5 +36,6 @@ void nav_prompt_context(char *buffer, size_t length);
 // Vehicle control calls these while holding the shared control lock.
 bool nav_idle_locked(void);
 bool nav_planner_idle_locked(void);
+bool nav_roam_active_locked(void);
 void nav_note_remote_locked(const char *message);
 void nav_stop_locked(bool disarm);

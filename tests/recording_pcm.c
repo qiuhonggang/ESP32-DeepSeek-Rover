@@ -260,6 +260,19 @@ static void test_uploads(void)
     release_job(&job);
     reset();
 
+    for (int explicit_wake = 0; explicit_wake <= 1; ++explicit_wake) {
+        ++visible;
+        assert(cloud_uplink(&(uplink_t){.type=UP_WAKE, .id=visible, .hands_free=true}));
+        feed(N, false);
+        assert(!requests && !queued_valid);
+        assert(cloud_uplink(&(uplink_t){.type=UP_END, .id=visible, .wake_detected=explicit_wake}));
+        assert(xQueueReceive(jobs, &job, 0) && job.hands_free == !explicit_wake);
+        assert(job.bytes == N * sizeof(int16_t) && !memcmp(job.data, processed, job.bytes));
+        release_job(&job);
+        reset();
+    }
+    puts("PASS hands-free recording queues the full captured prefix and lifts restrictions only after WakeNet");
+
     assert(wake(true)); feed(N, true);
     assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.wake_detected=true,.wake_at_ms=440}));
     assert(xQueueReceive(jobs, &job, 0));

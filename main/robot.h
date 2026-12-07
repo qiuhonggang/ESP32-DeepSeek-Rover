@@ -25,12 +25,14 @@ typedef enum {
 typedef enum { STOP, FORWARD, BACK, LEFT, RIGHT, WIGGLE } action_t;
 typedef enum { DIR_UNKNOWN, DIR_LEFT, DIR_CENTER, DIR_RIGHT } direction_t;
 typedef enum { MOTION_IDLE, MOTION_RUNNING, MOTION_DONE, MOTION_ABORTED } motion_result_t;
-enum { APPROACH_LIMIT_MS = 6000, APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 255 };
+enum { APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 255 };
 enum { ROAM_BACKOFF_MS = 180, ROAM_BACKOFF_PWM = 115 };
 typedef enum {
     PLAYBACK_NONE, PLAYBACK_COMPLETE, PLAYBACK_WAKE_WORD, PLAYBACK_MANUAL,
     PLAYBACK_I2S_ERROR, PLAYBACK_TIMEOUT, PLAYBACK_NETWORK_LOST, PLAYBACK_CLOUD_ERROR, PLAYBACK_VOICE,
 } playback_result_t;
+
+enum { VOICE_WAKE_FOLLOWUP, VOICE_WAKE_EVERY_TURN, VOICE_WAKE_NEARBY };
 
 typedef struct {
     char legacy_ssid[33], legacy_password[65];  // Keep the layout of NVS v1–v3.
@@ -45,7 +47,7 @@ typedef struct {
     uint32_t tts_local;  // Appended to preserve the NVS v4 prefix.
     uint32_t swap_rear;  // Appended after the NVS v5 prefix.
     uint32_t quiet_pwm;  // Appended after the NVS v6 prefix.
-    uint32_t require_wake;  // Appended after the NVS v7 prefix.
+    uint32_t wake_mode;  // The NVS v8 field used values 0 and 1.
 } robot_config_t;
 
 typedef struct {
@@ -66,7 +68,7 @@ typedef struct {
     uint32_t capture_stack_free, array_stack_free;
     uint32_t playback_underruns, barge_checks, wake_cue, focus_rejected;
     uint32_t array_frames, array_eligible_frames, quiet_tail_frames, unseparated_wakes, separated_wakes;
-    uint32_t capture_id;
+    uint32_t capture_id, hands_free_captures;
     int followup_ms, wake_ack_ms, wake_cue_submit_ms, play_buffer_ms;
     int capture_ms, voiced_ms, capture_peak_rms, noise_rms, voice_gate_rms;
     const char *capture_result;
@@ -89,7 +91,7 @@ typedef struct {
     uint16_t tail_ms, wake_at_ms;
     direction_t direction;
     bool asr_only, compare_asr, wake_detected, keep_unseparated, stop_only, acoustic_forward;
-    bool followup;
+    bool followup, hands_free;
     // UP_AUDIO is consumed synchronously by the recording owner.
     const int16_t *pcm, *unseparated_pcm;
 } uplink_t;

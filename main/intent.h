@@ -28,3 +28,8 @@ intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wak
 bool intent_model_candidate(const char *transcript, intent_t parsed);
 intent_t intent_from_model(const char *transcript, intent_t parsed, const char *action, const char *pace);
 direction_t intent_approach_direction(const char *transcript, direction_t direction);
+
+static inline bool intent_hands_free_allows(intent_type_t type)
+{
+    return type == INTENT_CHAT || type == INTENT_STOP || type == INTENT_MOTOR_LOCK || type == INTENT_END_DIALOG;
+}

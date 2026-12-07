@@ -5,6 +5,7 @@ void control_start(void);
 bool control_arm(motion_source_t source, int64_t received_at);
 void control_stop(motion_source_t source, bool disarm);
 void control_voice_capture(void);
+bool control_hands_free_idle(void);
 void control_wifi_lost(void);
 
 bool control_enter_provisioning(void);

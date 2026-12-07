@@ -46,7 +46,10 @@ static sonar_state_t current_sonar(int64_t now)
 static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
 {
     sonar_state_t sonar = current_sonar(now);
-    if (action == BACK) return (source != SRC_ROAM && source != SRC_ROAM_BACKTRACK) || sonar_can_guard(sonar);
+    if (action == BACK) {
+        bool guarded = source == SRC_ROAM || source == SRC_ROAM_BACKTRACK || source == SRC_APPROACH;
+        return !guarded || sonar_can_guard(sonar);
+    }
     if (!sonar_can_guard(sonar)) return false;
     int minimum = robot_config.stop_cm;
     if (source == SRC_ROAM) {
@@ -142,14 +145,13 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     if (action < FORWARD || action > WIGGLE || wheel < -1 || wheel > 3 ||
         (wheel >= 0 && source != SRC_WEB) || source == SRC_REMOTE || source == SRC_GAMEPAD) return 0;
     bool sustained = action == FORWARD && source == SRC_CONTINUOUS;
-    bool leased = action == FORWARD && source == SRC_ROAM && duration_ms == 0;
+    bool leased = action == FORWARD && duration_ms == 0 && (source == SRC_ROAM || source == SRC_APPROACH);
     int maximum = action == FORWARD ? 700 : 390;
     if (source == SRC_NAV) maximum = action == FORWARD ? 1800 : 1700;
     if (source == SRC_APPROACH || source == SRC_CONTINUOUS || source == SRC_ROAM) {
         if (action != FORWARD && action != LEFT && action != RIGHT &&
-            !(source == SRC_ROAM && action == BACK)) return 0;
-        maximum = action == FORWARD ? APPROACH_LIMIT_MS : 650;
-        if (source == SRC_ROAM && !leased) maximum = action == FORWARD ? 1800 : 1700;
+            !((source == SRC_ROAM || source == SRC_APPROACH) && action == BACK)) return 0;
+        maximum = action == FORWARD ? 1800 : 1700;
         if ((source == SRC_APPROACH || leased) && speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
         if (action == BACK) {
             maximum = ROAM_BACKOFF_MS;

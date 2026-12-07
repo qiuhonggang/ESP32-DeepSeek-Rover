@@ -103,7 +103,7 @@ void network_load_config(void)
     config_writable = err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
     if (api_key_invalid) ESP_LOGW(TAG, "Stored API key is invalid; enter a new key in the console");
     robot_config.quiet_pwm = robot_config.quiet_pwm == 1;
-    robot_config.require_wake = robot_config.require_wake == 1;
+    if (robot_config.wake_mode > VOICE_WAKE_NEARBY) robot_config.wake_mode = VOICE_WAKE_FOLLOWUP;
     robot_config.swap_rear = robot_config.swap_rear == 1;
     robot_config.tts_local = robot_config.tts_local == 1;
     uint32_t wake_id = wake_options[wake_option_index(robot_config.wake_choice)].id;
@@ -699,7 +699,10 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     cJSON_AddBoolToObject(json, "aec", audio.aec);
     cJSON_AddBoolToObject(json, "wake_ready", audio.wake_ready);
     cJSON_AddBoolToObject(json, "local_commands_ready", audio.local_commands_ready);
-    cJSON_AddBoolToObject(json, "require_wake", robot_config.require_wake);
+    cJSON_AddBoolToObject(json, "require_wake", robot_config.wake_mode == VOICE_WAKE_EVERY_TURN);
+    cJSON_AddBoolToObject(json, "hands_free", robot_config.wake_mode == VOICE_WAKE_NEARBY);
+    if (robot_config.wake_mode == VOICE_WAKE_NEARBY)
+        cJSON_AddNumberToObject(json, "hands_free_captures", audio.hands_free_captures);
     cJSON_AddStringToObject(json, "wake_word", audio_selected_wake()->phrase);
     if (full) {
         cJSON_AddNumberToObject(json, "speech_rms", audio.speech_rms);
@@ -964,7 +967,8 @@ static esp_err_t get_config(httpd_req_t *req)
         cJSON_AddStringToObject(json, "profile", robot_config.profile);
         cJSON_AddBoolToObject(json, "history", robot_config.history);
         cJSON_AddBoolToObject(json, "barge", robot_config.barge);
-        cJSON_AddBoolToObject(json, "require_wake", robot_config.require_wake);
+        cJSON_AddBoolToObject(json, "require_wake", robot_config.wake_mode == VOICE_WAKE_EVERY_TURN);
+        cJSON_AddBoolToObject(json, "hands_free", robot_config.wake_mode == VOICE_WAKE_NEARBY);
         cJSON_AddBoolToObject(json, "has_api_key", robot_config.api_key[0]);
         cJSON_AddBoolToObject(json, "api_key_invalid", api_key_invalid);
         cJSON_AddBoolToObject(json, "has_ap_password", robot_config.ap_password[0]);
@@ -1050,10 +1054,13 @@ static bool apply_config(cJSON *json, robot_config_t *next)
     if (cJSON_HasObjectItem(json, "history")) next->history = get_bool(json, "history");
     if (cJSON_HasObjectItem(json, "barge")) next->barge = get_bool(json, "barge");
     const cJSON *require_wake = cJSON_GetObjectItemCaseSensitive(json, "require_wake");
-    if (require_wake) {
-        if (!cJSON_IsBool(require_wake)) return false;
-        next->require_wake = cJSON_IsTrue(require_wake);
-    }
+    const cJSON *hands_free = cJSON_GetObjectItemCaseSensitive(json, "hands_free");
+    if ((require_wake && !cJSON_IsBool(require_wake)) || (hands_free && !cJSON_IsBool(hands_free))) return false;
+    if (cJSON_IsTrue(require_wake) && cJSON_IsTrue(hands_free)) return false;
+    if (cJSON_IsTrue(require_wake)) next->wake_mode = VOICE_WAKE_EVERY_TURN;
+    else if (cJSON_IsTrue(hands_free)) next->wake_mode = VOICE_WAKE_NEARBY;
+    else if ((require_wake && next->wake_mode == VOICE_WAKE_EVERY_TURN) ||
+             (hands_free && next->wake_mode == VOICE_WAKE_NEARBY)) next->wake_mode = VOICE_WAKE_FOLLOWUP;
     for (size_t i = 0; i < network_tuning_count; ++i) {
         const network_tuning_t *field = &network_tunings[i];
         int *value = network_tuning_value(next, field);

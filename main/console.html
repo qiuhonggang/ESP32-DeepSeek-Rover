@@ -290,7 +290,9 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
         <label class="check"><input type="checkbox" name="history">保存近期对话</label>
         <label class="check"><input type="checkbox" name="barge">播报时可直接开口打断</label>
         <label class="check"><input type="checkbox" name="require_wake">每句话都要唤醒（多人环境）</label>
+        <label class="check"><input type="checkbox" name="hands_free" aria-describedby="hands_free_hint">近距离免唤醒</label>
       </div>
+      <p class="small" id="hands_free_hint">小车停稳时，靠近车头直接问话。要让小车移动，请先说唤醒词。</p>
       <details>
         <summary>测距、电机和声音</summary>
         <div class="fields">
@@ -364,12 +366,16 @@ const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐
   motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限，可从这里继续',
   scan_inconclusive:'部分方向测距未稳定，暂无路线',sonar_fault:'测距故障，已停车',sonar_stale:'测距采样过期，已停车',
   map_rechecking:'正在复查当前位置周围',map_rechecked:'附近复查完成',map_rechecked_partial:'附近已复查，无有效距离的方向保留原样',
-  approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向靠近',
+  approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向连续靠近',
+  approach_near_source:'可能已到声源附近，已停车',approach_check_obstacle:'前方有障碍，正在确认声源',
+  approach_bypassing:'正在绕开障碍',approach_backing:'正在后退腾出转向空间',approach_wait_clear:'暂无绕行通道，已停车等待',
   forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距异常或采样过期，已停',
   approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
   approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
   roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_backing:'前方太近，正在后退腾出转向空间',roam_measuring:'正在重新测距',
   roam_wait_clear:'已停车检测，通道恢复后继续探索',
+  roam_recovering:'避障中断了步进，继续自由探索，暂停更新地图',
+  roam_sonar_fault:'测距故障，已停车等待恢复',roam_sonar_stale:'测距采样过期，已停车等待恢复',
   roam_pose_lost:'行驶中断，地图位置需重新对齐',remote_moving:'正在遥控',remote_stopped:'遥控已停车',
   drive_lease_expired:'控制续期结束，已停车'};
 const cloudLabels = {idle:'就绪',listening:'本地录音',asr:'DeepSeek 识别',flash:'Flash 生成',tts:'语音合成',speaking:'播报中',
@@ -720,7 +726,7 @@ function renderVoiceDetails(s, cloud) {
     (s.wake_ready ? ' · WakeNet 命中 ' + (s.unseparated_wakes || 0) + ' 次 · 提示音入队 ' + (s.wake_cue || 0) + ' 次' : '') +
     (s.wake_ack_ms ? ' · 上次唤醒命中到应答确认 ' + s.wake_ack_ms + ' ms' : '') +
     (s.wake_cue_submit_ms ? ' · 应答音入队到提交播放 ' + s.wake_cue_submit_ms + ' ms' : '') +
-    (s.require_wake ? ' · 每句话都要唤醒' : '') +
+    (s.hands_free ? ' · 近距离免唤醒 ' + (s.hands_free_captures || 0) + ' 次' : s.require_wake ? ' · 每句话都要唤醒' : '') +
     (s.local_commands_ready ? ' · 本地指令就绪' : '') +
     (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
       s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : '') +
@@ -904,7 +910,7 @@ async function unlock() {
     byId('live_volume').value = cfg.volume;
     lastVolume = cfg.volume;
     show('volume_display', cfg.volume + '%');
-    for (const k of ['history','barge','require_wake','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
+    for (const k of ['history','barge','require_wake','hands_free','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
     field('barge').disabled = field('require_wake').checked;
     field('wake_choice').replaceChildren(...cfg.wake_options.map((phrase,i) => new Option(phrase,i)));
     field('wake_choice').value = cfg.wake_choice;
@@ -1286,6 +1292,11 @@ for (const id of ['clear_memory','clear_all']) byId(id).addEventListener('click'
   }
 });
 field('require_wake').addEventListener('change', () => {
+  if (field('require_wake').checked) field('hands_free').checked = false;
+  field('barge').disabled = field('require_wake').checked;
+});
+field('hands_free').addEventListener('change', () => {
+  if (field('hands_free').checked) field('require_wake').checked = false;
   field('barge').disabled = field('require_wake').checked;
 });
 form.addEventListener('submit', async e => {
@@ -1296,7 +1307,7 @@ form.addEventListener('submit', async e => {
     wake_choice:Number(field('wake_choice').value),
     profile:field('profile').value,
     history:field('history').checked, barge:field('barge').checked,
-    require_wake:field('require_wake').checked,
+    require_wake:field('require_wake').checked, hands_free:field('hands_free').checked,
     swap_rear:field('swap_rear').checked, quiet_pwm:field('quiet_pwm').checked,
     polarity:[0,1,2,3].map(i => Number(field('polarity'+i).value))};
   for (const k of numeric) payload[k] = Number(field(k).value);

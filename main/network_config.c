@@ -5,7 +5,7 @@ static const char current_key[] = "config-v9";
 static const struct {const char *key; size_t size;} versions[] = {
     {current_key, sizeof(robot_config_t)},
     {"config-v8", sizeof(robot_config_t)},
-    {"config-v7", offsetof(robot_config_t, require_wake)},
+    {"config-v7", offsetof(robot_config_t, wake_mode)},
     {"config-v6", offsetof(robot_config_t, quiet_pwm)},
     {"config-v5", offsetof(robot_config_t, swap_rear)},
     {"config-v4", offsetof(robot_config_t, tts_local)},

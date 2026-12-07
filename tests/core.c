@@ -370,7 +370,21 @@ static void test_speech_direction(void)
     speech_bearing_add(&b, 43, 2732000, 0);
     assert(speech_bearing_lag(&b, 43, 2800000, SPEECH_LAG_UNKNOWN) == SPEECH_LAG_UNKNOWN);
     assert(speech_bearing_lag(&b, 43, 2800000, 0) == 0);
-    puts("PASS direction voting rejects sparse or conflicting positions");
+    speech_bearing_t side = {0};
+    speech_bearing_add(&side, 55, 3000000, -2);
+    speech_bearing_add(&side, 55, 3032000, -1);
+    assert(speech_approach_lag(&side, 55, 3032000) == SPEECH_LAG_UNKNOWN);
+    speech_bearing_add(&side, 55, 3064000, -2);
+    assert(speech_bearing_lag(&side, 55, 3064000, SPEECH_LAG_UNKNOWN) == SPEECH_LAG_UNKNOWN);
+    assert(speech_approach_lag(&side, 55, 3064000) == -1);
+    assert(speech_approach_offset(&side, -1) == -5.0f / 3);
+    assert(speech_approach_offset(&side, 0) == 0);
+    assert(speech_approach_lag(&side, 55, 4000000) == SPEECH_LAG_UNKNOWN);
+    assert(speech_approach_lag(&side, 56, 3064000) == SPEECH_LAG_UNKNOWN);
+    side.lag[0] = 2;
+    assert(speech_approach_lag(&side, 55, 3064000) == SPEECH_LAG_UNKNOWN);
+    assert(speech_approach_offset(&side, -1) == -1.5f);
+    puts("PASS direction voting accepts three consistent approach frames and rejects sparse, conflicting or stale positions");
 }
 
 static void test_microphone_filter(void)
@@ -409,7 +423,13 @@ static void test_microphone_filter(void)
     voice_noise_t room = {.count = 16, .rms = 64};
     int wake_floor = voice_wake_gain_floor(&room);
     assert(wake_floor == 104 && voice_noise_gate(&room, 295) == 295);
-    assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 16}) == 80);
+    voice_noise_t quiet_room = {.count = 16, .rms = 16};
+    assert(voice_wake_gain_floor(&quiet_room) == 64);
+    assert(!voice_wake_signal_present(&quiet_room, 32) && voice_wake_signal_present(&quiet_room, 52));
+    assert(!voice_wake_signal_present(&(voice_noise_t){.count = 16, .rms = 450}, 470));
+    int16_t faint_wake[] = {52, -52, 52, -52};
+    pcm_raise_wake(faint_wake, sizeof(faint_wake) / sizeof(faint_wake[0]), voice_wake_gain_floor(&quiet_room));
+    assert(faint_wake[0] == 71 && faint_wake[1] == -71);
     assert(voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 450}) == 562);
     int16_t distant[] = {120, -120, 120, -120};
     pcm_raise_quiet(distant, sizeof(distant) / sizeof(distant[0]), wake_floor, PCM_GAIN_DEFAULT_Q8);
@@ -489,6 +509,21 @@ static void test_wake_mic_alignment(void)
         for (size_t i = 16; i < BLOCK; ++i) assert(output[i] == (left[i] + right[i]) / 2);
         assert(!pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
     }
+    for (size_t i = 0; i < sizeof(signal) / sizeof(signal[0]); ++i) signal[i] /= 10;
+    int16_t quiet_mix[BLOCK], aligned[BLOCK];
+    for (int i = 0; i < BLOCK; ++i) quiet_mix[i] = (front[i] + front[i - LAG]) / 2;
+    voice_noise_t quiet_room = {.count = 16, .rms = 16};
+    int left_rms = pcm_rms(front, BLOCK), right_rms = pcm_rms(front - LAG, BLOCK);
+    assert(left_rms < 64 && right_rms < 64);
+    assert(voice_wake_signal_present(&quiet_room, left_rms) && voice_wake_signal_present(&quiet_room, right_rms));
+    int lag = estimate_wake_mix_lag(front, front - LAG, BLOCK, 65);
+    assert(lag == LAG);
+    wake_mix_t mix = {0};
+    assert(pcm_align_wake_mix(&mix, front, front - LAG, BLOCK, lag, aligned));
+    pcm_raise_wake(aligned, BLOCK, voice_wake_gain_floor(&quiet_room));
+    assert(pcm_rms(aligned, BLOCK) >= 2 * pcm_rms(quiet_mix, BLOCK));
+    printf("PASS faint delayed fixture: direct RMS %d, aligned and amplified RMS %d\n",
+           pcm_rms(quiet_mix, BLOCK), pcm_rms(aligned, BLOCK));
 }
 
 static void test_asr_window(void)
@@ -728,6 +763,35 @@ static void test_wifi_rotation(void)
     puts("PASS ordered Wi-Fi startup, disconnect, timeout, fallback AP and recovery");
 }
 
+static void test_hands_free(void)
+{
+    voice_noise_t quiet = {.count = 32, .rms = 48};
+    voice_noise_t fan = {.count = 32, .rms = 340};
+    for (int ms = 16; ms <= 32; ms *= 2) {
+        dialog_voice_t near = {0};
+        for (int elapsed = ms; elapsed <= DIALOG_NEAR_SPEECH_MS; elapsed += ms) {
+            assert(dialog_near_step(&near, true, true, 1, 450, 390, &quiet, &quiet, ms) ==
+                   (elapsed == DIALOG_NEAR_SPEECH_MS));
+        }
+        assert(!dialog_near_step(&near, false, true, 0, 500, 500, &quiet, &quiet, ms));
+        for (int i = 0; i < 20; ++i) {
+            assert(!dialog_near_step(&near, true, true, 3, 700, 590, &quiet, &quiet, ms));
+            assert(!dialog_near_step(&near, true, true, 0, 130, 120, &quiet, &quiet, ms));
+            assert(!dialog_near_step(&near, true, true, 0, 440, 400, &fan, &fan, ms));
+            assert(!dialog_near_step(&near, true, true, SPEECH_LAG_UNKNOWN, 700, 590, &quiet, &quiet, ms));
+            assert(!dialog_near_step(&near, false, true, 0, 700, 590, &quiet, &quiet, ms));
+        }
+    }
+    assert(intent_hands_free_allows(intent_from_transcript("车前面有什么？", NULL).type));
+    assert(intent_hands_free_allows(INTENT_STOP) && intent_hands_free_allows(INTENT_MOTOR_LOCK));
+    const intent_type_t blocked[] = {INTENT_DRIVE, INTENT_APPROACH, INTENT_FACE_SOUND, INTENT_GOTO,
+        INTENT_EXPLORE, INTENT_ROAM, INTENT_SUSTAIN_FORWARD, INTENT_MOTOR_ENABLE, INTENT_REPEAT_WAKE};
+    for (unsigned i = 0; i < sizeof(blocked) / sizeof(*blocked); ++i) {
+        assert(!intent_hands_free_allows(blocked[i]));
+    }
+    puts("PASS hands-free onset at 192 ms, side/noise/playback inhibition and no motor start authorization");
+}
+
 static void test_dialog_window(void)
 {
     for (int round = 0; round < 3; ++round) {
@@ -796,6 +860,13 @@ static void test_dialog_window(void)
     assert(dialog_rewake_only(true, 128, false));
     assert(!dialog_rewake_only(true, 96, true));
     assert(!dialog_rewake_only(true, 416, false)); // Preserve a quiet command appended to the wake word.
+    int quiet_ms = 0;
+    for (int elapsed = 32; elapsed <= DIALOG_OFFLINE_ACK_QUIET_MS; elapsed += 32) {
+        quiet_ms = dialog_wake_quiet_ms(quiet_ms, false, false, false, false, 32);
+        assert(quiet_ms == elapsed && dialog_rewake_only(true, elapsed - quiet_ms, false));
+    }
+    assert(quiet_ms == 320 && DIALOG_OFFLINE_ACK_DRAIN_US == 320000);
+    assert(dialog_wake_quiet_ms(quiet_ms, false, true, true, false, 32) == 0);
     assert(intent_from_transcript("不聊了。", NULL).type == INTENT_END_DIALOG);
     assert(intent_from_transcript("不要结束对话。", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("停下。", NULL).type == INTENT_STOP);
@@ -1110,6 +1181,7 @@ int main(void)
     test_wifi_profiles();
     test_wifi_rotation();
     test_dialog_window();
+    test_hands_free();
     test_barge_in();
     test_audio();
     test_tts_resampler_stream();
