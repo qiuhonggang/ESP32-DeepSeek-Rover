@@ -273,6 +273,23 @@ static void test_uploads(void)
     }
     puts("PASS hands-free recording queues the full captured prefix and lifts restrictions only after WakeNet");
 
+    for (int confirmed = 0; confirmed <= 1; ++confirmed) {
+        ++visible;
+        assert(cloud_uplink(&(uplink_t){.type=UP_WAKE, .id=visible, .named_capture=true}));
+        feed(N, false);
+        assert(!requests && !queued_valid);
+        assert(cloud_uplink(&(uplink_t){.type=UP_END, .id=visible, .name_confirmed=confirmed}) == !!confirmed);
+        if (confirmed) {
+            assert(xQueueReceive(jobs, &job, 0) && job.named_capture && job.hands_free);
+            assert(job.bytes == N * sizeof(int16_t) && !memcmp(job.data, processed, job.bytes));
+            release_job(&job);
+        } else {
+            assert(!queued_valid && !live_bytes);
+        }
+        reset();
+    }
+    puts("PASS tentative named audio only queues after address confirmation and keeps cloud movement restricted");
+
     assert(wake(true)); feed(N, true);
     assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.wake_detected=true,.wake_at_ms=440}));
     assert(xQueueReceive(jobs, &job, 0));

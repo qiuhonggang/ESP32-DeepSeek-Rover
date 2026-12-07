@@ -792,6 +792,29 @@ static void test_hands_free(void)
     puts("PASS hands-free onset at 192 ms, side/noise/playback inhibition and no motor start authorization");
 }
 
+static void test_name_direction(void)
+{
+    speech_focus_t location = {.rms = 500, .lag = 2, .located = true};
+    assert(dialog_name_direction(location, (speech_observation_t){.rms = 120, .lag = 1}));
+    assert(dialog_name_direction(location, (speech_observation_t){.rms = 230, .lag = 3}));
+    assert(!dialog_name_direction(location, (speech_observation_t){.rms = 2000, .lag = -2}));
+    assert(!dialog_name_direction(location, (speech_observation_t){.rms = 550, .lag = SPEECH_LAG_UNKNOWN}));
+    assert(dialog_name_direction((speech_focus_t){0}, (speech_observation_t){.rms = 180, .lag = 0}));
+    assert(!dialog_name_direction((speech_focus_t){0}, (speech_observation_t){.rms = 800, .lag = 2}));
+    int64_t opens = 250000;
+    for (int turn = 0; turn < 2; ++turn) {
+        dialog_window_t window = {.opens_us = opens, .expires_us = opens + DIALOG_WAIT_MS * 1000};
+        speech_observation_t outsider = {.rms = 1200, .lag = -2};
+        speech_observation_t caller = {.rms = 150, .lag = 2};
+        for (int i = 0; i < 5; ++i)
+            assert(!dialog_wait_step(&window, opens + i * 32000, true, dialog_name_direction(location, outsider), 32));
+        for (int i = 0; i < 3; ++i)
+            assert(dialog_wait_step(&window, opens + (i + 5) * 32000, true, dialog_name_direction(location, caller), 32) == (i == 2));
+        opens += 1800000;
+    }
+    puts("PASS directed name follow-up tolerates softer speech from the caller and rejects other directions");
+}
+
 static void test_dialog_window(void)
 {
     for (int round = 0; round < 3; ++round) {
@@ -1182,6 +1205,7 @@ int main(void)
     test_wifi_rotation();
     test_dialog_window();
     test_hands_free();
+    test_name_direction();
     test_barge_in();
     test_audio();
     test_tts_resampler_stream();

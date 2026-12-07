@@ -139,6 +139,12 @@ static inline bool speech_focus_rejects(speech_focus_t focus, speech_observation
     return starting && 2 * voice.rms < focus.rms;
 }
 
+static inline bool dialog_name_direction(speech_focus_t focus, speech_observation_t voice)
+{
+    int lag = focus.located ? focus.lag : 0;
+    return voice.rms > 0 && voice.lag != SPEECH_LAG_UNKNOWN && voice.lag >= lag - 1 && voice.lag <= lag + 1;
+}
+
 static inline bool speech_focus_quiet_tail(speech_focus_t focus, speech_observation_t voice, int quiet_ms)
 {
     if (!focus.rms || !voice.rms || quiet_ms < 128) return false;

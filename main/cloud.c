@@ -61,7 +61,7 @@ typedef struct {
     direction_t direction;
     job_type_t type;
     voice_command_t command;
-    bool wake_detected, stop_only, compare_asr, acoustic_forward, followup, hands_free;
+    bool wake_detected, stop_only, compare_asr, acoustic_forward, followup, hands_free, named_capture;
     recording_raw_t raw;
     uint8_t *data;
 } utterance_t;
@@ -338,6 +338,7 @@ bool cloud_uplink(const uplink_t *packet)
         recording = (utterance_t){.data = pcm, .id = packet->id, .type = packet->asr_only ? JOB_ASR_ONLY : JOB_VOICE,
                                    .compare_asr = packet->asr_only && packet->compare_asr,
                                    .hands_free = packet->hands_free,
+                                   .named_capture = packet->named_capture,
                                    .raw.enabled = packet->keep_unseparated};
         xSemaphoreTake(status_lock, portMAX_DELAY);
         has_hardware = false;
@@ -371,11 +372,16 @@ bool cloud_uplink(const uplink_t *packet)
     if (packet->type == UP_END) {
         utterance_t job = recording;
         recording = (utterance_t){0};
+        if (job.named_capture && !packet->name_confirmed) {
+            release_job(&job);
+            status("audio_abort", 0, NULL, NULL);
+            return false;
+        }
         job.captured_at = esp_timer_get_time();
         job.speech_end_ms = packet->at_ms;
         job.direction = packet->direction;
         job.wake_detected = packet->wake_detected;
-        job.hands_free = job.hands_free && !job.wake_detected;
+        job.hands_free = job.named_capture || (job.hands_free && !job.wake_detected);
         job.stop_only = packet->stop_only;
         job.acoustic_forward = packet->acoustic_forward;
         job.followup = packet->followup;
@@ -1931,7 +1937,9 @@ static void handle(utterance_t *job, char *reply)
         return;
     }
     bool needs_wake = job->hands_free && !intent_hands_free_allows(parsed.type);
-    const char *local = needs_wake ? "请先说唤醒词，再告诉我要做什么。" : motion_feedback_reply(parsed.feedback);
+    const char *local = motion_feedback_reply(parsed.feedback);
+    if (needs_wake) local = robot_config.wake_mode == VOICE_WAKE_NAME ? "动作没听清，请朝我说一遍。" :
+                           "请先说唤醒词，再告诉我要做什么。";
     if (!needs_wake && parsed.needs_acoustic_forward && !job->acoustic_forward) {
         parsed = (intent_t){.type = INTENT_CHAT};
         local = robot_config.wake_mode == VOICE_WAKE_EVERY_TURN ? "没听清，请唤醒我后说往前走。" : "没听清，请再说一次往前走。";

@@ -81,6 +81,19 @@ static const struct {
     {VOICE_CMD_NON_MOTION, "bu yao you zhuan", RIGHT},
     {VOICE_CMD_NON_MOTION, "bu yao guo lai", STOP},
     {VOICE_CMD_NON_MOTION, "bie wang wo zhe bian zou", STOP},
+    {VOICE_CMD_NAME, "xiao zhi", STOP},
+    {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai", STOP},
+    {VOICE_CMD_NAMED_APPROACH, "xiao zhi guo lai", STOP},
+    {VOICE_CMD_NAMED_APPROACH, "xiao zhi wang wo zhe bian zou", STOP},
+    {VOICE_CMD_CALL_APPROACH, "ni guo lai", STOP},
+    {VOICE_CMD_CALL_APPROACH, "guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi bie guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bie guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi bu yao guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bu yao guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "bie guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "ni bie guo lai", STOP},
+    {VOICE_CMD_NAME_NON_MOTION, "ni bu yao guo lai", STOP},
 };
 
 static const esp_mn_iface_t *model;
@@ -104,7 +117,7 @@ static int frame_samples;
 static unsigned submitted, submitted_voiced_ms;
 static void command_worker(void *unused);
 
-bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames)
+bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames, bool name_mode)
 {
     if (samples <= 0 || samples > MAX_FRAME || !history_frames) return false;
     char *name = models ? esp_srmodel_filter(models, ESP_MN_PREFIX, "mn7_cn") : NULL;
@@ -118,6 +131,7 @@ bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_f
         goto fail;
     }
     for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
+        if (phrases[i].command >= VOICE_CMD_NAME && !name_mode) continue;
         if (esp_mn_commands_add(phrases[i].command, phrases[i].pinyin) != ESP_OK) goto fail_commands;
     }
     if (esp_mn_commands_update()) goto fail_commands;
@@ -195,10 +209,19 @@ static void decode_frame(const command_frame_t *packet)
         if (!match || !match->num) continue;
         int id = match->command_id[0];
         float confidence = match->prob[0];
-        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_MAX_VOLUME) {
+        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_NAME_NON_MOTION) {
             decoding.graph_command = (voice_command_t)id;
             decoding.graph_score = confidence > 0.0f && confidence <= 1.0f ? (int)(confidence * 100.0f + 0.5f) : 0;
         }
+        bool ambiguous = false;
+        if (id == VOICE_CMD_NAMED_APPROACH || id == VOICE_CMD_CALL_APPROACH) {
+            for (int i = 1; i < match->num && (size_t)i < sizeof(match->command_id) / sizeof(*match->command_id); ++i) {
+                int alternative = match->command_id[i];
+                if ((alternative == VOICE_CMD_NAME_NON_MOTION || alternative == VOICE_CMD_NON_MOTION) &&
+                    match->prob[i] >= confidence - 0.12f) ambiguous = true;
+            }
+        }
+        if (ambiguous) continue;
         // MultiNet 7 reports the graph phrase immediately. Its unconstrained
         // string can be empty on a command hit.
         for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
@@ -214,11 +237,22 @@ static void decode_frame(const command_frame_t *packet)
                 }
                 decoding.command = phrases[i].command;
                 decoding.voiced_at_match_ms = packet->voiced_ms;
+                if (decoding.command == VOICE_CMD_NAME) {
+                    // Keep decoding the rest of the utterance if the short name hits before the whole phrase.
+                    if (!decoding.name_score && decoding.score >= 65 &&
+                        packet->voiced_ms >= 96 && packet->voiced_ms <= 650) {
+                        decoding.name_score = decoding.score;
+                        decoding.voiced_at_name_ms = packet->voiced_ms;
+                    }
+                    decoding.command = VOICE_CMD_NONE;
+                    decoding.done = false;
+                    model->clean(data);
+                }
                 break;
             }
         }
         ESP_LOGD("voice_cmd", "Result command=%d confidence=%.2f matched=%d",
-                 match->command_id[0], match->prob[0], decoding.command != VOICE_CMD_NONE);
+                 id, confidence, decoding.command != VOICE_CMD_NONE);
     }
 }
 
@@ -305,6 +339,7 @@ voice_match_t voice_commands_snapshot(void)
     if (match.command != VOICE_CMD_NONE) {
         match.voiced_after_match_ms = submitted_voiced_ms - match.voiced_at_match_ms;
     }
+    if (match.name_score) match.voiced_after_name_ms = submitted_voiced_ms - match.voiced_at_name_ms;
     return match;
 }
 
@@ -320,4 +355,26 @@ bool voice_commands_settled(voice_match_t match, unsigned *checkpoint)
 {
     if (!*checkpoint) *checkpoint = match.submitted;
     return match.done || match.processed >= *checkpoint;
+}
+
+voice_address_t voice_address_result(voice_match_t match, int body_ms, bool followup, bool consistent, direction_t bearing)
+{
+    bool whole = match.command == VOICE_CMD_NAMED_APPROACH;
+    if (!consistent || (!whole && !match.name_score && !followup)) return NAME_IGNORE;
+    bool approach = whole || match.command == VOICE_CMD_CALL_APPROACH || match.command == VOICE_CMD_APPROACH;
+    if (approach) {
+        // Confirm the complete phrase at its endpoint. A clipped prefix, a late hit in a longer
+        // utterance or voiced words after a match must not drive the rover.
+        int lead = !whole && match.name_score ? 650 : 0;
+        int maximum = 300 + 220 * match.syllables + lead;
+        bool complete_suffix = match.command != VOICE_CMD_CALL_APPROACH || match.syllables >= 3 ||
+                               (followup && match.raw_match);
+        bool exact = complete_suffix && match.score >= 65 && match.syllables >= 2 && match.syllables <= 9 &&
+                     body_ms > 0 && body_ms <= maximum && match.voiced_after_match_ms <= 80;
+        if (exact) return bearing == DIR_UNKNOWN ? NAME_LOCATE : NAME_APPROACH;
+        if (whole && !match.name_score && !followup) return NAME_IGNORE;
+    }
+    if (match.name_score && match.command == VOICE_CMD_NONE && match.voiced_after_name_ms <= 80)
+        return NAME_ACK;
+    return NAME_CHAT;
 }

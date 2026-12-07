@@ -291,8 +291,10 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
         <label class="check"><input type="checkbox" name="barge">播报时可直接开口打断</label>
         <label class="check"><input type="checkbox" name="require_wake">每句话都要唤醒（多人环境）</label>
         <label class="check"><input type="checkbox" name="hands_free" aria-describedby="hands_free_hint">近距离免唤醒</label>
+        <label class="check"><input type="checkbox" name="name_mode" aria-describedby="name_mode_hint">叫名字模式</label>
       </div>
       <p class="small" id="hands_free_hint">小车停稳时，靠近车头直接问话。要让小车移动，请先说唤醒词。</p>
+      <p class="small" id="name_mode_hint">说「小智，你过来」可离线执行。只叫「小智」也能接话，随后朝小车说话即可继续。</p>
       <details>
         <summary>测距、电机和声音</summary>
         <div class="fields">
@@ -722,11 +724,13 @@ function renderVoiceDetails(s, cloud) {
   show('token_usage', cloud.prompt_tokens >= 0 && cloud.completion_tokens >= 0 ?
     '输入 ' + cloud.prompt_tokens + ' · 输出 ' + cloud.completion_tokens +
     (cloud.cached_tokens >= 0 ? ' · 缓存命中 ' + cloud.cached_tokens : '') : '—');
-  show('wake', (s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
+  show('wake', (s.name_mode ? (s.local_commands_ready ? s.wake_word : '叫名识别未就绪') :
+    s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
     (s.wake_ready ? ' · WakeNet 命中 ' + (s.unseparated_wakes || 0) + ' 次 · 提示音入队 ' + (s.wake_cue || 0) + ' 次' : '') +
-    (s.wake_ack_ms ? ' · 上次唤醒命中到应答确认 ' + s.wake_ack_ms + ' ms' : '') +
+    (s.wake_ack_ms ? (s.name_mode ? ' · 上次说完到应答 ' : ' · 上次唤醒命中到应答确认 ') + s.wake_ack_ms + ' ms' : '') +
     (s.wake_cue_submit_ms ? ' · 应答音入队到提交播放 ' + s.wake_cue_submit_ms + ' ms' : '') +
-    (s.hands_free ? ' · 近距离免唤醒 ' + (s.hands_free_captures || 0) + ' 次' : s.require_wake ? ' · 每句话都要唤醒' : '') +
+    (s.name_mode ? ' · 叫名字 ' + (s.name_captures || 0) + ' 次' :
+      s.hands_free ? ' · 近距离免唤醒 ' + (s.hands_free_captures || 0) + ' 次' : s.require_wake ? ' · 每句话都要唤醒' : '') +
     (s.local_commands_ready ? ' · 本地指令就绪' : '') +
     (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
       s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : '') +
@@ -738,7 +742,7 @@ function renderVoiceDetails(s, cloud) {
     i2s_error:'I²S 读写错误',timeout:'等待音频超时',network_lost:'Wi-Fi 断开',
     cloud_error:'音频流异常'})[s.playback_result] || '—');
   const capture = ({capture_sent:'有效录音',capture_wake:'只听到唤醒词',capture_quiet:'有效话音太短或太轻',
-    audio_init_failed:'音频初始化失败',capture_io_error:'麦克风读取失败，本次录音已丢弃',capture_overrun:'麦克风丢帧，本次录音已丢弃',capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令'})[s.capture_result];
+    audio_init_failed:'音频初始化失败',capture_io_error:'麦克风读取失败，本次录音已丢弃',capture_overrun:'麦克风丢帧，本次录音已丢弃',capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令',capture_name_ignored:'未确认叫名或说话方向'})[s.capture_result];
   show('capture', capture ? capture + ' · ' + s.capture_ms + ' ms · 有声 ' + s.voiced_ms + ' ms · 峰值 RMS ' +
     s.capture_peak_rms + ' · 底噪 ' + s.noise_rms + ' · 收音门限 ' + s.voice_gate_rms : '—');
 }
@@ -910,8 +914,8 @@ async function unlock() {
     byId('live_volume').value = cfg.volume;
     lastVolume = cfg.volume;
     show('volume_display', cfg.volume + '%');
-    for (const k of ['history','barge','require_wake','hands_free','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
-    field('barge').disabled = field('require_wake').checked;
+    for (const k of ['history','barge','require_wake','hands_free','name_mode','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
+    refreshVoiceMode();
     field('wake_choice').replaceChildren(...cfg.wake_options.map((phrase,i) => new Option(phrase,i)));
     field('wake_choice').value = cfg.wake_choice;
     cfg.polarity.forEach((p,i) => field('polarity'+i).value = p);
@@ -1291,14 +1295,19 @@ for (const id of ['clear_memory','clear_all']) byId(id).addEventListener('click'
     memory();
   }
 });
-field('require_wake').addEventListener('change', () => {
-  if (field('require_wake').checked) field('hands_free').checked = false;
-  field('barge').disabled = field('require_wake').checked;
-});
-field('hands_free').addEventListener('change', () => {
-  if (field('hands_free').checked) field('require_wake').checked = false;
-  field('barge').disabled = field('require_wake').checked;
-});
+function refreshVoiceMode() {
+  field('barge').disabled = field('require_wake').checked || field('name_mode').checked;
+}
+for (const mode of ['require_wake','hands_free','name_mode']) {
+  field(mode).addEventListener('change', () => {
+    if (field(mode).checked) {
+      for (const other of ['require_wake','hands_free','name_mode']) {
+        if (other !== mode) field(other).checked = false;
+      }
+    }
+    refreshVoiceMode();
+  });
+}
 form.addEventListener('submit', async e => {
   e.preventDefault();
   const wifi_networks = wifiPayload();
@@ -1307,7 +1316,7 @@ form.addEventListener('submit', async e => {
     wake_choice:Number(field('wake_choice').value),
     profile:field('profile').value,
     history:field('history').checked, barge:field('barge').checked,
-    require_wake:field('require_wake').checked, hands_free:field('hands_free').checked,
+    require_wake:field('require_wake').checked, hands_free:field('hands_free').checked, name_mode:field('name_mode').checked,
     swap_rear:field('swap_rear').checked, quiet_pwm:field('quiet_pwm').checked,
     polarity:[0,1,2,3].map(i => Number(field('polarity'+i).value))};
   for (const k of numeric) payload[k] = Number(field(k).value);

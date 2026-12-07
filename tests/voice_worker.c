@@ -7,7 +7,7 @@
 typedef int model_iface_data_t;
 typedef int esp_mn_state_t;
 enum { ESP_OK, ESP_MN_STATE_DETECTING, ESP_MN_STATE_DETECTED };
-typedef struct { int num, command_id[1]; float prob[1]; char string[32], raw_string[32]; } esp_mn_results_t;
+typedef struct { int num, command_id[3]; float prob[3]; char string[64], raw_string[64]; } esp_mn_results_t;
 typedef struct {
     model_iface_data_t *(*create)(const char *, int);
     int (*get_samp_chunksize)(model_iface_data_t *), (*get_samp_rate)(model_iface_data_t *);
@@ -27,7 +27,7 @@ typedef int portMUX_TYPE;
 #define taskEXIT_CRITICAL(m) assert((*(m))-- == 1)
 typedef struct { size_t size; unsigned capacity, read, count; unsigned char *slots; } *QueueHandle_t;
 typedef void *TaskHandle_t;
-static unsigned cleans, decoded[128], detections, owner;
+static unsigned cleans, decoded[512], detections, owner;
 static bool cancel_during_detect, fail_task;
 static int fake_model;
 static esp_mn_results_t recognized;
@@ -81,11 +81,26 @@ static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
         cancel_during_detect = false;
         voice_commands_reset(); // simulate capture preempting one in-flight inference
     }
-    if (pcm[0] != 30 && pcm[0] != 40) return ESP_MN_STATE_DETECTING;
-    bool stop = pcm[0] == 30;
-    recognized = (esp_mn_results_t){.num = 1, .command_id = {stop ? VOICE_CMD_STOP : VOICE_CMD_FORWARD},
-                                    .prob = {0.9f}};
-    strcpy(recognized.string, stop ? "ting che" : "qian jin");
+    static const struct { voice_command_t command; const char *phrase; } script[] = {
+        {VOICE_CMD_STOP, "ting che"}, {VOICE_CMD_FORWARD, "qian jin"},
+        {VOICE_CMD_NAME, "xiao zhi"}, {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"},
+        {VOICE_CMD_CALL_APPROACH, "ni guo lai"}, {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bie guo lai"},
+        {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"}, {VOICE_CMD_CALL_APPROACH, "guo lai"},
+        {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"}, {VOICE_CMD_NAME_NON_MOTION, "ni bie guo lai"},
+    };
+    int index = pcm[0] - 30;
+    if (index < 0 || index >= (int)(sizeof(script) / sizeof(*script))) {
+        if (pcm[0] != 40) return ESP_MN_STATE_DETECTING;
+        index = 1;
+    }
+    recognized = (esp_mn_results_t){.num = 1, .command_id = {script[index].command}, .prob = {0.9f}};
+    strcpy(recognized.string, script[index].phrase);
+    if (pcm[0] == 36) strcpy(recognized.raw_string, "xiao zhi ni bu yao guo lai");
+    if (pcm[0] == 38) {
+        recognized.num = 2;
+        recognized.command_id[1] = VOICE_CMD_NAME_NON_MOTION;
+        recognized.prob[1] = 0.84f;
+    }
     return ESP_MN_STATE_DETECTED;
 }
 static esp_mn_results_t *get_results(model_iface_data_t *m) { assert(m && owner); return &recognized; }
@@ -118,13 +133,76 @@ static void work_one(void)
     owner = 0;
 }
 
+static void spoken(unsigned value, unsigned frames_count)
+{
+    for (unsigned i = 1; i < frames_count; ++i) { push(1, true); work_one(); }
+    push(value, true);
+    work_one();
+}
+
+static void name_dialog(void)
+{
+    voice_commands_reset();
+    spoken(1, 20);
+    assert(voice_address_result(voice_commands_snapshot(), 330, false, true, DIR_CENTER) == NAME_IGNORE);
+    spoken(34, 10);
+    assert(voice_address_result(voice_commands_snapshot(), 490, false, true, DIR_CENTER) == NAME_IGNORE);
+
+    voice_commands_reset();
+    spoken(32, 45); // occur too late to serve as the address at the start of the sentence
+    spoken(34, 16);
+    assert(voice_address_result(voice_commands_snapshot(), 980, false, true, DIR_CENTER) == NAME_IGNORE);
+
+    voice_commands_reset();
+    spoken(32, 16);
+    voice_match_t name = voice_commands_snapshot();
+    assert(name.name_score == 90 && !name.done);
+    assert(voice_address_result(name, 260, false, true, DIR_CENTER) == NAME_ACK);
+    spoken(34, 22);
+    voice_match_t split = voice_commands_snapshot();
+    assert(split.command == VOICE_CMD_CALL_APPROACH && split.name_score == 90);
+    assert(voice_address_result(split, 610, false, true, DIR_CENTER) == NAME_APPROACH);
+    assert(voice_address_result(split, 610, false, false, DIR_CENTER) == NAME_IGNORE);
+
+    voice_commands_reset();
+    spoken(33, 36);
+    voice_match_t whole = voice_commands_snapshot();
+    assert(whole.command == VOICE_CMD_NAMED_APPROACH && !whole.name_score);
+    assert(voice_address_result(whole, 580, false, true, DIR_CENTER) == NAME_APPROACH);
+    assert(voice_address_result(whole, 580, false, true, DIR_UNKNOWN) == NAME_LOCATE);
+    for (int i = 0; i < 6; ++i) push(1, true);
+    assert(voice_address_result(voice_commands_snapshot(), 680, false, true, DIR_CENTER) == NAME_IGNORE);
+
+    const unsigned negatives[] = {35, 36, 38};
+    for (unsigned i = 0; i < sizeof(negatives) / sizeof(*negatives); ++i) {
+        voice_commands_reset();
+        spoken(negatives[i], 40);
+        assert(voice_address_result(voice_commands_snapshot(), 650, false, true, DIR_CENTER) == NAME_IGNORE);
+    }
+    voice_commands_reset();
+    spoken(32, 17);
+    spoken(39, 18);
+    assert(voice_address_result(voice_commands_snapshot(), 570, false, true, DIR_CENTER) == NAME_CHAT);
+
+    voice_commands_reset();
+    spoken(32, 17);
+    spoken(37, 18); // the decoder only caught the tail of a possible refusal
+    assert(voice_address_result(voice_commands_snapshot(), 570, false, true, DIR_CENTER) == NAME_CHAT);
+
+    voice_commands_reset();
+    spoken(34, 20);
+    assert(voice_address_result(voice_commands_snapshot(), 330, true, true, DIR_CENTER) == NAME_APPROACH);
+    assert(voice_address_result(voice_commands_snapshot(), 330, true, false, DIR_CENTER) == NAME_IGNORE);
+    puts("PASS named local approach, split name and command, directed follow-up, background speech and negative commands");
+}
+
 int main(void)
 {
     fail_task = true;
-    assert(!voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
+    assert(!voice_commands_init((srmodel_list_t *)&fake_model, 256, 60, false));
     assert(!worker && !frames && !data);
     fail_task = false;
-    assert(voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
+    assert(voice_commands_init((srmodel_list_t *)&fake_model, 256, 60, true));
     voice_commands_reset();
     // A stalled worker never runs inference on the capture stack. History and
     // live PCM share one ordered timeline even after the sender reuses its PCM.
@@ -180,6 +258,7 @@ int main(void)
     push(3, false);
     work_one(); work_one();
     assert(voice_commands_settled(voice_commands_snapshot(), &end) && frames->count == 1);
+    name_dialog();
     voice_commands_deinit();
     assert(!frames && !worker && !data);
     puts("PASS ordered history/live frames, final-frame stop, in-flight cancellation and overflow recovery");

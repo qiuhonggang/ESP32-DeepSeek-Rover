@@ -32,7 +32,7 @@ typedef enum {
     PLAYBACK_I2S_ERROR, PLAYBACK_TIMEOUT, PLAYBACK_NETWORK_LOST, PLAYBACK_CLOUD_ERROR, PLAYBACK_VOICE,
 } playback_result_t;
 
-enum { VOICE_WAKE_FOLLOWUP, VOICE_WAKE_EVERY_TURN, VOICE_WAKE_NEARBY };
+enum { VOICE_WAKE_FOLLOWUP, VOICE_WAKE_EVERY_TURN, VOICE_WAKE_NEARBY, VOICE_WAKE_NAME };
 
 typedef struct {
     char legacy_ssid[33], legacy_password[65];  // Keep the layout of NVS v1–v3.
@@ -68,7 +68,7 @@ typedef struct {
     uint32_t capture_stack_free, array_stack_free;
     uint32_t playback_underruns, barge_checks, wake_cue, focus_rejected;
     uint32_t array_frames, array_eligible_frames, quiet_tail_frames, unseparated_wakes, separated_wakes;
-    uint32_t capture_id, hands_free_captures;
+    uint32_t capture_id, hands_free_captures, name_captures;
     int followup_ms, wake_ack_ms, wake_cue_submit_ms, play_buffer_ms;
     int capture_ms, voiced_ms, capture_peak_rms, noise_rms, voice_gate_rms;
     const char *capture_result;
@@ -91,7 +91,7 @@ typedef struct {
     uint16_t tail_ms, wake_at_ms;
     direction_t direction;
     bool asr_only, compare_asr, wake_detected, keep_unseparated, stop_only, acoustic_forward;
-    bool followup, hands_free;
+    bool followup, hands_free, named_capture, name_confirmed;
     // UP_AUDIO is consumed synchronously by the recording owner.
     const int16_t *pcm, *unseparated_pcm;
 } uplink_t;
