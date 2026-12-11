@@ -104,6 +104,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.7.0
+  espressif/mdns:
+    component_hash: 2fa43caa78cc170842255bc7bf71f306bc815cae12e9496bfb12372423019ac7
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.15.1
   idf:
     source:
       type: idf
@@ -112,7 +122,8 @@ direct_dependencies:
 - espressif/cjson
 - espressif/esp-sr
 - espressif/esp_websocket_client
+- espressif/mdns
 - idf
-manifest_hash: 84ee0649ac0bbee776034b8525845f5564b4f7753737afd2c9001a1aa09d7ee5
+manifest_hash: e07c6bdc3401cdca6d200e420d1c36630c081ce29e61761f7dc5ad9d34b484b5
 target: esp32s3
 version: 3.0.0

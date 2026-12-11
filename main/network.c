@@ -27,6 +27,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wifi_ap_get_sta_list.h"
+#include "mdns.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/idf_additions.h"
@@ -52,6 +53,7 @@ robot_config_t robot_config = {
 };
 static esp_netif_t *station, *provisioning_ap;
 static bool config_writable, api_key_invalid;
+static bool console_mdns_ready;
 // The HTTP server executes one request at a time. Allocation failures in
 // concurrent audio, Bluetooth and networking tasks belong to those tasks.
 static _Thread_local bool request_oom;
@@ -185,6 +187,19 @@ static bool set_provisioning(bool enabled)
     return esp_wifi_set_mode(enabled ? WIFI_MODE_APSTA : WIFI_MODE_STA) == ESP_OK;
 }
 
+static bool start_console_mdns(uint16_t port)
+{
+    esp_err_t err = mdns_init();
+    if (err == ESP_OK) {
+        err = mdns_hostname_set(ROVER_CONSOLE_HOSTNAME);
+        if (err == ESP_OK) err = mdns_service_add("DeepSeek Rover", "_http", "_tcp", port, NULL, 0);
+        if (err == ESP_OK) return true;
+        mdns_free();
+    }
+    ESP_LOGW(TAG, "Local console name unavailable: %s", esp_err_to_name(err));
+    return false;
+}
+
 static bool reset_station(bool provisioning)
 {
     wifi_mode_t mode;
@@ -308,7 +323,16 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t event, void *da
 {
     (void)arg;
     if (base == WIFI_EVENT && event == WIFI_EVENT_AP_START) ESP_LOGI(TAG, "Provisioning AP active: %s", ap_ssid);
-    if (base == WIFI_EVENT && event == WIFI_EVENT_STA_CONNECTED) sta_link = true;
+    if (base == WIFI_EVENT && event == WIFI_EVENT_STA_CONNECTED) {
+        sta_link = true;
+#if CONFIG_LWIP_IPV6
+        if (console_mdns_ready) {
+            // The mDNS component announces IPv6 once duplicate-address detection completes.
+            esp_err_t err = esp_netif_create_ip6_linklocal(station);
+            if (err != ESP_OK) ESP_LOGW(TAG, "Could not create local IPv6 address: %s", esp_err_to_name(err));
+        }
+#endif
+    }
     if (base == WIFI_EVENT && (event == WIFI_EVENT_STA_DISCONNECTED || event == WIFI_EVENT_STA_STOP)) {
         sta_link = false;
         if (atomic_exchange(&wifi_up, false)) control_wifi_lost();
@@ -327,6 +351,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t event, void *da
         xEventGroupSetBits(wifi_events, STA_GOT_IP);
         const ip_event_got_ip_t *ip = data;
         ESP_LOGI(TAG, "Rover console at http://" IPSTR, IP2STR(&ip->ip_info.ip));
+        if (console_mdns_ready) ESP_LOGI(TAG, "Rover console name " ROVER_CONSOLE_URL);
     }
 }
 
@@ -602,14 +627,16 @@ static void add_network_status(cJSON *json, bool with_ssid)
     char address[20];
     snprintf(address, sizeof(address), IPSTR, IP2STR(&ip.ip));
     cJSON_AddStringToObject(json, "ip", address);
-    cJSON_AddBoolToObject(json, "wifi", network_wifi_up());
+    bool online = network_wifi_up();
+    cJSON_AddBoolToObject(json, "wifi", online);
     if (!with_ssid) return;
     wifi_ap_record_t access_point;
     char ssid[WIFI_SSID_BYTES + 1] = {0};
-    if (network_wifi_up() && esp_wifi_sta_get_ap_info(&access_point) == ESP_OK) {
+    if (online && esp_wifi_sta_get_ap_info(&access_point) == ESP_OK) {
         memcpy(ssid, access_point.ssid, WIFI_SSID_BYTES);
     }
     cJSON_AddStringToObject(json, "wifi_ssid", ssid);
+    if (online && console_mdns_ready) cJSON_AddStringToObject(json, "console_url", ROVER_CONSOLE_URL);
 }
 
 static void add_chassis_status(cJSON *json, status_view_t view, bool legacy)
@@ -1273,10 +1300,6 @@ void network_start(void)
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
     if (robot_config.wifi_profiles.count) ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_LOGI(TAG, "Setup AP %s (hold BOOT) / http://192.168.4.1 / AP password: %s",
-             ap_ssid, robot_config.ap_password);
 
     httpd_handle_t server;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
@@ -1303,6 +1326,12 @@ void network_start(void)
     for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); ++i) {
         ESP_ERROR_CHECK(httpd_register_uri_handler(server, &routes[i]));
     }
+    // Register discovery before Wi-Fi starts posting address changes.
+    console_mdns_ready = start_console_mdns(config.server_port);
+    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_LOGI(TAG, "Setup AP %s (hold BOOT) / http://192.168.4.1 / AP password: %s",
+             ap_ssid, robot_config.ap_password);
     BaseType_t watcher = xTaskCreate(connection_task, "wifi-watch", 3072, NULL, 3, NULL);
     ESP_ERROR_CHECK(watcher == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 }

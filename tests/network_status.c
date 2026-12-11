@@ -8,6 +8,7 @@
 #pragma GCC diagnostic pop
 #include "harness.h"
 #include "gamepad.h"
+#include "network_config.h"
 #include <limits.h>
 #include <stdatomic.h>
 
@@ -42,7 +43,7 @@ static void set_control_time(httpd_req_t *req, char stamp[24]) { (void)stamp; re
 static esp_err_t send_json(httpd_req_t *req, cJSON *body) { req->body = body; return ESP_OK; }
 static bool clock_ready(void) { return true; }
 static atomic_bool clock_timed_out;
-static bool api_key_invalid;
+static bool api_key_invalid, console_mdns_ready = true;
 gamepad_timing_t gamepad_timing(void) { return (gamepad_timing_t){0}; }
 enum { MALLOC_CAP_INTERNAL = 4 };
 #define heap_caps_get_free_size(caps) ((void)(caps), 65536)
@@ -198,13 +199,27 @@ int main(int argc, char **argv)
             assert(cloud && !nav && has(cloud,"reply") && has(s,"left_rms"));
             assert(has(cloud,"first_play_ms") == detail && has(s,"command_queue_overruns") == detail);
         }
-        if (!strcmp(view,"settings")) assert(has(s,"wifi_ssid") && has(s,"volume") && !nav && !cloud);
+        if (!strcmp(view,"settings")) {
+            assert(has(s,"wifi_ssid") && has(s,"volume") && !nav && !cloud);
+            assert(!strcmp(cJSON_GetStringValue(item(s, "console_url")), "http://xiaozhi.local"));
+        } else {
+            assert(!has(s, "console_url"));
+        }
         if (!strcmp(view,"resources")) assert(has(s,"resources") && has(cloud,"memory_failures") && !has(cloud,"reply"));
         wire_size(view, s);
         cJSON_Delete(s);
     }
     cJSON_Delete(live);
     cJSON_Delete(full);
+    console_mdns_ready = false;
+    cJSON *settings = snapshot("view=settings", 0, 0, 1);
+    assert(!has(settings, "console_url") && has(settings, "ip"));
+    cJSON_Delete(settings);
+    console_mdns_ready = true;
+    wifi = false;
+    settings = snapshot("view=settings", 0, 0, 0);
+    assert(!has(settings, "console_url"));
+    cJSON_Delete(settings);
     assert(!status_live);
     puts("PASS legacy status, scoped fields, PSRAM growth and cleanup, command epoch and map caching");
 }

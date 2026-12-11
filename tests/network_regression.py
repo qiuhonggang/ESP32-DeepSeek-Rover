@@ -36,6 +36,10 @@ with tempfile.TemporaryDirectory(prefix="rover-network-") as tmp:
     browser_clock = re.search(r"^static bool set_browser_clock\(.*?^\}", network, re.M | re.S)
     assert clock and browser_clock
     (root / "time_sync.inc").write_text(clock.group() + "\n" + browser_clock.group())
+    discovery = [re.search(r"^static [^\n]+?\b" + name + r"\([^\n]*\)\n\{.*?^\}", network, re.M | re.S)
+                 for name in ("start_console_mdns", "wifi_event")]
+    assert all(discovery)
+    (root / "network_discovery.inc").write_text("\n".join(match.group() for match in discovery))
     resource = re.search(r"^static void add_resource_status\(.*?^}", network, re.M | re.S)
     assert resource
     (root / "resources_status.inc").write_text(resource.group())
@@ -52,6 +56,7 @@ with tempfile.TemporaryDirectory(prefix="rover-network-") as tmp:
         ("ntp-1", ["-DCONFIG_LWIP_SNTP_MAX_SERVERS=1", "tests/network_time_sync.c", cjson / "cJSON.c"]),
         ("ntp-2", ["-DCONFIG_LWIP_SNTP_MAX_SERVERS=2", "tests/network_time_sync.c", cjson / "cJSON.c"]),
         ("settings", ["tests/network_config.c", "main/network_config.c", "main/wifi_order.c"]),
+        ("discovery", ["tests/network_discovery.c"]),
         ("status", ["tests/network_status.c", "main/rover_control.c", "main/gamepad_input.c",
                     "main/nav.c", "main/grid.c", "main/drive.c", cjson / "cJSON.c"]),
         ("http", ["tests/network_http.c", "main/wake_words.c", "main/network_config.c", "main/wifi_order.c", cjson / "cJSON.c"]),

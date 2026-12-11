@@ -100,6 +100,13 @@ async def main():
         await expect(page.locator("#heap_internal")).to_contain_text("64.0 KiB")
         await page.locator("#tab-settings").click()
         await expect(page.locator("#wifi_current")).to_contain_text("test")
+        await expect(page.locator("#wifi_current")).to_contain_text("192.168.1.9")
+        await expect(page.locator("#wifi_console_url")).to_have_attribute("href", "http://xiaozhi.local")
+        url = fixtures["settings"].pop("console_url")
+        await page.evaluate("refresh()")
+        await expect(page.locator("#wifi_console")).to_be_hidden()
+        await expect(page.locator("#wifi_current")).to_contain_text("192.168.1.9")
+        fixtures["settings"]["console_url"] = url
         hands_free = page.get_by_role("checkbox", name="近距离免唤醒")
         every_turn = page.get_by_role("checkbox", name="每句话都要唤醒（多人环境）")
         name_mode = page.get_by_role("checkbox", name="叫名字模式")

@@ -254,6 +254,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
       <fieldset class="wifi-settings">
         <legend>2.4 GHz Wi-Fi</legend>
         <p id="wifi_current" class="small" role="status"></p>
+        <p id="wifi_console" class="small" hidden>固定网址 <a id="wifi_console_url"></a></p>
         <p class="small">从上往下尝试，第一项优先。调整后点「保存并重启」。</p>
         <ol id="wifi_networks" class="wifi-networks"></ol>
         <p id="wifi_empty" class="small" hidden>列表为空。启动后会直接打开配网热点。</p>
@@ -830,7 +831,13 @@ function render(s, scope) {
   show('debug_link', s.wifi ? '设备在线 · ' + s.ip : '设备在线 · 配网热点');
   byId('link_dot').setAttribute('data-online','');
   if (scope === 'settings') {
-    show('wifi_current', s.wifi_ssid ? '当前连接 ' + s.wifi_ssid : '当前未连接外部 Wi-Fi');
+    show('wifi_current', s.wifi ? ['当前连接', s.wifi_ssid, s.ip].filter(Boolean).join(' · ') : '当前未连接外部 Wi-Fi');
+    const url = s.wifi ? s.console_url : '';
+    const link = byId('wifi_console_url');
+    if (url) link.href = url;
+    else link.removeAttribute('href');
+    show('wifi_console_url', url);
+    byId('wifi_console').hidden = !url;
     syncVolume(s);
   } else if (scope === 'voice' || scope === 'voice_detail') {
     show('ip', s.wifi ? s.ip : '配置热点');

@@ -5,6 +5,8 @@
 
 #define ROVER_SETTINGS_PARTITION "rover_cfg"
 #define ROVER_DEFAULT_PASSWORD "123456"
+#define ROVER_CONSOLE_HOSTNAME "xiaozhi"
+#define ROVER_CONSOLE_URL "http://" ROVER_CONSOLE_HOSTNAME ".local"
 
 // False when saved calibrations could not be reliably read on this boot.
 bool network_config_trusted(void);
