@@ -49,7 +49,7 @@ robot_config_t robot_config = {
     .voice = "stella", .wake_choice = WAKE_ID_XIAOZHI, .stop_cm = 10, .speed = MOTOR_MAX_PWM, .nav_speed = 103,
     .step_ms = 690, .turn_left_ms = 520, .turn_right_ms = 520, .cell_cm = 25,
     .polarity = {1, 1, 1, 1}, .vad_rms = 295, .barge_rms = 530,
-    .mic_spacing_mm = 65, .volume = SPEAKER_DEFAULT_VOLUME, .ref_delay = 0, .history = true, .barge = true,
+    .mic_spacing_mm = DEFAULT_MIC_SPACING_MM, .volume = SPEAKER_DEFAULT_VOLUME, .ref_delay = 0, .history = true, .barge = true,
 };
 static esp_netif_t *station, *provisioning_ap;
 static bool config_writable, api_key_invalid;
@@ -94,7 +94,7 @@ void network_load_config(void)
 {
     config_lock = xSemaphoreCreateMutex();
     assert(config_lock);
-    bool migrated = false;
+    config_migration_t migrated = CONFIG_CURRENT;
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 2; ++attempt) {
         err = nvs_flash_init_partition(ROVER_SETTINGS_PARTITION);
@@ -120,7 +120,7 @@ void network_load_config(void)
     bootloader_random_disable();
     snprintf(random_ap_key, sizeof(random_ap_key), "%08" PRIx32 "%08" PRIx32 "%08" PRIx32,
              entropy[0], entropy[1], entropy[2]);
-    network_config_credentials(&robot_config, migrated, random_ap_key);
+    network_config_credentials(&robot_config, migrated == CONFIG_LEGACY_CREDENTIALS, random_ap_key);
     if (!config_writable) {
         // A previously customized password may be unreadable. Require the USB
         // recovery password and block all writes until a trusted snapshot loads.
@@ -670,9 +670,14 @@ static void add_chassis_status(cJSON *json, status_view_t view, bool legacy)
     cJSON_AddStringToObject(motor, "result", results[chassis.result]);
     cJSON_AddBoolToObject(motor, "braking", chassis.braking);
     cJSON_AddBoolToObject(motor, "output_fault", chassis.output_fault);
+    if (last_command || view == STATUS_REMOTE || view == STATUS_DIAG) {
+        if (chassis.stop_reason) cJSON_AddStringToObject(motor, "stop_reason", chassis.stop_reason);
+        if (motor && chassis.ticket) {
+            cJSON_AddItemToObjectCS(motor, "last_wheel_pwm", cJSON_CreateIntArray(chassis.last_wheel_pwm, 4));
+        }
+    }
     if (!last_command) return;
     cJSON_AddNumberToObject(motor, "elapsed_ms", chassis.elapsed_ms);
-    if (chassis.stop_reason) cJSON_AddStringToObject(motor, "stop_reason", chassis.stop_reason);
     cJSON_AddNumberToObject(motor, "ticket", chassis.ticket);
     cJSON_AddStringToObject(motor, "action", action_name(chassis.last_action));
     cJSON_AddNumberToObject(motor, "wheel", chassis.wheel);
@@ -1226,6 +1231,21 @@ static bool control(const cJSON *json)
                            get_int(json, "epoch", 0), remote_issued_ms(json));
 }
 
+static const char *remote_rejection(action_t action, bool keep)
+{
+    motion_status_t chassis = motion_status();
+    if (!chassis.armed) return "remote_locked";
+    if (action != BACK && chassis.drive_blocked) {
+        return chassis.sonar == SONAR_DISTANCE ? "remote_blocked" : "remote_echo";
+    }
+    if (keep && chassis.stop_reason) {
+        if (!strcmp(chassis.stop_reason, "obstacle")) return "remote_blocked";
+        if (!strcmp(chassis.stop_reason, "echo")) return "remote_echo";
+        if (!strcmp(chassis.stop_reason, "lease")) return "remote_expired";
+    }
+    return "remote_unavailable";
+}
+
 static esp_err_t post_control(httpd_req_t *req)
 {
     if (!authorize(req)) return ESP_OK;
@@ -1235,12 +1255,7 @@ static esp_err_t post_control(httpd_req_t *req)
     const char *cmd = get_text(json, "cmd");
     const char *reason = "Action refused";
     if (!accepted && cmd && (!strcmp(cmd, "remote_start") || !strcmp(cmd, "remote_update"))) {
-        motion_status_t chassis = motion_status();
-        action_t action = action_from_name(get_text(json, "action"));
-        reason = !chassis.armed ? "remote_locked" : "remote_unavailable";
-        if (chassis.armed && chassis.drive_blocked && action != BACK) {
-            reason = chassis.sonar == SONAR_DISTANCE ? "remote_blocked" : "remote_echo";
-        }
+        reason = remote_rejection(action_from_name(get_text(json, "action")), false);
     }
     cJSON_Delete(json);
     if (!accepted && request_oom) return out_of_memory(req);
@@ -1248,6 +1263,94 @@ static esp_err_t post_control(httpd_req_t *req)
     char stamp[24];
     set_control_time(req, stamp);
     return httpd_resp_sendstr(req, "ok");
+}
+
+typedef struct {
+    int session, epoch;
+    action_t action;
+} remote_socket_t;
+
+static void free_remote_socket(void *context)
+{
+    remote_socket_t *link = context;
+    if (link->session) control_web_release(link->session, link->epoch);
+    free(link);
+}
+
+static esp_err_t remote_same_origin(httpd_req_t *req)
+{
+    char host[96], origin[112], expected[112];
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK ||
+        httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) != ESP_OK) return ESP_FAIL;
+    snprintf(expected, sizeof(expected), "http://%s", host);
+    if (!strcmp(origin, expected)) return ESP_OK;
+    snprintf(expected, sizeof(expected), "https://%s", host);
+    return !strcmp(origin, expected) ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t remote_socket_reply(httpd_req_t *req, int session, int sequence, const char *error)
+{
+    char payload[180];
+    int length = snprintf(payload, sizeof(payload),
+        "{\"session\":%d,\"seq\":%d,\"epoch\":%d,\"time\":%" PRId64 ",\"error\":\"%s\"}",
+        session, sequence, control_stop_epoch(), esp_timer_get_time() / 1000, error);
+    if (length < 0 || (size_t)length >= sizeof(payload)) return ESP_FAIL;
+    httpd_ws_frame_t frame = {.type = HTTPD_WS_TYPE_TEXT, .payload = (uint8_t *)payload, .len = length};
+    return httpd_ws_send_frame(req, &frame);
+}
+
+static esp_err_t remote_socket_command(httpd_req_t *req, const cJSON *json)
+{
+    if (!network_password_matches(get_text(json, "key"), robot_config.console_key)) {
+        return remote_socket_reply(req, 0, 0, "remote_auth");
+    }
+    const char *cmd = get_text(json, "cmd");
+    if (!cmd) return ESP_FAIL;
+    if (!strcmp(cmd, "remote_sync")) return remote_socket_reply(req, 0, 0, "");
+    int session = get_int(json, "session", 0), sequence = get_int(json, "seq", 0);
+    int epoch = get_int(json, "epoch", 0);
+    if (session <= 0 || sequence <= 0 || epoch <= 0) return ESP_FAIL;
+    remote_socket_t *link = req->sess_ctx;
+    bool start = !strcmp(cmd, "remote_start"), keep = !strcmp(cmd, "remote_keep");
+    bool update = !strcmp(cmd, "remote_update"), stop = !strcmp(cmd, "remote_stop");
+    if (!start && !keep && !update && !stop) return ESP_FAIL;
+
+    if (start && !link) {
+        link = calloc(1, sizeof(*link));
+        if (!link) return remote_socket_reply(req, session, sequence, "remote_unavailable");
+        req->sess_ctx = link;
+        req->free_ctx = free_remote_socket;
+    }
+    bool owned = link && link->session == session && link->epoch == epoch;
+    bool can_send = start ? !link->session : owned;
+    action_t action = start || update ? action_from_name(get_text(json, "action")) : link ? link->action : STOP;
+    bool accepted = can_send && control(json);
+    if (accepted && start) {
+        link->session = session;
+        link->epoch = epoch;
+    }
+    if (accepted && (start || update)) link->action = action;
+    if (accepted && stop) link->session = 0;
+    return remote_socket_reply(req, session, sequence, accepted ? "" : remote_rejection(action, keep));
+}
+
+static esp_err_t remote_socket_handler(httpd_req_t *req)
+{
+    if (req->method == HTTP_GET) return ESP_OK;
+    httpd_ws_frame_t frame = {0};
+    uint8_t payload[256];
+    esp_err_t err = httpd_ws_recv_frame(req, &frame, 0);
+    if (err != ESP_OK) return err;
+    if (frame.type != HTTPD_WS_TYPE_TEXT || !frame.final || frame.len < 2 || frame.len >= sizeof(payload)) return ESP_FAIL;
+    frame.payload = payload;
+    err = httpd_ws_recv_frame(req, &frame, frame.len);
+    if (err != ESP_OK) return err;
+    if (memchr(payload, 0, frame.len) || !json_structure_allowed((const char *)payload, frame.len)) return ESP_FAIL;
+    payload[frame.len] = 0;
+    cJSON *json = cJSON_ParseWithOpts((const char *)payload, NULL, true);
+    err = cJSON_IsObject(json) ? remote_socket_command(req, json) : ESP_FAIL;
+    cJSON_Delete(json);
+    return err;
 }
 
 static esp_err_t get_memory(httpd_req_t *req)
@@ -1307,7 +1410,7 @@ void network_start(void)
     config.open_fn = console_socket_open;
     config.stack_size = 5888;
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 9;
+    config.max_uri_handlers = 10;
     config.recv_wait_timeout = 3;
     config.send_wait_timeout = 3;
     ESP_ERROR_CHECK(heap_caps_register_failed_alloc_callback(on_allocation_failure));
@@ -1319,6 +1422,8 @@ void network_start(void)
         {.uri = "/api/config", .method = HTTP_GET, .handler = get_config},
         {.uri = "/api/config", .method = HTTP_POST, .handler = post_config},
         {.uri = "/api/control", .method = HTTP_POST, .handler = post_control},
+        {.uri = "/api/remote", .method = HTTP_GET, .handler = remote_socket_handler, .is_websocket = true,
+         .ws_pre_handshake_cb = remote_same_origin},
         {.uri = "/api/memory", .method = HTTP_GET, .handler = get_memory},
         {.uri = "/api/password", .method = HTTP_GET, .handler = get_password_status},
         {.uri = "/api/password", .method = HTTP_POST, .handler = post_password},

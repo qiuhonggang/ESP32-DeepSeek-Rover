@@ -90,7 +90,8 @@ int main(void) {
     assert(!audio_push_local_play(turn_id, &sample, sizeof(sample), &tts_cancelled) && !play.length);
 
     // Three times real-time delivery, very slow delivery, and a fast local synth.
-    assert(simulate_start(STREAM_PLAY_START_SAMPLES, 1536) == 288);
+    assert(simulate_start(STREAM_PLAY_START_SAMPLES, 1536) == 160);
+    assert(simulate_start(STREAM_PLAY_START_SAMPLES, 768) == 576);
     assert(simulate_start(PLAY_START_SAMPLES, 1536) == 160);
     assert(simulate_start(STREAM_PLAY_START_SAMPLES, 256) == 2976);
     assert(simulate_start(LOCAL_PLAY_START_SAMPLES, 1024) == 128);

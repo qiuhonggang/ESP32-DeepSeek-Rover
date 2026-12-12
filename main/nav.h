@@ -28,7 +28,7 @@ bool nav_mark_for_turn(const char *name, uint32_t turn);
 bool nav_save(void);
 bool nav_calibrate(action_t action);
 uint32_t nav_manual(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
-uint32_t nav_voice_motion(action_t action, int speed, int duration_ms, uint32_t turn);
+uint32_t nav_voice_drive(action_t action, int speed, voice_move_t move, uint32_t turn);
 cJSON *nav_drive_json(void);
 cJSON *nav_json(const char *known_map);
 void nav_prompt_context(char *buffer, size_t length);

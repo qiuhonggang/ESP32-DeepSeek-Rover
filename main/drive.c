@@ -1,6 +1,14 @@
 #include "drive.h"
 #include <stdlib.h>
 
+drive_target_t drive_steer(int speed, int steering)
+{
+    // Positive bearings are on the vehicle's left. Keep both sides driving forward.
+    int inner = speed * (100 - abs(steering)) / 100;
+    if (inner < 65) inner = speed < 65 ? speed : 65;
+    return (drive_target_t){steering > 0 ? inner : speed, steering < 0 ? inner : speed};
+}
+
 drive_target_t drive_limit(drive_target_t target, int max_pwm, int reverse_max_pwm)
 {
     // Opposing wheels steer in place or on an arc. A small stick offset

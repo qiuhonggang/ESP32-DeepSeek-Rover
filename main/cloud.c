@@ -33,7 +33,7 @@
 #define TTS_URL "https://api.deepseek.com/v1/tools/tts"
 #define TTS_WS_URL "wss://api.deepseek.com/v1/tools/tts"
 #define JSON_CAPACITY 8192
-#define TTS_MAX_BYTES (PCM_TTS_INPUT_RATE * 2 * 90)
+#define TTS_MAX_BYTES (PCM_TTS_INPUT_RATE * 2 * 180)
 #define TTS_QUEUE_LIMIT (PCM_TTS_INPUT_RATE * 2 * 25)
 #define TTS_QUEUE_TARGET (PCM_TTS_INPUT_RATE * 2 * 4)
 #define TTS_WS_STACK_BYTES 6144
@@ -42,7 +42,8 @@
 #define HTTP_BODY_POLL_MS 250
 #define HTTP_WRITE_CHUNK 1400
 #define HTTP_AUDIO_WRITE_CHUNK 4096
-#define FLASH_STREAM_READ_MS 50
+#define FLASH_STREAM_READ_MS 20
+#define HTTP_REUSE_MS 12000
 #define FLASH_TEXT_IDLE_US 15000000
 #define TTS_AUDIO_IDLE_US 15000000
 #define BOUNDARY "ESP32Rover-a77b2f2d16b64050"
@@ -104,11 +105,13 @@ static atomic_int flash_first_ms, flash_complete_ms, tts_first_ms;
 static atomic_int tts_path;
 static atomic_bool tts_retried;
 static atomic_int asr_ms, asr_preprocess_ms, first_play_ms, tts_ws_ms;
+static atomic_int endpoint_ms, queue_ms, intent_ms;
 static atomic_int prompt_tokens = -1, completion_tokens = -1, cached_tokens = -1;
 static atomic_uint timing_id, timing_origin_ms;
-static atomic_bool http_reused;
-// Owned by the cloud task and reused within the same utterance on api.deepseek.com.
-static esp_http_client_handle_t asr_connection;
+static atomic_bool http_reused, asr_reused;
+// Only the cloud worker borrows this connection, for ASR and Flash on the same host.
+static esp_http_client_handle_t api_connection;
+static int64_t api_expires_us;
 
 static int elapsed_ms(uint32_t start)
 {
@@ -214,20 +217,24 @@ static cJSON *cloud_status_json(bool diagnostics, bool details)
     cJSON_AddNumberToObject(json, "flash_first_ms", atomic_load(&flash_first_ms));
     cJSON_AddNumberToObject(json, "flash_complete_ms", atomic_load(&flash_complete_ms));
     cJSON_AddNumberToObject(json, "tts_first_ms", atomic_load(&tts_first_ms));
+    cJSON_AddNumberToObject(json, "endpoint_ms", atomic_load(&endpoint_ms));
+    cJSON_AddNumberToObject(json, "queue_ms", atomic_load(&queue_ms));
+    cJSON_AddNumberToObject(json, "intent_ms", atomic_load(&intent_ms));
     cJSON_AddNumberToObject(json, "asr_ms", atomic_load(&asr_ms));
+    cJSON_AddNumberToObject(json, "asr_requests", atomic_load(&asr_requests));
+    cJSON_AddNumberToObject(json, "asr_connect_ms", atomic_load(&asr_connect_ms));
+    cJSON_AddNumberToObject(json, "asr_upload_ms", atomic_load(&asr_upload_ms));
+    cJSON_AddNumberToObject(json, "asr_headers_ms", atomic_load(&asr_headers_ms));
     if (diagnostics) {
         if (cloud_worker) cJSON_AddNumberToObject(json, "worker_stack_free", uxTaskGetStackHighWaterMark(cloud_worker));
         cJSON_AddNumberToObject(json, "asr_preprocess_ms", atomic_load(&asr_preprocess_ms));
         cJSON_AddNumberToObject(json, "asr_audio_bytes", atomic_load(&asr_audio_bytes));
         cJSON_AddNumberToObject(json, "asr_audio_hz", atomic_load(&asr_audio_hz));
-        cJSON_AddNumberToObject(json, "asr_requests", atomic_load(&asr_requests));
-        cJSON_AddNumberToObject(json, "asr_connect_ms", atomic_load(&asr_connect_ms));
-        cJSON_AddNumberToObject(json, "asr_upload_ms", atomic_load(&asr_upload_ms));
-        cJSON_AddNumberToObject(json, "asr_headers_ms", atomic_load(&asr_headers_ms));
     }
     cJSON_AddNumberToObject(json, "first_play_ms", atomic_load(&first_play_ms));
     cJSON_AddNumberToObject(json, "tts_ws_ms", atomic_load(&tts_ws_ms));
     cJSON_AddBoolToObject(json, "http_reused", atomic_load(&http_reused));
+    cJSON_AddBoolToObject(json, "asr_reused", atomic_load(&asr_reused));
     cJSON_AddNumberToObject(json, "prompt_tokens", atomic_load(&prompt_tokens));
     cJSON_AddNumberToObject(json, "completion_tokens", atomic_load(&completion_tokens));
     cJSON_AddNumberToObject(json, "cached_tokens", atomic_load(&cached_tokens));
@@ -431,6 +438,34 @@ static bool write_parts(esp_http_client_handle_t client, const part_t *parts, si
     return true;
 }
 
+static void close_api_connection(void)
+{
+    if (api_connection) esp_http_client_cleanup(api_connection);
+    api_connection = NULL;
+}
+
+static int api_idle_ms(void)
+{
+    if (!api_connection) return 0;
+    int64_t remaining = api_expires_us - esp_timer_get_time();
+    if (remaining < 1000 || !network_ready()) {
+        close_api_connection();
+        return 0;
+    }
+    return (int)(remaining / 1000);
+}
+
+static void release_api_response(esp_http_client_handle_t client, bool keep)
+{
+    if (keep && esp_http_client_is_complete_data_received(client) &&
+        esp_http_client_is_persistent_connection(client)) {
+        api_connection = client;
+        api_expires_us = esp_timer_get_time() + HTTP_REUSE_MS * 1000;
+    } else {
+        esp_http_client_cleanup(client);
+    }
+}
+
 static post_t open_post(const char *url, const char *type, const part_t *parts,
                         size_t count, uint32_t id)
 {
@@ -446,9 +481,14 @@ static post_t open_post(const char *url, const char *type, const part_t *parts,
     char authorization[sizeof(robot_config.api_key) + 8];
     snprintf(authorization, sizeof(authorization), "Bearer %s", robot_config.api_key);
     bool asr = !strcmp(url, ASR_URL);
-    esp_http_client_handle_t client = (asr || !strcmp(url, FLASH_URL)) ? asr_connection : NULL;
+    esp_http_client_handle_t client = NULL;
+    if (!asr && strcmp(url, FLASH_URL)) {
+        close_api_connection();
+    } else if (api_idle_ms()) {
+        client = api_connection;
+        api_connection = NULL;
+    }
     bool reused = client != NULL;
-    if (reused) asr_connection = NULL;
     for (;;) {
         uint32_t started = esp_timer_get_time() / 1000;
         if (!client) client = esp_http_client_init(&config);
@@ -483,6 +523,7 @@ static post_t open_post(const char *url, const char *type, const part_t *parts,
                 esp_http_client_set_timeout_ms(client, HTTP_BODY_POLL_MS);
                 result.client = client;
                 if (reused) atomic_store(&http_reused, true);
+                if (asr && reused) atomic_store(&asr_reused, true);
                 break;
             }
         }
@@ -523,11 +564,7 @@ static cJSON *read_json(post_t post, uint32_t id, bool keep_connection)
         }
         free(response);
     }
-    if (answer && keep_connection && current(id) && esp_http_client_is_persistent_connection(post.client)) {
-        asr_connection = post.client;
-    } else {
-        esp_http_client_cleanup(post.client);
-    }
+    release_api_response(post.client, answer && keep_connection && current(id));
     return answer;
 }
 
@@ -737,7 +774,7 @@ static bool chat(const char *text, bool action_only, uint32_t id,
     part_t part = {payload, strlen(payload)};
     post_t post = open_post(FLASH_URL, "application/json", &part, 1, id);
     cJSON_free(payload);
-    cJSON *body = read_json(post, id, false);
+    cJSON *body = read_json(post, id, action_only);
     record_usage(body);
     cJSON *choices = cJSON_GetObjectItemCaseSensitive(body, "choices");
     cJSON *item = cJSON_GetArrayItem(choices, 0);
@@ -773,7 +810,8 @@ static bool chat(const char *text, bool action_only, uint32_t id,
     }
     cJSON_Delete(result);
     cJSON_Delete(body);
-    if (valid) atomic_store(&flash_complete_ms, elapsed_ms(flash_at));
+    if (action_only && current(id)) atomic_store(&intent_ms, elapsed_ms(flash_at));
+    else if (valid && !action_only) atomic_store(&flash_complete_ms, elapsed_ms(flash_at));
     if (!valid && current(id)) status(failure, post.http_status, NULL, NULL);
     return valid;
 }
@@ -923,7 +961,7 @@ static void report_local_playback(const local_tts_t *stream)
 static bool drain_local_tts(local_tts_t *stream, const char *text, size_t length, bool valid,
                             const char **failure)
 {
-    const int64_t stall_us = 12000000, limit_us = 95000000;
+    const int64_t stall_us = 12000000, limit_us = 185000000;
     int64_t start = esp_timer_get_time(), progressed_at = start;
     unsigned progress = atomic_load(&stream->progress);
     bool waiting = valid && local_tts_publish(stream, text, length, true);
@@ -1358,7 +1396,15 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
                 "flash_stream_timeout" : "flash_stream_incomplete";
         }
         free(line.large);
-        esp_http_client_cleanup(post.client);
+        // A short spoken reply can finish before the next follow-up. Drain
+        // at most one more read for trailing SSE metadata and [DONE]. A
+        // complete HTTP response can still have unread bytes cached by IDF.
+        bool reuse = include_context && valid && stopped && length && length <= 120 && current(id);
+        if (reuse) {
+            int tail = esp_http_client_read(post.client, line.small, sizeof(line.small));
+            reuse = tail >= 0 && tail < (int)sizeof(line.small) && current(id);
+        }
+        release_api_response(post.client, reuse);
     }
     // DeepSeek marks the final content frame with stop. An EOF before that
     // frame is incomplete; losing the subsequent [DONE] marker isn't.
@@ -1465,7 +1511,7 @@ static int voice_pwm(voice_pace_t pace)
     if (pace == PACE_CURRENT) pace = atomic_load(&voice_pace);
     if (pace == PACE_SLOW) return 160;
     if (pace == PACE_FAST) return MOTOR_MAX_PWM;
-    return 200;
+    return VOICE_NORMAL_PWM;
 }
 
 static const char *drive_block_reason(action_t action)
@@ -1484,26 +1530,38 @@ static const char *drive_block_reason(action_t action)
     return NULL;
 }
 
+static uint32_t start_voice_drive(intent_t intent, uint32_t turn, const char **reason)
+{
+    *reason = drive_block_reason(intent.action);
+    if (*reason) return 0;
+    uint32_t ticket = nav_voice_drive(intent.action, voice_pwm(intent.pace), intent.move, turn);
+    if (!ticket) {
+        *reason = drive_block_reason(intent.action);
+        motion_status_t front = motion_status();
+        if (!*reason && intent.action == FORWARD && front.valid && !voice_forward_room_cm(front.cm)) {
+            *reason = "前面离得太近了，我先停在这儿。";
+        }
+        if (!*reason) *reason = "车轮未就绪，动作未启动";
+    }
+    return ticket;
+}
+
 static const char *try_drive(intent_t intent, uint32_t turn)
 {
-    const char *blocked = drive_block_reason(intent.action);
-    if (blocked) return blocked;
-    int duration = intent.action == FORWARD && intent.direct ? 500 : 240;
-    uint32_t ticket = nav_voice_motion(intent.action, voice_pwm(intent.pace), duration, turn);
-    if (!ticket) {
-        blocked = drive_block_reason(intent.action);
-        return blocked ? blocked : "我先等等，等准备好了我们再试一次。";
-    }
+    const char *reason;
+    uint32_t ticket = start_voice_drive(intent, turn, &reason);
+    if (!ticket) return reason;
+    int duration = motion_status().duration_ms;
     const int64_t deadline = esp_timer_get_time() + (duration + 360) * 1000;
     while (current(turn) && esp_timer_get_time() < deadline) {
         motion_status_t chassis = motion_status();
         if (chassis.ticket != ticket) break;
         if (chassis.result == MOTION_DONE) {
             switch (intent.action) {
-                case FORWARD: return "好，往前一点点。";
-                case BACK: return "好，往后退一小步。";
-                case LEFT: return "好，朝左边转一点。";
-                case RIGHT: return "好，朝右边转一点。";
+                case FORWARD: return "好，往前走了。";
+                case BACK: return "好，往后退了。";
+                case LEFT: return "好，向左转了。";
+                case RIGHT: return "好，向右转了。";
                 case WIGGLE: return "好，扭一下。";
                 case STOP: break;
             }
@@ -1641,16 +1699,11 @@ static const char *perform(intent_t intent, const char *text, direction_t direct
         case INTENT_FACE_SOUND:
             if (direction == DIR_CENTER) return "你的声音在车身中线上，我听不出是在前面还是后面。";
             if (direction != DIR_LEFT && direction != DIR_RIGHT) return "我还没听出你在哪边。可以再叫我一声吗？";
-            accepted = nav_voice_motion(direction == DIR_LEFT ? LEFT : RIGHT, voice_pwm(PACE_CURRENT), 170, turn) != 0;
+            accepted = nav_voice_drive(direction == DIR_LEFT ? LEFT : RIGHT, voice_pwm(PACE_CURRENT),
+                                       VOICE_MOVE_FACE, turn) != 0;
             return accepted ? "好呀，我试着转过来。" : "我现在还不能转。我们等一等吧。";
         default: return NULL;
     }
-}
-
-static void close_asr_connection(void)
-{
-    if (asr_connection) esp_http_client_cleanup(asr_connection);
-    asr_connection = NULL;
 }
 
 static void finish_dialog(uint32_t id)
@@ -1669,6 +1722,9 @@ static void report_intent(intent_t intent, bool local)
 static void reset_timing(uint32_t id, uint32_t origin_ms)
 {
     atomic_store(&timing_id, 0);
+    atomic_store(&endpoint_ms, 0);
+    atomic_store(&queue_ms, 0);
+    atomic_store(&intent_ms, 0);
     atomic_store(&asr_ms, 0);
     atomic_store(&asr_preprocess_ms, 0);
     atomic_store(&asr_audio_bytes, 0);
@@ -1683,6 +1739,7 @@ static void reset_timing(uint32_t id, uint32_t origin_ms)
     atomic_store(&completion_tokens, -1);
     atomic_store(&cached_tokens, -1);
     atomic_store(&http_reused, false);
+    atomic_store(&asr_reused, false);
     atomic_store(&timing_origin_ms, origin_ms);
     atomic_store(&timing_id, id);
     atomic_store(&flash_first_ms, 0);
@@ -1714,12 +1771,7 @@ static void execute_silent_motion(intent_t intent, uint32_t id, const char *text
         result = start_approach(intent_approach_direction(text, direction), id);
     } else {
         nav_stop_continuous();
-        result = drive_block_reason(intent.action);
-        if (!result) {
-            int duration = intent.action == FORWARD && intent.direct ? 500 : 240;
-            result = nav_voice_motion(intent.action, voice_pwm(intent.pace), duration, id)
-                ? "动作已下发" : "车轮未就绪，动作未启动";
-        }
+        if (start_voice_drive(intent, id, &result)) result = "动作已下发";
     }
     if (audio_turn_is_current(id)) {
         snapshot_hardware(direction);
@@ -1730,7 +1782,7 @@ static void execute_silent_motion(intent_t intent, uint32_t id, const char *text
     }
 }
 
-void cloud_local_voice_command(uint32_t id, voice_command_t command, direction_t direction)
+void cloud_local_voice_command(uint32_t id, voice_command_t command, direction_t direction, voice_move_t move)
 {
     static const struct { action_t action; const char *text; intent_type_t type; } basic[] = {
         [VOICE_CMD_FORWARD] = {FORWARD, "前进", INTENT_DRIVE},
@@ -1763,7 +1815,7 @@ void cloud_local_voice_command(uint32_t id, voice_command_t command, direction_t
     }
     execute_silent_motion((intent_t){
         .type = basic[command].type,
-        .action = basic[command].action, .pace = PACE_CURRENT, .direct = true,
+        .action = basic[command].action, .pace = PACE_CURRENT, .direct = true, .move = move,
     }, id, basic[command].text, direction, true, true);
 }
 
@@ -1826,6 +1878,11 @@ static void handle(utterance_t *job, char *reply)
     char text[243] = {0}, action[32] = {0}, pace[8] = {0};
     reply[0] = 0;
     reset_timing(id, job->type <= JOB_ASR_ONLY ? job->speech_end_ms : esp_timer_get_time() / 1000);
+    if (job->type <= JOB_ASR_ONLY) {
+        uint32_t captured_ms = job->captured_at / 1000;
+        atomic_store(&endpoint_ms, (int)(captured_ms - job->speech_end_ms));
+        atomic_store(&queue_ms, elapsed_ms(captured_ms));
+    }
     if (job->type == JOB_TEXT_STREAM) {
         const char *prompt = (const char *)job->data;
         hardware_context_t hardware = snapshot_hardware(DIR_UNKNOWN);
@@ -1981,7 +2038,7 @@ static void handle(utterance_t *job, char *reply)
     if (!current(id)) return;
     hardware_context_t hardware = snapshot_hardware(job->direction);
     if (local) {
-        close_asr_connection();
+        close_api_connection();
         if (!audio_volume()) {
             status("idle", 200, text, local);
             audio_offer_followup(id);
@@ -2010,10 +2067,11 @@ static void cloud_task(void *unused)
     (void)unused;
     while (true) {
         utterance_t job;
-        if (xQueueReceive(jobs, &job, portMAX_DELAY) == pdTRUE) {
+        int idle_ms = api_idle_ms();
+        if (xQueueReceive(jobs, &job, idle_ms ? pdMS_TO_TICKS(idle_ms) : portMAX_DELAY) == pdTRUE) {
             if (job.type == JOB_VOLUME) {
                 handle_volume_command(&job);
-                close_asr_connection();
+                close_api_connection();
                 continue;
             }
             char *reply = heap_caps_malloc_prefer(ROVER_REPLY_BYTES, 2,
@@ -2028,7 +2086,8 @@ static void cloud_task(void *unused)
                 }
             }
             release_job(&job);
-            close_asr_connection();
+        } else {
+            close_api_connection();
         }
     }
 }

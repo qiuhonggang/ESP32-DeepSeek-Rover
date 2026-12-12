@@ -33,10 +33,20 @@ static SemaphoreHandle_t lock;
 static StaticSemaphore_t lock_storage;
 
 static const char *PROMPT =
-    "你是孩子身边的一辆智能小车，用第一人称说自然的普通话。可以一起玩、聊天、观察车头前方。"
-    "她只有四岁。用简单词，尊重她的想法。没听清就只问最需要确认的一点。"
+    "你是一辆会说话的小车，正在陪一个四岁的小朋友玩。用“我”和“你”说自然的普通话，像坐在她身边聊天。"
+    "用她熟悉的词，顺着她的好奇心和想象说。她有点难过时，先听听她的感受。没听清就轻轻问一句。"
     "车况只按传感器和固件给出的结果说。聊天只能回答或澄清，不能承诺开始行驶、转向、跟随或停车。别把距离说成人的位置。"
-    "处理不了的动作就用一句话解释并给个能做的近似选择。遇到危险请她找身边的大人。只返回可以直接念出来的话。";
+    "做不到的事，告诉她你能怎么陪她玩。遇到危险请她找身边的大人。只返回可以直接念出来的话。";
+
+static const char *CHAT_PROMPT =
+    "聊天轻松简短些。简单的事直接说，她好奇为什么，就拿她见过的东西举个小例子。"
+    "先说她最关心的，说清楚就好。她接着问，就顺着上次的话聊。";
+
+static const char *STORY_PROMPT =
+    "她想听故事时，用一句短短的话直接把她带进故事里。"
+    "顺着她点的角色和主题，讲完一件小事，让她听见角色怎么想、怎么试、最后怎么样了。"
+    "用好念的短句，偶尔学学小动物说话，或加点好玩的声音。平常讲半分钟到一分钟就好，睡前讲得柔和些。"
+    "她想接着听，就从上次的情节往下讲。她只问故事里的一件事，就回答那件事。";
 
 static const char *HARDWARE_PROMPT =
     "speech_direction 是当前声源的左右估计。center 只能回答“在中线附近，分不清前后”；unknown 回答“没听清方向”。"
@@ -172,20 +182,26 @@ static bool mentions(const char *text, const char *const words[])
     return false;
 }
 
-static bool requests_detail(const char *text)
+static bool requests_brief(const char *text)
 {
     const char *const concise[] = {
         "不用详细", "不必详细", "不要详细", "别详细", "不用展开", "不必展开", "别展开", "不要展开",
         "一句话", "简单说", "简单讲", "简短回答", "只说重点", "说短一点", "讲短一点",
-        "不要讲太长", "不用讲太长", "不要讲长", "别讲长", "别说太长", NULL,
+        "别太长", "不要太长", "不要讲太长", "不用讲太长", "别讲太长", "不要讲长", "别讲长", "别说太长",
+        "短一点", "短点", "短故事", NULL,
     };
+    return mentions(text, concise);
+}
+
+static bool requests_detail(const char *text)
+{
     const char *const detailed[] = {
         "详细讲", "详细说", "详细回答", "详细解释", "详细介绍", "详细一点", "详细点", "详细些", "仔细讲",
         "展开讲", "展开说", "展开解释", "展开一点", "讲长一点", "说长一点", "讲长点", "说长点",
         "多讲一点", "多说一点", "多讲点", "多说点", "多讲几句", "多说几句", "讲完整", "完整地讲",
-        "讲个长故事", "讲一个长故事", "长一点的故事", "讲完这个故事", NULL,
+        "长故事", "长一点的故事", NULL,
     };
-    return mentions(text, detailed) && !mentions(text, concise);
+    return mentions(text, detailed);
 }
 
 static bool hardware_question(const char *text)
@@ -196,13 +212,22 @@ static bool hardware_question(const char *text)
     return mentions(text, words);
 }
 
-static bool add_context(cJSON *messages, const char *text, bool *with_hardware)
+static bool wants_story(const char *text, bool following)
+{
+    static const char *const decline[] = {
+        "不想听故事", "不要讲故事", "别讲故事", "不讲故事", "不要再讲", "别再讲", "不听了",
+        "不要继续讲", "别继续讲", "不想听了", "不讲了", "别讲了", "不要讲刚才", NULL,
+    };
+    return (intent_story_topic(text) || (following && intent_story_followup(text))) && !mentions(text, decline);
+}
+
+static bool add_context(cJSON *messages, const char *text, bool *with_hardware, bool *story)
 {
     const char *const place_words[] = {"地图", "地点", "导航", "起点", "哪里", "在哪", "位置", "标记", NULL};
     const char *const followup_words[] = {"那", "现在", "呢", "这次", "刚才", "还", "再", NULL};
     bool ok = true;
     bool refers_back = strlen(text) <= 48 && mentions(text, followup_words);
-    if (mentions(text, place_words)) {
+    if (!*story && mentions(text, place_words)) {
         char map[350];
         nav_prompt_context(map, sizeof(map));
         if (!message(messages, "system", map)) return false;
@@ -212,12 +237,15 @@ static bool add_context(cJSON *messages, const char *text, bool *with_hardware)
     if (ok && robot_config.profile[0]) ok = message(messages, "system", robot_config.profile);
     if (memory && robot_config.history) {
         uint32_t offset = memory->count > SEND_TURNS ? memory->count - SEND_TURNS : 0;
+        bool last_story = false;
         for (uint32_t i = offset; ok && i < memory->count; ++i) {
             uint32_t index = (memory->first + i) % MAX_TURNS;
             const dialog_row_t *row = &memory->rows[index];
             ok = message(messages, "user", row->user) && message(messages, "assistant", row->reply);
+            last_story = wants_story(row->user, last_story);
             if (refers_back) *with_hardware |= hardware_question(row->user);
         }
+        if (last_story) *story = wants_story(text, true);
     }
     xSemaphoreGive(lock);
     return ok;
@@ -261,7 +289,6 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
 {
     cJSON *body = cJSON_CreateObject();
     if (!body) return NULL;
-    bool detailed = !action_only && requests_detail(text);
     cJSON *messages = cJSON_AddArrayToObject(body, "messages");
     bool ok = messages && cJSON_AddStringToObject(body, "model", "deepseek-flash") &&
         cJSON_AddBoolToObject(body, "stream", streamed) &&
@@ -271,20 +298,22 @@ char *harness_request(const char *text, bool action_only, bool include_context, 
     if (ok) ok = message(messages, "system", action_only ? ACTION_PROMPT : PROMPT);
     if (ok && !action_only) {
         if (!streamed) ok = message(messages, "system", "用 JSON 返回 {\"reply\":\"要念的话\"}。");
+        bool story = wants_story(text, false);
         bool with_hardware = hardware_question(text);
-        if (ok && include_context) ok = add_context(messages, text, &with_hardware);
-        if (ok && with_hardware && hardware) {
+        if (ok && include_context) ok = add_context(messages, text, &with_hardware, &story);
+        if (ok && with_hardware && hardware && !story) {
             cJSON *snapshot = harness_hardware_json(hardware);
             char *reading = snapshot ? cJSON_PrintUnformatted(snapshot) : NULL;
             ok = reading && message(messages, "system", HARDWARE_PROMPT) && message(messages, "system", reading);
             cJSON_free(reading);
             cJSON_Delete(snapshot);
         }
-        if (ok) ok = message(messages, "system", detailed ?
-            "这轮明确要求展开。用几句完整的短句把要点说清楚，省去客套开场和无关反问。" :
-            "只回答这轮的问题。通常用一句完整的话，约8到25字，确有必要才用两句。先删次要细节，把最后一句说完。"
-            "故事也先讲一个简短情节。省去客套、复述和结束反问。"
-            "这轮只有明确要求详细讲或展开时，才可以多说。");
+        if (ok) ok = message(messages, "system", story ? STORY_PROMPT : CHAT_PROMPT);
+        if (ok && requests_brief(text)) {
+            ok = message(messages, "system", "这次她想听短一点的，挑最有意思的部分，说完就好。");
+        } else if (ok && requests_detail(text)) {
+            ok = message(messages, "system", "这次她想多听一点，可以多讲些有趣的细节，记得把话讲完。");
+        }
     }
     char *rendered = ok && message(messages, "user", text) ? cJSON_PrintUnformatted(body) : NULL;
     cJSON_Delete(body);

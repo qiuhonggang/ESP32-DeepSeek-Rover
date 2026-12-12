@@ -1,0 +1,5 @@
+config ROVER_REMOTE_WEBSOCKET
+    bool
+    default y
+    select HTTPD_WS_SUPPORT
+    select HTTPD_WS_PRE_HANDSHAKE_CB_SUPPORT

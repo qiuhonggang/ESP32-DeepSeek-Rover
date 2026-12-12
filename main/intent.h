@@ -17,6 +17,7 @@ typedef struct {
     motion_feedback_t feedback;
     action_t action;
     voice_pace_t pace;
+    voice_move_t move;
     int volume;
     bool direct, conflicting, needs_acoustic_forward;
     char argument[145];
@@ -25,6 +26,8 @@ typedef struct {
 void text_copy(char *target, size_t length, const char *source);
 intent_t intent_from_transcript(const char *transcript, const wake_option_t *wake_word);
 intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wake_word);
+bool intent_story_topic(const char *text);
+bool intent_story_followup(const char *text);
 bool intent_model_candidate(const char *transcript, intent_t parsed);
 intent_t intent_from_model(const char *transcript, intent_t parsed, const char *action, const char *pace);
 direction_t intent_approach_direction(const char *transcript, direction_t direction);

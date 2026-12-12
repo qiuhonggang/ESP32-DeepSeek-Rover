@@ -57,6 +57,7 @@ static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
         minimum = sonar_roam_clearance(minimum);
     }
     if (action == FORWARD && source == SRC_APPROACH) minimum = sonar_approach_clearance(minimum);
+    if (action == FORWARD && source == SRC_VOICE) minimum = sonar_voice_clearance(minimum);
     return !drive_front_blocked(sonar, status.cm, minimum);
 }
 
@@ -148,6 +149,10 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     bool leased = action == FORWARD && duration_ms == 0 && (source == SRC_ROAM || source == SRC_APPROACH);
     int maximum = action == FORWARD ? 700 : 390;
     if (source == SRC_NAV) maximum = action == FORWARD ? 1800 : 1700;
+    if (source == SRC_VOICE) {
+        if (action == FORWARD) maximum = VOICE_FORWARD_MAX_MS;
+        if (action == LEFT || action == RIGHT) maximum = 1700;
+    }
     if (source == SRC_APPROACH || source == SRC_CONTINUOUS || source == SRC_ROAM) {
         if (action != FORWARD && action != LEFT && action != RIGHT &&
             !((source == SRC_ROAM || source == SRC_APPROACH) && action == BACK)) return 0;
@@ -164,11 +169,12 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
         maximum = 1800;
     }
     if (wheel >= 0) maximum = 240;
-    if (action == BACK && source != SRC_ROAM_BACKTRACK && maximum > 250) maximum = 250;
+    if (action == BACK && source == SRC_VOICE) maximum = VOICE_BACK_MAX_MS;
+    else if (action == BACK && source != SRC_ROAM_BACKTRACK && maximum > 250) maximum = 250;
     if (speed < 65) speed = 65;
     if (speed > robot_config.speed) speed = robot_config.speed;
     if (action == BACK && speed > DRIVE_REVERSE_MAX) speed = DRIVE_REVERSE_MAX;
-    if (duration_ms < 80) duration_ms = 80;
+    if (duration_ms < MOTION_MIN_MS) duration_ms = MOTION_MIN_MS;
     if (duration_ms > maximum) duration_ms = maximum;
     enum { DRIVE_LEASE_MS = 400 };
     if (leased) duration_ms = DRIVE_LEASE_MS;
@@ -189,6 +195,7 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
         command.action = action;
         command.source = source;
         command.speed = speed;
+        command.target = (drive_target_t){speed, speed};
         command.wheel = wheel;
         command.duration_ms = duration_ms;
         command.lease_ms = leased ? DRIVE_LEASE_MS : 0;
@@ -204,20 +211,27 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
         status.duration_ms = leased ? 0 : duration_ms;
         status.elapsed_ms = 0;
         status.stop_reason = NULL;
+        memset(status.last_wheel_pwm, 0, sizeof(status.last_wheel_pwm));
         ticket = status.ticket;
     }
     taskEXIT_CRITICAL(&guard);
     return ticket;
 }
 
-bool motion_renew(uint32_t ticket)
+bool motion_renew(uint32_t ticket, int steering)
 {
+    if (steering < -DRIVE_STEER_MAX || steering > DRIVE_STEER_MAX) return false;
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
     int lease = command.lease_ms;
     bool active = lease && ticket && status.ticket == ticket && status.result == MOTION_RUNNING &&
-                  status.armed && command.action != STOP && (!command.started || now < command.until);
-    if (active && command.started) command.until = now + lease * 1000;
+                  status.armed && !command.driving && command.action == FORWARD &&
+                  (command.source == SRC_APPROACH || (command.source == SRC_ROAM && !steering)) &&
+                  (!command.started || now < command.until);
+    if (active) {
+        command.target = drive_steer(command.speed, steering);
+        if (command.started) command.until = now + lease * 1000;
+    }
     taskEXIT_CRITICAL(&guard);
     return active;
 }
@@ -262,6 +276,7 @@ uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline, 
             command.lease_ms = command.duration_ms = status.duration_ms = status.elapsed_ms = 0;
             status.result = MOTION_RUNNING;
             status.stop_reason = NULL;
+            memset(status.last_wheel_pwm, 0, sizeof(status.last_wheel_pwm));
         }
         if (target.left < 0 && target.right > 0) command.action = LEFT;
         else if (target.left > 0 && target.right < 0) command.action = RIGHT;
@@ -287,7 +302,8 @@ bool motion_drive_keep(uint32_t ticket, int64_t deadline)
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
     bool active = drive_active_locked(ticket, now) && drive_input_fresh(now, deadline);
-    if (active) command.until = deadline;
+    // Concurrent web renewals may arrive out of order.
+    if (active && deadline > command.until) command.until = deadline;
     taskEXIT_CRITICAL(&guard);
     return active;
 }
@@ -320,6 +336,20 @@ static void record_sonar_locked(int width_us, sonar_state_t sonar, int64_t now)
     status.cm = sonar == SONAR_DISTANCE ? (width_us + 29) / 58 : -1;
     ++status.measurement;
     last_measurement = now;
+
+    // A new obstacle may enter the beam partway through the move. Remember
+    // the shorter deadline even if a later sample misses it. The motor task
+    // still handles the immediate obstacle stop independently.
+    if (sonar == SONAR_DISTANCE && !command.driving && command.source == SRC_VOICE &&
+        command.action == FORWARD && command.started) {
+        int room = status.cm - sonar_voice_clearance(robot_config.stop_cm);
+        if (room < 0) return;
+        int64_t until = now + (int64_t)voice_travel_ms(room, command.speed) * 1000;
+        if (until < command.until) {
+            command.until = until;
+            status.duration_ms = (until - command.started) / 1000;
+        }
+    }
 }
 
 static void sonar_task(void *unused)
@@ -467,7 +497,7 @@ static void motor_task(void *unused)
         } else {
             memset(drive_wheels, 0, sizeof(drive_wheels));
             switch (brake ? STOP : command.action) {
-                case FORWARD: left.pwm = right.pwm = command.speed; break;
+                case FORWARD: left.pwm = command.target.left; right.pwm = command.target.right; break;
                 case BACK: left.pwm = right.pwm = -command.speed; break;
                 case LEFT: left.pwm = -command.speed; right.pwm = command.speed; break;
                 case RIGHT: left.pwm = command.speed; right.pwm = -command.speed; break;
@@ -487,9 +517,11 @@ static void motor_task(void *unused)
         steering_brake = left.brake || right.brake;
         int active_brake_wheel = brake_wheel;
         bool enabled = status.armed || brake;
+        uint32_t output_ticket = status.ticket;
         taskEXIT_CRITICAL(&guard);
 
         if (enabled && !last_enable) gpio_set_level(PIN_SLEEP, 1);
+        bool changed = false;
         for (int i = 0; i < 4; ++i) {
             bool brake_this_wheel = (brake && (active_brake_wheel < 0 || active_brake_wheel == i)) ||
                                     (i % 2 ? right.brake : left.brake);
@@ -502,6 +534,12 @@ static void motor_task(void *unused)
             }
             previous[i] = output[i];
             previous_brake[i] = brake_this_wheel;
+            changed = true;
+        }
+        if (changed && (left.pwm || right.pwm)) {
+            taskENTER_CRITICAL(&guard);
+            if (status.ticket == output_ticket) memcpy(status.last_wheel_pwm, output, sizeof(output));
+            taskEXIT_CRITICAL(&guard);
         }
         if (!enabled && last_enable) gpio_set_level(PIN_SLEEP, 0);
         last_enable = enabled;

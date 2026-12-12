@@ -46,3 +46,6 @@ int grid_turn_time(heading_t from, heading_t toward, grid_travel_time_t travel);
 bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, const cell_pos_t *goal,
                      const uint8_t *skipped, grid_travel_time_t travel,
                      grid_route_workspace_t *workspace, grid_route_t *route);
+bool grid_find_unvisited(const grid_t *grid, cell_pos_t start, heading_t facing, const uint8_t *visits,
+                         const uint8_t *skipped, grid_travel_time_t travel,
+                         grid_route_workspace_t *workspace, grid_route_t *route);

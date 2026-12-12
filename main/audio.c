@@ -93,6 +93,8 @@ static atomic_int volume;
 static uint32_t turn_id;
 static uint32_t next_id;
 static bool dialog_active, dialog_hands_free;
+static uint32_t bearing_turn;
+static int bearing_degrees;
 static dialog_window_t dialog_window;
 static bool response_pending;
 static unsigned reset_capture;
@@ -297,7 +299,7 @@ void audio_end_dialog(uint32_t id)
 
 static void open_dialog_window(int64_t now, int delay_us, bool after_wake)
 {
-    if (dialog_hands_free || (robot_config.wake_mode == VOICE_WAKE_EVERY_TURN && !after_wake)) {
+    if (robot_config.wake_mode == VOICE_WAKE_EVERY_TURN && !after_wake) {
         dialog_window = (dialog_window_t){0};
         response_pending = false;
         return;
@@ -348,6 +350,14 @@ bool audio_turn_is_current(uint32_t id)
     bool current = id && id == turn_id && !telemetry.listening;
     taskEXIT_CRITICAL(&state_lock);
     return current;
+}
+
+int audio_turn_bearing(uint32_t id)
+{
+    taskENTER_CRITICAL(&state_lock);
+    int angle = id && id == turn_id && id == bearing_turn ? bearing_degrees : 0;
+    taskEXIT_CRITICAL(&state_lock);
+    return angle;
 }
 
 static bool begin_play(uint32_t id, bool isolated, size_t start_samples, bool cloud_stream, const atomic_bool *cancelled)
@@ -941,7 +951,7 @@ static bool enhance_mic_array(bool live_mics, bool run_afe, bool gap)
     return false;
 }
 
-static bool signal_is_speech(const int16_t *pcm, bool gap)
+static bool signal_is_speech(const int16_t *pcm, bool gap, int gain_floor)
 {
     if (!vad) return true;
     static int16_t chunk[160];
@@ -961,6 +971,7 @@ static bool signal_is_speech(const int16_t *pcm, bool gap)
         offset += count;
         if (filled == sizeof(chunk) / sizeof(chunk[0])) {
             ++chunks;
+            if (gain_floor) pcm_raise_wake(chunk, filled, gain_floor);
             speech_chunks += vad_process(vad, chunk, SAMPLE_RATE, 10) == VAD_SPEECH;
             filled = 0;
         }
@@ -1041,6 +1052,12 @@ static direction_t direction_from_lag(int lag)
 {
     if (lag == SPEECH_LAG_UNKNOWN) return DIR_UNKNOWN;
     return lag > 0 ? DIR_LEFT : lag < 0 ? DIR_RIGHT : DIR_CENTER;
+}
+
+static int speech_angle(const speech_bearing_t *bearing, int side)
+{
+    if (!side || side == SPEECH_LAG_UNKNOWN) return 0;
+    return mic_bearing_degrees(speech_approach_offset(bearing, side), robot_config.mic_spacing_mm);
 }
 
 static speech_focus_t focus_from_wake(unsigned ring, unsigned available, int block_ms)
@@ -1166,6 +1183,7 @@ static void audio_task(void *unused)
     unsigned driving_frames = 0, dialog_frames = 0, nearby_frames = 0, name_frames = 0;
     dialog_voice_t nearby_voice = {0}, name_voice = {0};
     voice_noise_t voice_noise = {0}, wake_left_noise = {0}, wake_right_noise = {0}, wake_mix_noise = {0};
+    int raised_ms = 0;
     wake_mic_t wake_mic = {0};
     wake_mix_t wake_mix = {0};
     bool heard_wake = false;
@@ -1221,6 +1239,9 @@ static void audio_task(void *unused)
         }
         if (input_gap) {
             ring_size = wake_used = 0;
+            wake_mix = (wake_mix_t){0};
+            wake_mic = (wake_mic_t){0};
+            raised_ms = 0;
             probe_ms = probe_quiet_ms = 0;
             driving_frames = dialog_frames = nearby_frames = name_frames = 0;
             nearby_voice = (dialog_voice_t){0};
@@ -1275,7 +1296,7 @@ static void audio_task(void *unused)
         }
         // Ordinary TTS and wake acknowledgements both use the current DMA
         // frame for AEC, two-mic confirmation and the recording that follows.
-        bool live_mics = playing || echo_path || wake_reply || (!active && followup_window) ||
+        bool live_mics = playing || echo_path || wake_reply || (!active && dialog_waiting) ||
                          (active && capture_live_mics);
         uint32_t tracking_sound = nav_sound_turn();
         motion_status_t chassis = (local_commands || focus.rms || active || tracking_sound) ?
@@ -1308,14 +1329,43 @@ static void audio_task(void *unused)
         const int16_t *unseparated = voice == audio_buffers->array_output.samples ? audio_buffers->mono : voice;
         int level = voice == audio_buffers->mic_l ? left : voice == audio_buffers->mic_r ? right : pcm_rms(voice, frame);
         int focus_level = unseparated == voice ? level : pcm_rms(unseparated, frame);
-        int mix_rms = 0;
-        if (!active && !playing && !echo_path) {
-            mix_rms = unseparated == audio_buffers->mono ? focus_level : pcm_rms(audio_buffers->mono, frame);
-            voice_noise_sample(&voice_noise, level);
-            voice_noise_sample(&wake_left_noise, left);
-            voice_noise_sample(&wake_right_noise, right);
-            voice_noise_sample(&wake_mix_noise, mix_rms);
+        int mix_rms = unseparated == audio_buffers->mono ? focus_level : pcm_rms(audio_buffers->mono, frame);
+        bool both_above_noise = voice_wake_signal_present(&wake_left_noise, left) &&
+                                voice_wake_signal_present(&wake_right_noise, right);
+        bool aligned = false;
+        if (!playing && !echo_path) {
+            // A delayed pair can cancel in mono before VAD ever opens a name
+            // or follow-up capture. Share the aligned samples with WakeNet.
+            int stronger = left > right ? left : right;
+            int delay = 0;
+            if (both_above_noise && stronger < 1400 && 2 * left <= 3 * right &&
+                2 * right <= 3 * left && 5 * mix_rms < 4 * stronger) {
+                delay = estimate_wake_mix_lag(audio_buffers->mic_l, audio_buffers->mic_r,
+                                              frame, robot_config.mic_spacing_mm);
+            }
+            aligned = pcm_align_wake_mix(&wake_mix, audio_buffers->mic_l, audio_buffers->mic_r,
+                                         frame, delay, audio_buffers->wake_aligned);
+            if (aligned && !moving && unseparated == audio_buffers->mono) {
+                unseparated = audio_buffers->wake_aligned;
+                focus_level = pcm_rms(unseparated, frame);
+                if (voice == audio_buffers->mono || level < focus_level) {
+                    voice = unseparated;
+                    level = focus_level;
+                }
+            }
+        } else {
+            wake_mix = (wake_mix_t){0};
         }
+        if (!active && !playing && !echo_path) {
+            bool raised = !moving && wake_mix_noise.count >= 16 &&
+                (voice_wake_signal_present(&wake_mix_noise, mix_rms) || both_above_noise);
+            if (voice_sample_background(&raised_ms, raised, block_ms)) {
+                voice_noise_sample(&voice_noise, level);
+                voice_noise_sample(&wake_left_noise, left);
+                voice_noise_sample(&wake_right_noise, right);
+                voice_noise_sample(&wake_mix_noise, mix_rms);
+            }
+        } else raised_ms = 0;
         listen_mode_t forced;
         uint32_t old = 0;
         bool reset = false;
@@ -1349,7 +1399,8 @@ static void audio_task(void *unused)
         telemetry.noise_rms = voice_noise.rms;
         telemetry.voice_gate_rms = voice_gate;
         taskEXIT_CRITICAL(&state_lock);
-        bool speech_like = signal_is_speech(voice, input_gap);
+        int vad_floor = !moving && !playing && !echo_path ? voice_wake_gain_floor(&voice_noise) : 0;
+        bool speech_like = signal_is_speech(voice, input_gap, vad_floor);
         input_gap = false;
         prior_speech = speech_like && !echo_path;
         bool voiced = speech_like && level >= voice_gate;
@@ -1376,21 +1427,19 @@ static void audio_task(void *unused)
         bool clean_direction = !playing && !echo_path && allow_voice_trigger;
         speech_observation_t observation = {.rms = clean_direction ? focus_level : 0, .lag = SPEECH_LAG_UNKNOWN};
         int lag;
-        bool bilateral_speech = clean_direction && speech_like && voice_wake_signal_present(&wake_left_noise, left) &&
-                                voice_wake_signal_present(&wake_right_noise, right);
+        bool bilateral_speech = clean_direction && speech_like && both_above_noise;
         bool located_level = focus_level >= voice_gate ||
             (level >= voice_gate && left >= voice_gate / 3 && right >= voice_gate / 3);
-        if (tracking_sound || name_mode || (active && (heard_wake || capture_followup))) {
-            located_level = located_level || bilateral_speech;
-        }
+        located_level = located_level || bilateral_speech;
         if (clean_direction && speech_like && left > 12 && right > 12 && located_level &&
             estimate_speech_lag(audio_buffers->mic_l, audio_buffers->mic_r, frame, robot_config.mic_spacing_mm, &lag)) {
             observation.lag = lag;
             last_direction = direction_from_lag(lag);
             direction_at = now;
         }
-        bool directed_speech = name_mode && dialog_name_direction(focus, observation);
-        if (bilateral_speech && ((active && capture_name_probe) || directed_speech)) voiced = true;
+        bool directed_speech = dialog_name_direction(focus, observation);
+        bool quiet_caller = dialog_soft_speech(focus, observation, bilateral_speech, moving, name_mode, focused_dialog);
+        if (quiet_caller || (bilateral_speech && active && capture_name_probe)) voiced = true;
         if (focus.rms && moving && (!tracking_sound || (name_mode && (chassis.action == LEFT || chassis.action == RIGHT))))
             focus = (speech_focus_t){0};
         if (!active && !playing && echo_path && !wake_reply) {
@@ -1416,12 +1465,9 @@ static void audio_task(void *unused)
             speech_bearing_add(&approach_bearing, tracking_sound, now, observation.lag);
             int lag = speech_approach_lag(&approach_bearing, tracking_sound, now);
             if (lag != SPEECH_LAG_UNKNOWN) {
-                bool near = !moving && observation.lag == 0 && left <= 2 * right && right <= 2 * left &&
+                bool near = !moving && abs(observation.lag) <= 1 && left <= 2 * right && right <= 2 * left &&
                     left >= voice_noise_gate(&wake_left_noise, 550) && right >= voice_noise_gate(&wake_right_noise, 550);
-                float offset = speech_approach_offset(&approach_bearing, lag);
-                float lateral = offset * 343000.0f / (SAMPLE_RATE * robot_config.mic_spacing_mm);
-                int bearing_deg = (int)roundf(asinf(fminf(1.0f, fmaxf(-1.0f, lateral))) * 57.29578f);
-                nav_observe_sound(tracking_sound, bearing_deg, near, now);
+                nav_observe_sound(tracking_sound, speech_angle(&approach_bearing, lag), near, now);
             }
         }
         direction_t live_direction = direction_at && now - direction_at < 950000 ?
@@ -1440,36 +1486,21 @@ static void audio_task(void *unused)
         int wake_floor = voice_wake_gain_floor(&wake_mix_noise);
         const int16_t *wake_input = NULL;
         if (check_keyword) {
-            if (active) {
-                mix_rms = unseparated == audio_buffers->mono ? focus_level : pcm_rms(audio_buffers->mono, frame);
-            }
             wake_mic_channel_t channel = wake_mic_select(&wake_mic, left, right, mix_rms,
                                                         left_wake_floor, right_wake_floor, block_ms);
             wake_input = audio_buffers->mono;
             if (channel == WAKE_MIC_MIX) {
-                int stronger = left > right ? left : right;
-                int lag = 0;
-                // Check for a delay only on a quiet, balanced pair that loses energy in the mix.
-                if (voice_wake_signal_present(&wake_left_noise, left) &&
-                    voice_wake_signal_present(&wake_right_noise, right) && stronger < 1400 &&
-                    2 * left <= 3 * right && 2 * right <= 3 * left && 5 * mix_rms < 4 * stronger) {
-                    lag = estimate_wake_mix_lag(audio_buffers->mic_l, audio_buffers->mic_r,
-                                                frame, robot_config.mic_spacing_mm);
-                }
-                if (pcm_align_wake_mix(&wake_mix, audio_buffers->mic_l, audio_buffers->mic_r,
-                                       frame, lag, audio_buffers->wake_aligned)) {
+                if (aligned) {
                     wake_input = audio_buffers->wake_aligned;
                     int side_floor = left_wake_floor > right_wake_floor ? left_wake_floor : right_wake_floor;
                     if (wake_floor < side_floor) wake_floor = side_floor;
                 }
             } else {
-                wake_mix = (wake_mix_t){0};
                 wake_input = channel == WAKE_MIC_LEFT ? audio_buffers->mic_l : audio_buffers->mic_r;
                 wake_floor = channel == WAKE_MIC_LEFT ? left_wake_floor : right_wake_floor;
             }
         } else {
             wake_mic = (wake_mic_t){0};
-            wake_mix = (wake_mix_t){0};
         }
         bool detected = keyword_detected(wake_input, wake_floor);
         bool keyword = check_keyword && detected;
@@ -1477,10 +1508,10 @@ static void audio_task(void *unused)
         if (keyword && !forced && (!active || !heard_wake)) focus = focus_from_wake(ring, ring_size, block_ms);
         // Compensate weak speech after the designated speaker has woken the
         // device. Keep the normal floor for always-on parking detection.
-        bool quiet_focus = !moving && focus.rms > 0 && focus.rms < 400;
+        bool quiet_focus = !moving && ((focus.rms > 0 && focus.rms < 400) || (quiet_caller && focus_level < 400));
         bool rejected = !forced && speech_focus_rejects(focus, observation, !active);
-        if (directed_speech && bilateral_speech) rejected = false;
-        bool quiet_tail = active && voiced && !forced && !moving &&
+        if (quiet_caller) rejected = false;
+        bool quiet_tail = active && voiced && !forced && !moving && !quiet_caller &&
             speech_focus_quiet_tail(focus, observation, quiet_ms);
         if (active) {
             if (capture_name_probe && !focus.located && capture_ms < 380 && voiced) {
@@ -1598,7 +1629,8 @@ static void audio_task(void *unused)
                 bool call_approach = candidate == VOICE_CMD_APPROACH || candidate == VOICE_CMD_NAMED_APPROACH ||
                                      candidate == VOICE_CMD_CALL_APPROACH;
                 if (call_approach && bearing == DIR_UNKNOWN) {
-                    bearing = direction_from_lag(speech_approach_lag(&command_bearing, active, speech_end));
+                    lag = speech_approach_lag(&command_bearing, active, speech_end);
+                    bearing = direction_from_lag(lag);
                 }
                 if (whole != DIR_UNKNOWN && whole != bearing &&
                     !(call_approach && whole == DIR_CENTER &&
@@ -1628,9 +1660,14 @@ static void audio_task(void *unused)
                              (address == NAME_IGNORE && command != VOICE_CMD_STOP && command != VOICE_CMD_EMERGENCY))
                         command = VOICE_CMD_NONE;
                 }
+                int angle = bearing == DIR_UNKNOWN ? 0 : speech_angle(&command_bearing, lag);
                 taskENTER_CRITICAL(&state_lock);
                 telemetry.listening = false;
                 bool same = turn_id == active;
+                if (same) {
+                    bearing_turn = active;
+                    bearing_degrees = angle;
+                }
                 bool accepted_name = named_turn && address != NAME_IGNORE;
                 if (same && accepted_name) dialog_active = true;
                 if (same && capture_name_probe && accepted_name) ++telemetry.name_captures;
@@ -1659,7 +1696,7 @@ static void audio_task(void *unused)
                 taskEXIT_CRITICAL(&state_lock);
                 if (accepted_name && !focus.located && lag != SPEECH_LAG_UNKNOWN) {
                     focus.located = true;
-                    focus.lag = lag;
+                    focus.lag = (int)roundf(speech_approach_offset(&command_bearing, lag));
                 }
                 // Standalone wake can end with enough voiced tail to look
                 // like a follow-up. Offline, give an explicit wake one more
@@ -1676,7 +1713,7 @@ static void audio_task(void *unused)
                                 .followup = capture_followup, .name_confirmed = accepted_name && address == NAME_CHAT,
                                 .tail_ms = quiet_ms > 640 ? quiet_ms - 640 : 0, .wake_at_ms = wake_at_ms};
                 if (command != VOICE_CMD_NONE) {
-                    cloud_local_voice_command(active, command, end.direction);
+                    cloud_local_voice_command(active, command, end.direction, match.move);
                 } else if (wake_only) {
                     taskENTER_CRITICAL(&state_lock);
                     int64_t ack_at = esp_timer_get_time();
@@ -1750,7 +1787,7 @@ static void audio_task(void *unused)
                     uint32_t id = turn_id = next_turn_locked();
                     taskEXIT_CRITICAL(&state_lock);
                     if (previous) send_event(UP_INTERRUPT, previous, DIR_UNKNOWN);
-                    cloud_local_voice_command(id, recognized, live_direction);
+                    cloud_local_voice_command(id, recognized, live_direction, VOICE_MOVE_AUTO);
                     ring_size = 0;
                     continue;
                 }
@@ -1828,7 +1865,7 @@ static void audio_task(void *unused)
             turn_id = 0;
             dialog_window = (dialog_window_t){0};
             response_pending = false;
-            dialog_hands_free = capture_hands_free = hands_free;
+            dialog_hands_free = capture_hands_free = hands_free || (next_question && dialog_hands_free);
             capture_name_probe = name_probe;
             capture_cross_speech = false;
             capture_local = local_commands && !forced && (!voice_barge || reply_command);
@@ -1846,7 +1883,7 @@ static void audio_task(void *unused)
                 telemetry.listening = true;
             }
             taskEXIT_CRITICAL(&state_lock);
-            if (!hands_free && !name_probe) control_voice_capture();
+            if (!capture_hands_free && !name_probe) control_voice_capture();
             if (!next_question && (previous || echo_path)) send_event(UP_INTERRUPT, previous, DIR_UNKNOWN);
             if (new_wake && !active && audio_volume()) {
                 audio_wake_feedback();
@@ -1865,7 +1902,7 @@ static void audio_task(void *unused)
                     if (forced) ++direction_votes[frame_direction];
                 }
                 uplink_t wake_packet = {.type = UP_WAKE, .id = active, .direction = direction,
-                                        .hands_free = hands_free, .named_capture = name_probe || (name_mode && capture_followup),
+                                        .hands_free = capture_hands_free, .named_capture = name_probe || (name_mode && capture_followup),
                                         .asr_only = forced == LISTEN_ASR_ONLY || forced == LISTEN_ASR_COMPARE,
                                         .compare_asr = forced == LISTEN_ASR_COMPARE,
                                         .keep_unseparated = unseparated_preroll != NULL};

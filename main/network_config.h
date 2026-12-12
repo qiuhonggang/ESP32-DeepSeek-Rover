@@ -7,12 +7,14 @@
 #define ROVER_DEFAULT_PASSWORD "123456"
 #define ROVER_CONSOLE_HOSTNAME "xiaozhi"
 #define ROVER_CONSOLE_URL "http://" ROVER_CONSOLE_HOSTNAME ".local"
+enum { DEFAULT_MIC_SPACING_MM = 100 };
+typedef enum { CONFIG_CURRENT, CONFIG_RESAVE, CONFIG_LEGACY_CREDENTIALS } config_migration_t;
 
 // False when saved calibrations could not be reliably read on this boot.
 bool network_config_trusted(void);
 
 // NOT_FOUND means that both stores were checked and the rover is new.
-esp_err_t network_config_read(robot_config_t *config, bool legacy_available, bool *needs_save,
+esp_err_t network_config_read(robot_config_t *config, bool legacy_available, config_migration_t *migration,
                               bool *invalid_api_key);
 esp_err_t network_config_write(const robot_config_t *config);
 bool network_config_api_key_valid(const char *token, size_t capacity);

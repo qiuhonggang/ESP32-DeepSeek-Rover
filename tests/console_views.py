@@ -21,10 +21,53 @@ async def main():
         errors, calls, commands, password_requests = [], [], [], []
         page.on("pageerror", lambda err: errors.append(str(err)))
         slow_status = False
+        remote_sim = None
+        sockets, remote_jobs = [], []
         hold_started = asyncio.Event()
         started = monotonic()
         config = dict(speed=180, volume=28, stop_cm=20, wifi_limit=4, wifi_networks=[],
                       polarity=[1]*4, wake_options=["你好"], wake_choice=0)
+
+        def rover_time():
+            return int(5000 + (monotonic() - started) * 1000)
+
+        async def remote_socket(socket):
+            sockets.append(socket)
+
+            async def receive(message):
+                command = json.loads(message)
+                assert command.pop("key") == "123456"
+                cmd = command["cmd"]
+                reply = dict(session=command.get("session", 0), seq=command.get("seq", 0),
+                             epoch=fixtures["remote"]["nav"]["remote_epoch"], time=rover_time(), error="")
+                if cmd == "remote_sync":
+                    return socket.send(json.dumps(reply))
+                commands.append(command)
+                state = remote_sim
+                if state is not None:
+                    if cmd in ("remote_start", "remote_update"):
+                        state.update(expires=command["issued_ms"] + 270, session=command["session"])
+                        if state.get("delay_start") and cmd == "remote_start":
+                            await asyncio.sleep(.26)
+                    elif cmd == "remote_keep":
+                        if state["offline"]:
+                            return
+                        deadline = command["issued_ms"] + 270
+                        if command["session"] != state["session"] or reply["time"] >= min(state["expires"], deadline):
+                            state["expired"] += 1
+                            reply["error"] = "remote_expired"
+                        else:
+                            state["expires"] = max(state["expires"], deadline)
+                            state["keeps"] += 1
+                        if state["drop_next"]:
+                            state["drop_next"] = False
+                            return
+                        await asyncio.sleep(.22 if state.get("delay_start") else .18)
+                    elif cmd == "remote_stop":
+                        state.update(session=None, expires=0)
+                socket.send(json.dumps(reply))
+
+            socket.on_message(lambda message: remote_jobs.append(asyncio.create_task(receive(message))))
 
         async def route(req):
             path = urlsplit(req.request.url)
@@ -38,7 +81,7 @@ async def main():
                 supplied = (await req.request.all_headers()).get("x-console-key", "")
                 password_requests.append((supplied, req.request.post_data_json))
                 return await req.fulfill(status=401 if supplied == "wrong-password" else 200, body="test")
-            stamp = lambda: {"X-Rover-Time": str(int(5000 + (monotonic() - started)*1000))}
+            stamp = lambda: {"X-Rover-Time": str(rover_time())}
             if path.path == "/api/control":
                 command = req.request.post_data_json
                 commands.append(command)
@@ -55,10 +98,14 @@ async def main():
             if slow_status and view == "remote":
                 hold_started.set()
                 await asyncio.sleep(.8)
+            if remote_sim is not None and view == "remote" and remote_sim["fail_status"]:
+                remote_sim["fail_status"] = False
+                return await req.fulfill(status=503, body="test status failure")
             name = "map_first" if view == "map" and "map_id" not in params else view
             await req.fulfill(json=fixtures[name], headers=stamp())
 
         await page.route("**/*", route)
+        await page.route_web_socket("**/api/remote", remote_socket)
         await page.goto("http://rover.test/")
         await page.locator("#key").fill("123456")
         await page.locator("#login button").click()
@@ -77,8 +124,14 @@ async def main():
         fixtures["voice_detail"].update(wake_ready=True, unseparated_wakes=4, wake_cue=3)
         await expect(page.locator("#wake")).to_contain_text("WakeNet 命中 4 次 · 提示音入队 3 次")
         fixtures["voice_detail"]["key_set"] = True
-        fixtures["voice_detail"]["cloud"].update(phase="flash_stream_timeout")
+        fixtures["voice_detail"]["cloud"].update(
+            phase="flash_stream_timeout", endpoint_ms=520, queue_ms=19, asr_ms=770, asr_requests=2,
+            asr_connect_ms=145, asr_upload_ms=120, asr_headers_ms=499, intent_ms=360, http_reused=True, asr_reused=True)
         await expect(page.locator("#cloud")).to_have_text("Flash 长时间没有返回新文字")
+        await expect(page.locator("#stream_timings")).to_contain_text("收音收尾 520 ms · 排队 19 ms")
+        await expect(page.locator("#stream_timings")).to_contain_text("2 次请求，建连 145，上传 120，等响应 499 ms")
+        await expect(page.locator("#stream_timings")).to_contain_text("动作判断 360 ms")
+        await expect(page.locator("#stream_timings")).to_contain_text("语音识别复用 HTTPS")
         fixtures["voice_detail"]["cloud"].update(phase="tts_stream_incomplete", tts_path="deepseek_http", tts_retried=True)
         await expect(page.locator("#cloud")).to_contain_text("语音流未完整返回")
         await expect(page.locator("#stream_timings")).to_contain_text("已尝试 HTTP 重新播报")
@@ -96,6 +149,9 @@ async def main():
         recheck = next(c for c in commands if c["cmd"] == "recheck_map")
         assert isinstance(recheck["epoch"], int) and isinstance(recheck["issued_ms"], int)
         await page.locator("#tab-diag").click()
+        fixtures["diag"]["motor"]["last_wheel_pwm"] = [-115, 0, 0, 0]
+        await page.evaluate("refresh()")
+        await expect(page.locator("#diag_wheel_output")).to_have_text("-115 / 0 / 0 / 0")
         await page.locator("#read_resources").click()
         await expect(page.locator("#heap_internal")).to_contain_text("64.0 KiB")
         await page.locator("#tab-settings").click()
@@ -140,6 +196,61 @@ async def main():
         await page.locator("#remote [data-command=stop]").click()
         slow_status = False
         await page.wait_for_function("!remoteHold")
+        assert {c["cmd"] for c in commands} >= {"remote_start", "remote_keep", "remote_stop", "emergency", "stop"}
+        assert len({c["session"] for c in commands if c["cmd"].startswith("remote_")}) == 1
+
+        # Keep the pointer held across a lost keep request, delayed replies and a failed status read.
+        await page.wait_for_function("!pending")
+        remote_sim = dict(session=None, expires=0, drop_next=True, offline=False,
+                          keeps=0, expired=0, fail_status=False)
+        start = len(commands)
+        box = await forward.bounding_box()
+        await page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        await page.mouse.down()
+        await asyncio.sleep(.3)
+        remote_sim["fail_status"] = True
+        remote_sim["drop_next"] = True
+        await page.evaluate("void refresh()")
+        await asyncio.sleep(2.7)
+        assert remote_sim["keeps"] >= 30 and not remote_sim["expired"], remote_sim
+        assert not remote_sim["fail_status"]
+        await expect(forward).to_have_attribute("aria-pressed", "true")
+        assert not any(c["cmd"] == "remote_stop" for c in commands[start:])
+        await page.mouse.up()
+        await expect(forward).to_have_attribute("aria-pressed", "false")
+        for _ in range(20):
+            if remote_sim["session"] is None:
+                break
+            await asyncio.sleep(.02)
+        assert remote_sim["session"] is None
+        released = len(commands)
+        await asyncio.sleep(.35)
+        assert not any(c["cmd"] == "remote_keep" for c in commands[released:])
+
+        # A normally delivered reverse start with a 260 ms reply no longer hits the HTTP cutoff.
+        reverse = page.locator("[data-remote=move_backward]")
+        remote_sim.update(delay_start=True)
+        await page.keyboard.down("ArrowDown")
+        await asyncio.sleep(.55)
+        await expect(reverse).to_have_attribute("aria-pressed", "true")
+        assert not remote_sim["expired"] and len(sockets) == 1
+        fixtures["remote"]["motor"]["last_wheel_pwm"] = [-115, -115, -115, -115]
+        await page.keyboard.up("ArrowDown")
+        await page.evaluate("refresh()")
+        await expect(page.locator("#remote_output")).to_contain_text("-115 / -115 / -115 / -115")
+
+        # A complete interruption ends the hold and cannot trigger a new start while still held.
+        remote_sim.update(offline=True, delay_start=False)
+        start = len(commands)
+        await page.keyboard.down("ArrowUp")
+        await expect(page.locator("#remote_error")).to_contain_text("续期", timeout=2000)
+        await expect(forward).to_have_attribute("aria-pressed", "false")
+        await asyncio.sleep(.35)
+        assert sum(c["cmd"] == "remote_start" for c in commands[start:]) == 1
+        assert any(c["cmd"] == "remote_stop" for c in commands[start:])
+        await page.keyboard.up("ArrowUp")
+        remote_sim = None
+
         # The rover can take the physical gamepad while the modal is open.
         fixtures["remote"]["nav"].update(mode="remote", remote="gamepad")
         await page.evaluate("refresh()")
@@ -147,8 +258,6 @@ async def main():
         await expect(page.locator("#remote_state")).to_contain_text("手柄控制中")
         await page.locator("#close_remote").click()
         await page.wait_for_function("!pending && !remoteDialog.open")
-        assert {c["cmd"] for c in commands} >= {"remote_start", "remote_keep", "remote_stop", "emergency", "stop"}
-        assert len({c["session"] for c in commands if c["cmd"].startswith("remote_")}) == 1
         delays = await page.evaluate("""() => {
           activeUntil = 0;
           return ['drive','map','diag','voice','settings','remote'].map(scope => pollDelay(scope, {}))
@@ -205,9 +314,10 @@ async def main():
             ("", {"new_password": "recovered-password"}),
         ]
         assert not errors, errors
+        await asyncio.gather(*remote_jobs)
         await browser.close()
         print("PASS Chrome: browser clock recovery, page projections, cached map, voice details, resource snapshot, polling intervals, "
-              "slow status during remote renew/release, stop, emergency, gamepad ownership, hidden/visible timers, password change and recovery")
+              "remote jitter, release, link loss, stop, emergency, gamepad ownership, hidden/visible timers, password change and recovery")
 
 
 asyncio.run(main())

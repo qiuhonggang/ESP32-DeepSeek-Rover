@@ -2,6 +2,13 @@
 #include <math.h>
 #include <string.h>
 
+int mic_bearing_degrees(float lag, int spacing_mm)
+{
+    if (spacing_mm <= 0) return 0;
+    float lateral = lag * 343000.0f / (SAMPLE_RATE * spacing_mm);
+    return (int)roundf(asinf(fminf(1.0f, fmaxf(-1.0f, lateral))) * 57.29578f);
+}
+
 static int32_t highpass_sample(pcm_highpass_t *filter, int16_t input)
 {
     // A first-order high-pass at about 110 Hz at 16 kHz. Reject DC and low rumble.
@@ -165,7 +172,7 @@ void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)
 
 void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms)
 {
-    const int max_gain_q8 = 640; // 2.5x, with the usual PCM peak protection.
+    const int onset_gain_q8 = 640;
     int level = pcm_rms(pcm, count);
     int transition = floor_rms / 4;
     if (transition > 32) transition = 32;
@@ -173,7 +180,14 @@ void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms)
     if (level <= 0 || level <= start || level >= 1400) return;
     // Ramp into the boost around the noise-relative floor instead of applying
     // the full gain to an entire frame as soon as it crosses the threshold.
-    int limit = level >= floor_rms ? max_gain_q8 : 256 + (max_gain_q8 - 256) * (level - start) / transition;
+    int limit = onset_gain_q8;
+    if (level < floor_rms) {
+        limit = 256 + (onset_gain_q8 - 256) * (level - start) / transition;
+    } else if (floor_rms > 0 && floor_rms < 280) {
+        int excess = level - floor_rms;
+        if (excess > floor_rms) excess = floor_rms;
+        limit += (6 * 256 - onset_gain_q8) * excess / floor_rms;
+    }
     raise_pcm_level(pcm, count, level, limit);
 }
 

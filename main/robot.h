@@ -23,9 +23,11 @@ typedef enum {
     SRC_ROAM_BACKTRACK
 } motion_source_t;
 typedef enum { STOP, FORWARD, BACK, LEFT, RIGHT, WIGGLE } action_t;
+typedef enum { VOICE_MOVE_AUTO, VOICE_MOVE_FINE, VOICE_MOVE_FACE } voice_move_t;
 typedef enum { DIR_UNKNOWN, DIR_LEFT, DIR_CENTER, DIR_RIGHT } direction_t;
 typedef enum { MOTION_IDLE, MOTION_RUNNING, MOTION_DONE, MOTION_ABORTED } motion_result_t;
 enum { APPROACH_MAX_PWM = 145, MOTOR_MAX_PWM = 255 };
+enum { MOTION_MIN_MS = 80, VOICE_NORMAL_PWM = 200, VOICE_FORWARD_MAX_MS = 3000, VOICE_BACK_MAX_MS = 720 };
 enum { ROAM_BACKOFF_MS = 180, ROAM_BACKOFF_PWM = 115 };
 typedef enum {
     PLAYBACK_NONE, PLAYBACK_COMPLETE, PLAYBACK_WAKE_WORD, PLAYBACK_MANUAL,
@@ -56,6 +58,7 @@ typedef struct {
     sonar_state_t sonar;
     uint32_t measurement, ticket;
     int echo_us, sample_age_ms, wheel, pwm, duration_ms, elapsed_ms;
+    int last_wheel_pwm[4];
     const char *stop_reason;
     motion_result_t result;
     action_t action, last_action;
@@ -98,9 +101,27 @@ typedef struct {
 
 extern robot_config_t robot_config;
 
+static inline int voice_forward_room_cm(int cm)
+{
+    int room = cm - sonar_voice_clearance(robot_config.stop_cm);
+    // Do not round a near-wall move up to the motor's minimum pulse.
+    if (room * robot_config.step_ms < MOTION_MIN_MS * robot_config.cell_cm) return 0;
+    return room;
+}
+
+// The chassis has no encoders. Scale its measured time per cell by the
+// ratio between calibration and actual drive PWM.
+static inline int voice_travel_ms(int cm, int pwm)
+{
+    int calibrated = robot_config.nav_speed;
+    if (calibrated > robot_config.speed) calibrated = robot_config.speed;
+    if (robot_config.cell_cm <= 0 || pwm <= 0) return 0;
+    return robot_config.step_ms * cm * calibrated / (robot_config.cell_cm * pwm);
+}
+
 void motion_start(void);
 uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_source_t source, int wheel);
-bool motion_renew(uint32_t ticket);
+bool motion_renew(uint32_t ticket, int steering);
 uint32_t motion_drive(uint32_t ticket, drive_target_t target, int64_t deadline, motion_source_t source);
 bool motion_drive_keep(uint32_t ticket, int64_t deadline);
 bool motion_arm(bool startup);
@@ -137,6 +158,8 @@ void audio_interrupt(void);
 void audio_network_lost(void);
 void audio_cancel_turn(uint32_t id);
 bool audio_turn_is_current(uint32_t id);
+int audio_turn_bearing(uint32_t id);
+int mic_bearing_degrees(float lag, int spacing_mm);
 bool audio_prepare_playback_retry(uint32_t id);
 void audio_offer_followup(uint32_t id);
 void audio_recover_playback(uint32_t id);

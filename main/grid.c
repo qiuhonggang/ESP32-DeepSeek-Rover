@@ -147,9 +147,9 @@ static uint16_t heap_pop(grid_route_workspace_t *work)
     return minimum;
 }
 
-bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, const cell_pos_t *goal,
-                     const uint8_t *skipped, grid_travel_time_t travel,
-                     grid_route_workspace_t *work, grid_route_t *route)
+static bool find_route(const grid_t *grid, cell_pos_t start, heading_t facing, const cell_pos_t *goal,
+                       const uint8_t *visits, const uint8_t *skipped, grid_travel_time_t travel,
+                       grid_route_workspace_t *work, grid_route_t *route)
 {
     if (grid_get(grid, start) != CELL_FREE || (goal && grid_get(grid, *goal) != CELL_FREE)) return false;
     for (int i = 0; i < GRID_STATES; ++i) {
@@ -174,7 +174,7 @@ bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, con
             return true;
         }
         uint8_t unavailable = skipped ? skipped[index] : 0;
-        uint8_t pending = goal ? 0 : grid_pending_scans(grid, cell, unavailable);
+        uint8_t pending = goal || visits ? 0 : grid_pending_scans(grid, cell, unavailable);
         for (unsigned i = 0; i < GRID_HEADINGS; ++i) {
             heading_t direction = grid_heading_by_turn(arrival, i);
             uint32_t oriented = elapsed + grid_turn_time(arrival, direction, travel);
@@ -184,9 +184,19 @@ bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, con
             }
             if (unavailable & (1u << direction)) continue;
             cell_pos_t neighbor = grid_offset(cell, direction);
-            if (grid_get(grid, neighbor) != CELL_FREE) continue;
-            uint16_t next = index_of(neighbor) * GRID_HEADINGS + direction;
+            cell_t kind = grid_get(grid, neighbor);
+            if (kind == CELL_BLOCKED) continue;
             uint32_t cost = oriented + travel.step_ms;
+            // Roaming may approach an unknown cell, but can never plan through it.
+            if (visits && !visits[index_of(neighbor)]) {
+                if (cost < best) {
+                    best = cost;
+                    *route = (grid_route_t){.step = state == root ? neighbor : first, .target = neighbor};
+                }
+                continue;
+            }
+            if (kind != CELL_FREE) continue;
+            uint16_t next = index_of(neighbor) * GRID_HEADINGS + direction;
             if (cost >= best || cost >= work->cost[next]) continue;
             work->cost[next] = cost;
             work->first_heading[next] = state == root ? direction : work->first_heading[state];
@@ -194,4 +204,18 @@ bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, con
         }
     }
     return best != UINT32_MAX;
+}
+
+bool grid_find_route(const grid_t *grid, cell_pos_t start, heading_t facing, const cell_pos_t *goal,
+                     const uint8_t *skipped, grid_travel_time_t travel,
+                     grid_route_workspace_t *work, grid_route_t *route)
+{
+    return find_route(grid, start, facing, goal, NULL, skipped, travel, work, route);
+}
+
+bool grid_find_unvisited(const grid_t *grid, cell_pos_t start, heading_t facing, const uint8_t *visits,
+                         const uint8_t *skipped, grid_travel_time_t travel,
+                         grid_route_workspace_t *work, grid_route_t *route)
+{
+    return find_route(grid, start, facing, NULL, visits, skipped, travel, work, route);
 }

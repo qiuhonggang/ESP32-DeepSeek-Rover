@@ -27,6 +27,7 @@ typedef enum {
 typedef struct {
     voice_command_t command, graph_command;
     action_t refused_action;
+    voice_move_t move;
     int score, graph_score, syllables;
     bool raw_match, done;
     unsigned processed, submitted, voiced_at_match_ms, voiced_after_match_ms;

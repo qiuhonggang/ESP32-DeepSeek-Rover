@@ -26,6 +26,12 @@ static inline bool sonar_obstacle(sonar_state_t state, int cm, int minimum_cm)
     return state == SONAR_DISTANCE && cm < minimum_cm;
 }
 
+static inline int sonar_voice_clearance(int stop_cm)
+{
+    // Allow for another range sample and braking when approaching a target.
+    return stop_cm + 8;
+}
+
 static inline int sonar_approach_clearance(int stop_cm)
 {
     int clearance = stop_cm + 8;

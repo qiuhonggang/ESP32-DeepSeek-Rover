@@ -207,7 +207,8 @@ static void drive_intent(const char *text, intent_t *intent)
         for (size_t i = 0; verbs[i]; ++i) {
             const char *amount = consume(direction ? direction : heading, verbs[i]);
             if (amount && drive_suffix(amount, true)) {
-                *intent = (intent_t){.type = INTENT_DRIVE, .action = FORWARD, .pace = prefix_pace, .direct = true};
+                *intent = (intent_t){.type = INTENT_DRIVE, .action = FORWARD, .pace = prefix_pace,
+                                     .move = VOICE_MOVE_FINE, .direct = true};
                 return;
             }
         }
@@ -236,6 +237,8 @@ static void drive_intent(const char *text, intent_t *intent)
             intent->type = INTENT_DRIVE;
             intent->action = moves[i].action;
             intent->pace = prefix_pace ? prefix_pace : suffix_pace;
+            // Test the distance suffix only after consuming pace words like 快一点.
+            if (drive_suffix(suffix, true) || strstr(moves[i].phrase, "挪")) intent->move = VOICE_MOVE_FINE;
             intent->direct = true;
             return;
         }
@@ -637,10 +640,29 @@ static bool negates_action(const char *transcript)
     return false;
 }
 
+bool intent_story_topic(const char *text)
+{
+    static const char *const words[] = {"故事", "童话", "讲个寓言", "讲一个寓言", NULL};
+    return contains_any(text, words);
+}
+
+bool intent_story_followup(const char *text)
+{
+    static const char *const words[] = {
+        "接着讲", "接着说", "继续讲", "继续说", "讲下去", "往下讲", "往下说", "再讲一个",
+        "再讲个", "再讲一遍", "再讲一次", "再讲一段", "讲长点", "讲长一点", "讲短点", "讲短一点",
+        "后来呢", "然后呢", "再后来", "接下来呢", "接着呢", NULL,
+    };
+    static const char *const another[] = {"再来一个", "再来一个。", "换一个", "换一个。", NULL};
+    return contains_any(text, words) || in(text, another);
+}
+
 bool intent_model_candidate(const char *transcript, intent_t parsed)
 {
     if (!transcript || !*transcript || parsed.conflicting || parsed.feedback ||
         definitely_not_action(transcript) || negates_action(transcript)) return false;
+    // A character moving in a story is not a command to the chassis.
+    if (parsed.type == INTENT_CHAT && (intent_story_topic(transcript) || intent_story_followup(transcript))) return false;
     // Free conversation can start streaming immediately. Only pay for a
     // separate classifier if the request might actually operate the rover.
     static const char *const actions[] = {
@@ -730,7 +752,13 @@ intent_t intent_from_model(const char *transcript, intent_t parsed, const char *
         action_t motion = motions[i].motion;
         bool recognized = parsed.type == INTENT_DRIVE && parsed.action == motion;
         if (!recognized && (parsed.type != INTENT_CHAT || !supports_model_motion(transcript, motion))) return no_action;
-        return (intent_t){.type = INTENT_DRIVE, .action = motion, .pace = speed};
+        voice_move_t move = parsed.move;
+        if (!recognized) {
+            static const char *const small[] = {"一小步", "一下", "稍微", "微调", "挪", "蹭", NULL};
+            if (contains_any(transcript, small) || (strstr(transcript, "一点") &&
+                !strstr(transcript, "快一点") && !strstr(transcript, "慢一点"))) move = VOICE_MOVE_FINE;
+        }
+        return (intent_t){.type = INTENT_DRIVE, .action = motion, .pace = speed, .move = move};
     }
     if (!strcmp(action, "approach") && (parsed.type == INTENT_CHAT || parsed.type == INTENT_GOTO ||
         parsed.type == INTENT_APPROACH) &&

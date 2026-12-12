@@ -61,7 +61,8 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
 .remote-dialog{width:min(100% - 24px,380px);max-height:calc(100dvh - 24px);padding:22px;overflow:auto;background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:14px}
 .remote-dialog::backdrop{background:#10251cc9}.remote-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.remote-header h2{margin:0}
 .remote-pad{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". forward ." "left stop right" ". backward .";gap:6px;margin:12px 0}
-.remote-pad button{padding:5px 3px;min-height:60px}.remote-pad [data-remote] span{display:block;font-size:21px;line-height:1}.remote-pad [data-remote=move_forward]{grid-area:forward}.remote-pad [data-remote=move_backward]{grid-area:backward}.remote-pad [data-remote=turn_left]{grid-area:left}.remote-pad [data-remote=turn_right]{grid-area:right}.remote-pad [data-command=stop]{grid-area:stop}[data-remote]{touch-action:none;user-select:none}[data-remote][aria-pressed=true]{background:var(--mint)}
+.remote-pad button{padding:5px 3px;min-height:60px}.remote-pad [data-remote] span{display:block;font-size:21px;line-height:1}.remote-pad [data-remote=move_forward]{grid-area:forward}.remote-pad [data-remote=move_backward]{grid-area:backward}.remote-pad [data-remote=turn_left]{grid-area:left}.remote-pad [data-remote=turn_right]{grid-area:right}.remote-pad [data-command=stop]{grid-area:stop}
+[data-remote]{touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}[data-remote][aria-pressed=true]{background:var(--mint)}
 @media(max-width:780px){#panel{grid-template-columns:minmax(0,1fr);gap:0}.view-nav{z-index:2;grid-auto-flow:column;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;background:var(--bg);padding:8px 0;border-bottom:1px solid var(--line)}.view-nav button{text-align:center;padding:5px 0}.view-nav button[aria-current]::before{display:none}.page-head{min-height:92px;top:61px}.mast{min-height:62px}}
 @media(max-width:560px){.map-layout{grid-template-columns:minmax(0,1fr)}.columns,.drive-layout{grid-template-columns:minmax(0,1fr);gap:0}.drive-status{min-height:83px}.drive-deck h2{margin-bottom:4px}.vehicle{right:15%;top:7%;transform:scale(.8) rotate(22deg)}.page-head{gap:5px}.safety{gap:5px}.safety button{padding-inline:9px}.mast-meta{gap:8px}.mast-meta span{font-size:11px}.brand{font-size:19px;gap:7px}.brandmark{width:28px;height:28px}.threshold{margin-top:7px}dl{grid-template-columns:96px minmax(0,1fr)}}
 </style>
@@ -228,6 +229,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
           <button data-wheel="2" data-command="wheel_test">左后</button>
           <button data-wheel="3" data-command="wheel_test">右后</button>
         </div>
+        <p class="small mono">最近四轮 PWM（左前/右前/左后/右后） <span id="diag_wheel_output">—</span></p>
       </div>
       <div class="test-group">
         <h3>整车短动</h3>
@@ -331,6 +333,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
   </div>
   <p id="remote_hint" class="small">按住屏幕按钮或键盘方向键，松开停车。</p>
   <p id="remote_state" role="status">等待设备</p>
+  <p id="remote_output" class="small mono" hidden></p>
   <p id="remote_error" class="remote-error" role="alert" hidden></p>
   <div class="remote-pad" role="group" aria-label="行驶方向">
     <button type="button" data-remote="move_forward" disabled><span aria-hidden="true">↑</span>前进</button>
@@ -358,8 +361,14 @@ let sonarHistory = [], lastMeasurement = null;
 let lastVolume = null, volumePending = false;
 let remoteHold = null, remoteEpoch = 0;
 let remoteClock = null;
+let remoteChannel = null, remoteRetryAt = 0, remoteStatus = null;
 let statusSequence = 0, lastStatusSequence = 0;
-const remoteRequestMs = 240, remoteRenewMs = 55;
+const remoteRenewMs = 55, remoteConfirmMs = 350;
+const remoteErrors = {remote_locked:'电机已锁定，请先启用。',
+  remote_blocked:'前方有近距离障碍，可以后退。',
+  remote_echo:'测距信号异常或采样过期，暂时只能后退。',
+  remote_expired:'车端已停止遥控续期，请松手后重新按住。',
+  remote_unavailable:'遥控暂不可用，请检查当前模式和 PWM。'};
 try { key = sessionStorage.getItem('rover-key') || ''; } catch {}
 const headings = ['上','右','下','左'];
 const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐',stopped:'已停车',exploring:'正在探索',planning:'正在规划',
@@ -608,13 +617,19 @@ function renderSonar(s, scope) {
   }
 }
 function renderRemote(s) {
+  remoteStatus = s;
+  connectRemoteChannel();
   const motor = s.motor;
   show('remote_state', motor.output_fault ? '电机输出异常' : !s.armed ? '电机已锁定' :
     remoteHold ? (actions[remoteHold.button.dataset.remote] || '遥控中') :
     s.nav.remote === 'gamepad' ? 'Switch 2 Pro 手柄控制中' :
+    !remoteChannel?.ready ? '正在连接遥控通道' :
     s.nav.mode === 'idle' && motor.braking ? '正在刹车，可以换向' :
-    navLabels[s.nav.message] || s.nav.message);
-  const remoteAvailable = remoteEpoch && s.armed && !motor.output_fault &&
+    motorStops[motor.stop_reason] || navLabels[s.nav.message] || s.nav.message);
+  const output = motor.last_wheel_pwm;
+  byId('remote_output').hidden = !output;
+  if (output) show('remote_output', '最近四轮 PWM（左前/右前/左后/右后） ' + output.join(' / '));
+  const remoteAvailable = remoteChannel?.ready && remoteEpoch && s.armed && !motor.output_fault &&
     ((s.nav.mode === 'remote' && s.nav.remote === 'web') ||
      (s.nav.mode === 'idle' && motor.result !== 'running'));
   document.querySelectorAll('[data-remote]').forEach(button => {
@@ -657,6 +672,7 @@ function renderMotor(s, scope) {
   } else if (scope === 'diag') {
     byId('test_direction').dataset.forwardBlocked = String(s.blocked);
     byId('test_direction').dataset.motorAvailable = String(available);
+    show('diag_wheel_output', motor.last_wheel_pwm?.join(' / ') || '—');
     updateWheelButtons();
     buttons('[data-drive]', !available);
     if (available && s.blocked) buttons('[data-drive]:not([data-command=move_backward])', true);
@@ -714,12 +730,17 @@ function renderVoiceDetails(s, cloud) {
     ttsPaths[cloud.tts_path],
     cloud.tts_retried && '已尝试 HTTP 重新播报',
     cloud.first_play_ms && (cloud.asr_ms ? '说完→I²S ' : '开始→I²S ') + cloud.first_play_ms + ' ms',
-    cloud.asr_ms && 'ASR ' + cloud.asr_ms + ' ms',
+    cloud.endpoint_ms && '收音收尾 ' + cloud.endpoint_ms + ' ms',
+    cloud.queue_ms > 10 && '排队 ' + cloud.queue_ms + ' ms',
+    cloud.asr_ms && '语音识别 ' + cloud.asr_ms + ' ms' +
+      (cloud.asr_requests ? '（' + (cloud.asr_requests > 1 ? cloud.asr_requests + ' 次请求，' : '') +
+       '建连 ' + cloud.asr_connect_ms + '，上传 ' + cloud.asr_upload_ms + '，等响应 ' + cloud.asr_headers_ms + ' ms）' : ''),
+    cloud.intent_ms && '动作判断 ' + cloud.intent_ms + ' ms',
     cloud.flash_first_ms && 'Flash 首段 ' + cloud.flash_first_ms + ' ms',
     cloud.flash_complete_ms && 'Flash 完成 ' + cloud.flash_complete_ms + ' ms',
     cloud.tts_ws_ms && 'TTS 建连 ' + cloud.tts_ws_ms + ' ms',
     cloud.tts_first_ms && 'TTS 首帧 ' + cloud.tts_first_ms + ' ms',
-    cloud.http_reused && '复用 HTTPS',
+    cloud.http_reused && (cloud.asr_reused ? '语音识别复用 HTTPS' : '复用 HTTPS'),
   ].filter(Boolean);
   show('stream_timings', stages.join(' · ') || '—');
   show('token_usage', cloud.prompt_tokens >= 0 && cloud.completion_tokens >= 0 ?
@@ -880,6 +901,8 @@ async function refresh() {
   catch (error) {
     if (poll.abort.signal.aborted || pending !== poll) return;
     if (!online) { if (byId('panel').hidden && error.message.includes('密码')) notice(error.message, true); return; }
+    // Status polling is independent of the fast dead-man input channel.
+    if (scope === 'remote' && remoteHold) return;
     remoteClock = null;
     byId('link_dot').removeAttribute('data-online');
     show('debug_link', error.message.includes('内存') ? '设备内存不足，状态读取失败' : '连接中断');
@@ -989,6 +1012,7 @@ document.querySelector('.view-nav').addEventListener('click', e => {
 });
 function lockConsole() {
   endRemote();
+  closeRemoteChannel();
   if (remoteDialog.open) remoteDialog.close();
   online = false;
   clearTimeout(statusTimer);
@@ -1078,9 +1102,6 @@ async function control(data, message = '已发送。') {
   catch (error) { notice(error.message, true); }
   refresh();
 }
-function stopRemoteSession(link) {
-  return request('/api/control', {cmd:'remote_stop',session:link.session,epoch:link.epoch}, {keepalive:true}).catch(() => {});
-}
 function commandStamp(epoch) {
   const now = performance.now();
   if (!epoch || remoteClock?.epoch !== epoch || now - remoteClock.at > 2500) {
@@ -1088,10 +1109,69 @@ function commandStamp(epoch) {
   }
   return {epoch, issued_ms:Math.max(0, Math.floor(now + remoteClock.offset) - 1)};
 }
+function remoteFrame(channel, data) {
+  if (channel?.socket.readyState !== WebSocket.OPEN || channel.socket.bufferedAmount > 512) return false;
+  try {
+    channel.socket.send(JSON.stringify({...data,key}));
+    return true;
+  } catch { return false; }
+}
 function sendRemote(link, body) {
-  const {issued_ms} = commandStamp(link.epoch);
-  return request('/api/control', {...body, session:link.session, epoch:link.epoch, issued_ms},
-    {timeoutMs:remoteRequestMs, signal:link.abort.signal});
+  if (remoteChannel !== link.channel) return false;
+  const stamp = body.cmd === 'remote_stop' ? {epoch:link.epoch} : commandStamp(link.epoch);
+  return remoteFrame(link.channel, {...body, ...stamp, session:link.session, seq:++link.sequence});
+}
+function closeRemoteChannel() {
+  const channel = remoteChannel;
+  remoteChannel = null;
+  remoteStatus = null;
+  if (!channel) return;
+  clearTimeout(channel.timer);
+  channel.socket.close();
+}
+function connectRemoteChannel() {
+  if (!remoteDialog.open || !online || document.hidden || remoteChannel ||
+      performance.now() < remoteRetryAt) return;
+  const url = new URL('/api/remote', location.href);
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  const socket = new WebSocket(url);
+  const channel = {socket, ready:false, timer:setTimeout(() => socket.close(), 1800)};
+  remoteChannel = channel;
+  socket.addEventListener('open', () => {
+    if (remoteChannel === channel) remoteFrame(channel, {cmd:'remote_sync'});
+  });
+  socket.addEventListener('message', event => {
+    if (remoteChannel !== channel) return;
+    const reply = JSON.parse(event.data);
+    if (reply.error === 'remote_auth') {
+      lockConsole();
+      notice('后台密码无效，请重新登录。', true);
+      return;
+    }
+    updateRemoteClock(reply.epoch, String(reply.time), performance.now());
+    if (reply.session === 0 && reply.seq === 0 && !reply.error) {
+      clearTimeout(channel.timer);
+      channel.ready = true;
+      if (remoteStatus?.nav.remote_epoch === reply.epoch) renderRemote(remoteStatus);
+      else refresh();
+      return;
+    }
+    const hold = remoteHold;
+    if (hold?.link.session !== reply.session || reply.seq < hold.firstSeq) return;
+    if (reply.epoch !== hold.link.epoch || reply.error) {
+      failRemote(hold, remoteErrors[reply.error] || '遥控会话已结束，请松手后重新按住。');
+      return;
+    }
+    hold.confirmedAt = performance.now();
+  });
+  socket.addEventListener('close', () => {
+    if (remoteChannel !== channel) return;
+    clearTimeout(channel.timer);
+    remoteChannel = null;
+    remoteRetryAt = performance.now() + 650;
+    if (remoteHold) failRemote(remoteHold, '遥控连接已断开，请重新连接后再按方向键。');
+    if (remoteStatus && remoteDialog.open) renderRemote(remoteStatus);
+  });
 }
 function clearRemoteHold() {
   const hold = remoteHold;
@@ -1104,55 +1184,52 @@ function clearRemoteHold() {
 function endRemote() {
   const link = clearRemoteHold();
   if (!link) return;
-  link.abort.abort();
-  if (link.sent) void stopRemoteSession(link);
-  show('remote_state', '已松手，正在停车');
+  if (!sendRemote(link, {cmd:'remote_stop'}) && remoteChannel === link.channel) closeRemoteChannel();
+  show('remote_state', '遥控已结束，正在停车');
 }
-async function renewRemote(hold) {
+function failRemote(hold, message) {
   if (remoteHold !== hold) return;
+  endRemote();
+  show('remote_error', message);
+  byId('remote_error').hidden = false;
+  refresh();
+}
+function renewRemote(hold) {
+  if (remoteHold !== hold) return;
+  if (performance.now() - hold.confirmedAt >= remoteConfirmMs) {
+    failRemote(hold, '未收到遥控续期确认，已请求停车。请松手后重新按住。');
+    return;
+  }
+  hold.timer = setTimeout(() => renewRemote(hold), remoteRenewMs);
   try {
-    await sendRemote(hold.link, {cmd:'remote_keep'});
-    if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), remoteRenewMs);
+    sendRemote(hold.link, {cmd:'remote_keep'});
   } catch {
-    if (remoteHold === hold) {
-      endRemote();
-      refresh();
-    }
+    // An unavailable clock cannot generate a fresh motor command.
   }
 }
 function beginRemote(button, input) {
   const pwm = byId('remote_pwm');
-  if (!remoteDialog.open || !online || !remoteEpoch || !remoteClock || document.hidden || button.disabled ||
+  if (!remoteDialog.open || !remoteChannel?.ready || !remoteEpoch || !remoteClock || document.hidden || button.disabled ||
       (remoteHold?.input === input && remoteHold.button === button) || !pwm.reportValidity()) return;
-  const link = clearRemoteHold() || {
+  const previous = clearRemoteHold();
+  const link = previous || {
     session:(crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1,
-    epoch:remoteEpoch, sent:false, started:false, abort:new AbortController(), pending:Promise.resolve()
+    epoch:remoteEpoch, channel:remoteChannel, sequence:0
   };
   byId('remote_error').hidden = true;
-  const hold = {button,input,link,timer:0};
-  const speed = Number(pwm.value);
+  const hold = {button,input,link,timer:0,confirmedAt:performance.now(),firstSeq:link.sequence + 1};
   remoteHold = hold;
   button.setAttribute('aria-pressed', 'true');
   show('remote_state', actions[button.dataset.remote] || '遥控中');
-  // A new direction updates the current press. Release can cancel a pending start.
-  link.pending = link.pending.then(async () => {
-    if (remoteHold !== hold) return;
-    link.sent = true;
-    try {
-      const cmd = link.started ? 'remote_update' : 'remote_start';
-      await sendRemote(link, {cmd,action:button.dataset.remote,speed});
-      link.started = true;
-      if (remoteHold === hold) hold.timer = setTimeout(() => renewRemote(hold), remoteRenewMs);
-    } catch (error) {
-      if (remoteHold === hold) {
-        endRemote();
-        const remoteError = byId('remote_error');
-        remoteError.textContent = error.message;
-        remoteError.hidden = false;
-        refresh();
-      }
+  try {
+    const cmd = previous ? 'remote_update' : 'remote_start';
+    if (!sendRemote(link, {cmd,action:button.dataset.remote,speed:Number(pwm.value)})) {
+      throw new Error('遥控连接尚未就绪，请松手后重新按住。');
     }
-  });
+    hold.timer = setTimeout(() => renewRemote(hold), remoteRenewMs);
+  } catch (error) {
+    failRemote(hold, error.message);
+  }
 }
 const remoteDialog = byId('remote');
 const openRemote = byId('open_remote');
@@ -1160,6 +1237,8 @@ openRemote.addEventListener('click', () => {
   byId('remote_error').hidden = true;
   buttons('[data-remote]', true);
   remoteDialog.showModal();
+  remoteRetryAt = 0;
+  connectRemoteChannel();
   refresh();
 });
 byId('close_remote').addEventListener('click', () => {
@@ -1169,6 +1248,7 @@ byId('close_remote').addEventListener('click', () => {
 remoteDialog.addEventListener('cancel', endRemote);
 remoteDialog.addEventListener('close', () => {
   endRemote();
+  closeRemoteChannel();
   openRemote.focus({preventScroll:true});
   refresh();
 });
@@ -1209,8 +1289,10 @@ document.querySelectorAll('[data-remote]').forEach(button => {
   }
 });
 window.addEventListener('blur', endRemote);
-window.addEventListener('pagehide', endRemote);
-document.addEventListener('visibilitychange', () => { if (document.hidden) { endRemote(); remoteClock = null; } });
+window.addEventListener('pagehide', () => { endRemote(); closeRemoteChannel(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { endRemote(); closeRemoteChannel(); remoteClock = null; }
+});
 byId('live_volume').addEventListener('input', e => show('volume_display', e.target.value + '%'));
 byId('live_volume').addEventListener('change', async e => {
   const value = Number(e.target.value);

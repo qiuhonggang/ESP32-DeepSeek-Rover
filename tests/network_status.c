@@ -30,6 +30,8 @@ static atomic_int initialized = 1, text_debug_busy, flash_first_ms, flash_comple
 static atomic_bool tts_retried;
 static atomic_int asr_ms, asr_preprocess_ms, asr_audio_bytes, asr_audio_hz, asr_requests, asr_connect_ms;
 static atomic_int asr_upload_ms, asr_headers_ms, first_play_ms, tts_ws_ms, http_reused;
+static atomic_int endpoint_ms, queue_ms, intent_ms;
+static atomic_bool asr_reused;
 static atomic_int prompt_tokens, completion_tokens, cached_tokens, voice_pace;
 #define uxTaskGetStackHighWaterMark(task) (task)
 const char *voice_pace_name(voice_pace_t pace) { (void)pace; return "normal"; }
@@ -198,6 +200,9 @@ int main(int argc, char **argv)
             bool detail = !strcmp(view,"voice_detail");
             assert(cloud && !nav && has(cloud,"reply") && has(s,"left_rms"));
             assert(has(cloud,"first_play_ms") == detail && has(s,"command_queue_overruns") == detail);
+            assert(has(cloud,"endpoint_ms") == detail && has(cloud,"queue_ms") == detail);
+            assert(has(cloud,"intent_ms") == detail && has(cloud,"asr_connect_ms") == detail);
+            assert(has(cloud,"asr_reused") == detail);
         }
         if (!strcmp(view,"settings")) {
             assert(has(s,"wifi_ssid") && has(s,"volume") && !nav && !cloud);

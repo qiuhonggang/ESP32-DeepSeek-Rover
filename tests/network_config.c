@@ -65,7 +65,8 @@ int main(void)
     const char *old_key = "0123456789abcdef01234567";
     robot_config_t config = valid_config(), original = valid_config();
     original.speed = 160;
-    bool migrate, bad_key;
+    config_migration_t migrate;
+    bool bad_key;
     assert(network_config_read(&config, true, &migrate, &bad_key) == ESP_ERR_NVS_NOT_FOUND);
     assert(config.speed == 255);
     assert(network_config_read(&config, false, &migrate, &bad_key) == ESP_ERR_INVALID_STATE);
@@ -82,17 +83,25 @@ int main(void)
     stores[1] = (slot_t){"config-v8", original, sizeof(original)};
     assert(network_config_read(&config, true, &migrate, &bad_key) == ESP_OK && migrate && !bad_key);
     assert(config.speed == 160);
-    network_config_credentials(&config, migrate, random_key);
+    network_config_credentials(&config, migrate == CONFIG_LEGACY_CREDENTIALS, random_key);
     assert(!strcmp(config.console_key, "123456") && !strcmp(config.ap_password, old_key));
     assert(!strcmp(config.api_key, original.api_key) && !strcmp(config.wifi_profiles.entries[0].password, "password123"));
-    assert(network_config_write(&config) == ESP_OK && !strcmp(stores[0].key, "config-v9"));
+    assert(network_config_write(&config) == ESP_OK && !strcmp(stores[0].key, "config-v10"));
 
     strcpy(config.console_key, "abcdefabcdefabcdefabcdef");
     config.speed = 190;
+    stores[0] = (slot_t){"config-v9", config, sizeof(config)};
+    stores[0].value.mic_spacing_mm = 65;
+    assert(network_config_read(&config, false, &migrate, &bad_key) == ESP_OK && migrate == CONFIG_RESAVE);
+    network_config_credentials(&config, migrate == CONFIG_LEGACY_CREDENTIALS, random_key);
+    assert(config.mic_spacing_mm == 100 && !strcmp(config.console_key, "abcdefabcdefabcdefabcdef"));
+    stores[0].value.mic_spacing_mm = 112;
+    assert(network_config_read(&config, false, &migrate, &bad_key) == ESP_OK && config.mic_spacing_mm == 112);
+    config.mic_spacing_mm = 65;
     assert(network_config_write(&config) == ESP_OK);
     robot_config_t reread = valid_config();
     assert(network_config_read(&reread, false, &migrate, &bad_key) == ESP_OK && !migrate && !bad_key);
-    assert(reread.speed == 190);
+    assert(reread.speed == 190 && reread.mic_spacing_mm == 65);
     assert(!strcmp(reread.console_key, config.console_key) && !strcmp(reread.ap_password, old_key));
 
     stores[0].value.api_key[0] = '\r';
@@ -118,7 +127,7 @@ int main(void)
     strcpy(stores[1].value.ap_password, "custom hotspot");
     config = valid_config();
     assert(network_config_read(&config, true, &migrate, &bad_key) == ESP_OK && migrate);
-    network_config_credentials(&config, migrate, random_key);
+    network_config_credentials(&config, migrate == CONFIG_LEGACY_CREDENTIALS, random_key);
     assert(!strcmp(config.ap_password, "custom hotspot") && !strcmp(config.console_key, "123456"));
 
     stores[1] = (slot_t){"config-v3", valid_config(), offsetof(robot_config_t, wifi_profiles)};
@@ -127,7 +136,7 @@ int main(void)
     strcpy(stores[1].value.console_key, "myCustomKey");
     config = valid_config();
     assert(network_config_read(&config, true, &migrate, &bad_key) == ESP_OK && migrate);
-    network_config_credentials(&config, migrate, random_key);
+    network_config_credentials(&config, migrate == CONFIG_LEGACY_CREDENTIALS, random_key);
     assert(!strcmp(config.console_key, "myCustomKey") && !strcmp(config.ap_password, "myCustomKey"));
     assert(config.wifi_profiles.count == 1 && !strcmp(config.wifi_profiles.entries[0].ssid, "legacy"));
     assert(!config.legacy_ssid[0] && !config.legacy_password[0]);

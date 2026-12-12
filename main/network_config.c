@@ -1,9 +1,11 @@
 #include "network_config.h"
 #include <string.h>
 
-static const char current_key[] = "config-v9";
+static const char current_key[] = "config-v10";
+static const char previous_key[] = "config-v9";
 static const struct {const char *key; size_t size;} versions[] = {
     {current_key, sizeof(robot_config_t)},
+    {previous_key, sizeof(robot_config_t)},
     {"config-v8", sizeof(robot_config_t)},
     {"config-v7", offsetof(robot_config_t, wake_mode)},
     {"config-v6", offsetof(robot_config_t, quiet_pwm)},
@@ -90,10 +92,10 @@ static bool valid_tuning(robot_config_t *config)
            valid_bool_bytes(&config->barge);
 }
 
-esp_err_t network_config_read(robot_config_t *config, bool legacy_available, bool *needs_save,
+esp_err_t network_config_read(robot_config_t *config, bool legacy_available, config_migration_t *migration,
                               bool *invalid_api_key)
 {
-    *needs_save = false;
+    *migration = CONFIG_CURRENT;
     *invalid_api_key = false;
     const char *partitions[] = {ROVER_SETTINGS_PARTITION, "nvs"};
     for (unsigned p = 0; p < 2; ++p) {
@@ -113,8 +115,10 @@ esp_err_t network_config_read(robot_config_t *config, bool legacy_available, boo
             if (bytes != versions[v].size || !valid_strings(&saved)) return ESP_ERR_INVALID_SIZE;
             if (!valid_tuning(&saved)) return ESP_ERR_INVALID_STATE;
             // Legacy customized keys may predate the policy for newly chosen passwords.
-            if (v == 0 && (!saved.console_key[0] || strlen(saved.ap_password) < 8))
+            bool modern = versions[v].key == current_key || versions[v].key == previous_key;
+            if (modern && (!saved.console_key[0] || strlen(saved.ap_password) < 8))
                 return ESP_ERR_INVALID_STATE;
+            if (v && saved.mic_spacing_mm == 65) saved.mic_spacing_mm = DEFAULT_MIC_SPACING_MM;
             if (bytes <= offsetof(robot_config_t, wifi_profiles) && saved.legacy_ssid[0]) {
                 if (!wifi_profiles_add(&saved.wifi_profiles, NULL, saved.legacy_ssid, saved.legacy_password))
                     return ESP_ERR_INVALID_STATE;
@@ -128,7 +132,8 @@ esp_err_t network_config_read(robot_config_t *config, bool legacy_available, boo
                 *invalid_api_key = true;
             }
             *config = saved;
-            *needs_save = p != 0 || v != 0;
+            if (!modern) *migration = CONFIG_LEGACY_CREDENTIALS;
+            else if (p || v) *migration = CONFIG_RESAVE;
             return ESP_OK;
         }
         nvs_close(handle);

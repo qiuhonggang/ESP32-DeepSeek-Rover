@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { DIALOG_WAIT_MS = 8000, DIALOG_TRIGGER_MS = 64, DIALOG_START_MS = 96, DIALOG_GAP_MS = 64,
+enum { DIALOG_WAIT_MS = 20000, DIALOG_TRIGGER_MS = 64, DIALOG_START_MS = 96, DIALOG_GAP_MS = 64,
        DIALOG_WAKE_ACK_QUIET_MS = 480, DIALOG_OFFLINE_ACK_QUIET_MS = 320,
        DIALOG_OFFLINE_ACK_DRAIN_US = 320000 };
 
@@ -78,8 +78,8 @@ static inline int speech_approach_lag(const speech_bearing_t *b, uint32_t turn, 
     int lag = speech_bearing_lag(b, turn, speech_end, SPEECH_LAG_UNKNOWN);
     if (lag != SPEECH_LAG_UNKNOWN || b->turn != turn || b->used != 3 ||
         speech_end - b->last_us > 650000) return lag;
-    // Three independently located frames on the same side are enough to turn.
-    // Leave ambiguous center or mixed-side speech to the ordinary estimator.
+    // Three independently located frames must agree, including at center.
+    if (!b->lag[0] && !b->lag[1] && !b->lag[2]) return 0;
     if (b->lag[0] > 0 && b->lag[1] > 0 && b->lag[2] > 0) return 1;
     if (b->lag[0] < 0 && b->lag[1] < 0 && b->lag[2] < 0) return -1;
     return SPEECH_LAG_UNKNOWN;
@@ -145,6 +145,13 @@ static inline bool dialog_name_direction(speech_focus_t focus, speech_observatio
     return voice.rms > 0 && voice.lag != SPEECH_LAG_UNKNOWN && voice.lag >= lag - 1 && voice.lag <= lag + 1;
 }
 
+static inline bool dialog_soft_speech(speech_focus_t focus, speech_observation_t voice, bool bilateral,
+                                      bool moving, bool name_mode, bool focused_dialog)
+{
+    return !moving && bilateral && (name_mode || (focused_dialog && focus.located)) &&
+           dialog_name_direction(focus, voice);
+}
+
 static inline bool speech_focus_quiet_tail(speech_focus_t focus, speech_observation_t voice, int quiet_ms)
 {
     if (!focus.rms || !voice.rms || quiet_ms < 128) return false;
@@ -205,6 +212,15 @@ static inline bool voice_wake_signal_present(const voice_noise_t *noise, int rms
     int margin = noise->rms / 8;
     if (margin < 24) margin = 24;
     return rms >= noise->rms + margin && rms >= 48;
+}
+
+static inline bool voice_sample_background(int *raised_ms, bool above_floor, int block_ms)
+{
+    // Keep a wake phrase out of the 48-frame noise histogram. A sustained
+    // change (e.g. a fan starting) must still become the new baseline.
+    if (!above_floor) *raised_ms = 0;
+    else if (*raised_ms < 2000) *raised_ms += block_ms;
+    return !above_floor || *raised_ms >= 2000;
 }
 
 typedef enum { WAKE_MIC_MIX, WAKE_MIC_LEFT, WAKE_MIC_RIGHT } wake_mic_channel_t;

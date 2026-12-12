@@ -11,6 +11,7 @@
 
 static int64_t now = 1000, lease;
 static motion_status_t chassis;
+static motion_source_t move_source;
 static bool wifi, local_commands, fail_timer, prompt_available, fail_planner;
 static bool trusted_config = true;
 static bool planner_error;
@@ -122,6 +123,8 @@ bool network_config_trusted(void) { return trusted_config; }
 bool network_ready(void) { return wifi && !control_restarting(); }
 bool audio_local_commands_ready(void) { return local_commands; }
 bool audio_turn_is_current(uint32_t turn) { return turn == 42; }
+static int initial_angle, steering;
+int audio_turn_bearing(uint32_t turn) { assert(turn == 42); return initial_angle; }
 bool audio_approach_prompt(uint32_t turn) { assert(turn == 42); return prompt_available; }
 void audio_interrupt(void) { assert(mutexes[0]); ++interruptions; }
 void audio_network_lost(void) { assert(mutexes[0]); ++network_interruptions; }
@@ -183,9 +186,16 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     (void)wheel;
     if (action < FORWARD || action > WIGGLE) return 0;
     if (source == SRC_CONTINUOUS && !sonar_can_guard(chassis.sonar)) return 0;
+    if (source == SRC_APPROACH) {
+        if (action == FORWARD && duration_ms > 1800) duration_ms = 1800;
+        if (speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
+    }
     uint32_t ticket = motion_drive(0, (drive_target_t){speed, speed}, now + DRIVE_WEB_LEASE_US, source);
     if (ticket && (source == SRC_CONTINUOUS || (source == SRC_APPROACH && duration_ms))) lease = 0;
     if (ticket) {
+        move_source = source;
+        steering = 0;
+        chassis.elapsed_ms = 0;
         chassis.last_action = action;
         chassis.duration_ms = duration_ms;
         chassis.pwm = speed;
@@ -193,7 +203,13 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     return ticket;
 }
 
-bool motion_renew(uint32_t ticket) { return motion_drive_keep(ticket, now + DRIVE_WEB_LEASE_US); }
+bool motion_renew(uint32_t ticket, int correction)
+{
+    assert(abs(correction) <= DRIVE_STEER_MAX);
+    if (!motion_drive_keep(ticket, now + DRIVE_WEB_LEASE_US)) return false;
+    steering = correction;
+    return true;
+}
 
 static int epoch(void)
 {
@@ -247,11 +263,13 @@ static void sound_approach(void)
         assert(chassis.moving && chassis.ticket == approach_ticket && nav_continuous_active());
     }
     nav_observe_sound(42, 25, false, now);
-    for (int i = 0; i < 10; ++i) sonar_step(SONAR_OPEN, -1, 0);
-    assert(chassis.moving && chassis.last_action == LEFT && chassis.duration_ms == robot_config.turn_left_ms * 25 / 90);
-    finish_test_move();
-    for (int i = 0; i < 10; ++i) sonar_step(SONAR_OPEN, -1, 0);
-    assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == 0);
+    for (int i = 0; i < 4; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.ticket == approach_ticket && steering > 0);
+    nav_observe_sound(42, -25, false, now);
+    for (int i = 0; i < 8; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.ticket == approach_ticket && steering < 0);
+    for (int i = 0; i < 12; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.ticket == approach_ticket && steering == 0);
 
     int obstacle = sonar_approach_clearance(robot_config.stop_cm) - 1;
     for (int i = 0; i < 25 && (i == 0 || !chassis.moving); ++i) sonar_step(SONAR_DISTANCE, obstacle, 0);
@@ -264,10 +282,10 @@ static void sound_approach(void)
     assert(chassis.moving && chassis.last_action == LEFT);
     finish_test_move();
     for (int i = 0; i < 10; ++i) sonar_step(SONAR_OPEN, -1, 0);
-    assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == 2 * robot_config.step_ms);
-    finish_test_move();
+    assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == 0);
+    approach_ticket = chassis.ticket;
     for (int i = 0; i < 10; ++i) sonar_step(SONAR_OPEN, -1, 0);
-    assert(!chassis.moving && nav_continuous_active());
+    assert(chassis.moving && chassis.ticket == approach_ticket && nav_continuous_active());
     nav_observe_sound(42, 0, false, now);
     planner_step();
     assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == 0);
@@ -286,8 +304,22 @@ static void sound_approach(void)
     control_stop(SRC_VOICE, false);
 
     sonar_step(SONAR_OPEN, -1, 0);
+    initial_angle = mic_bearing_degrees(3, 100);
+    assert(nav_approach_for_turn(DIR_LEFT, 130, 42));
+    planner_step();
+    assert(chassis.last_action == LEFT && chassis.duration_ms == robot_config.turn_left_ms * 40 / 90);
+    finish_test_move();
+    for (int i = 0; i < 10 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    approach_ticket = chassis.ticket;
+    for (int i = 0; i < 160; ++i) {
+        sonar_step(SONAR_OPEN, -1, 0);
+        assert(chassis.moving && chassis.last_action == FORWARD && chassis.ticket == approach_ticket && !steering);
+    }
+    puts("PASS single off-axis command followed by silence maintains one continuous forward drive for 6.4 s");
+    control_stop(SRC_VOICE, false);
+    initial_angle = 0;
     assert(nav_approach_for_turn(DIR_CENTER, 130, 42));
-    for (int i = 0; i < 120; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    for (int i = 0; i < 210; ++i) sonar_step(SONAR_OPEN, -1, 0);
     assert(!chassis.moving && nav_continuous_active());
     assert_nav_message("approach_wait_sound");
     nav_observe_sound(42, 0, false, now);
@@ -624,8 +656,8 @@ static void mapped_exploration(void)
 {
     const cell_pos_t home = {GRID_CENTER, GRID_CENTER};
     const cell_pos_t north = grid_offset(home, NORTH);
-    const cell_pos_t east = grid_offset(home, EAST);
-    const cell_pos_t beyond_east = grid_offset(east, EAST);
+    const cell_pos_t west = grid_offset(home, WEST);
+    const cell_pos_t beyond_west = grid_offset(west, WEST);
     chassis.valid = true;
     chassis.cm = 30;
     chassis.sonar = SONAR_DISTANCE;
@@ -636,19 +668,19 @@ static void mapped_exploration(void)
 
     assert(nav_roam_for_turn(130, 0));
     for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
-    assert(chassis.moving && chassis.last_action == RIGHT && map_cell(north) == '#');
+    assert(chassis.moving && chassis.last_action == LEFT && map_cell(north) == '#');
     chassis.result = MOTION_DONE;
     chassis.moving = false;
     planner_step();
     for (int i = 0; i < 16 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
     assert(chassis.moving && chassis.last_action == FORWARD && chassis.duration_ms == robot_config.step_ms);
-    assert(map_cell(east) == '?' && map_cell(beyond_east) == '?');
+    assert(map_cell(west) == '?' && map_cell(beyond_west) == '?');
 
     chassis.result = MOTION_DONE;
     chassis.moving = false;
     chassis.braking = true;
     planner_step();
-    assert(map_cell(east) == '.' && map_cell(beyond_east) == '?');
+    assert(map_cell(west) == '.' && map_cell(beyond_west) == '?');
     for (int i = 0; i < 5; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
     chassis.braking = false;
     now += 240000;
@@ -656,10 +688,10 @@ static void mapped_exploration(void)
     assert(!chassis.moving);
     for (int i = 0; i < 4; ++i) sonar_step(SONAR_DISTANCE, 100, 400);
     assert(!chassis.moving);
-    for (int i = 0; i < 2; ++i) sonar_step(SONAR_DISTANCE, 100, 0);
+    for (int i = 0; i < 2; ++i) sonar_step(SONAR_OPEN, -1, 0);
     assert(!chassis.moving);
     sonar_step(SONAR_DISTANCE, 100, 0);
-    assert(chassis.moving && chassis.last_action == FORWARD);
+    assert(chassis.moving && chassis.last_action == FORWARD && map_cell(beyond_west) == '?');
 
     chassis.result = MOTION_ABORTED;
     chassis.stop_reason = "obstacle";
@@ -670,7 +702,7 @@ static void mapped_exploration(void)
     assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(state, "pose")));
     assert(!strcmp(cJSON_GetObjectItemCaseSensitive(state, "message")->valuestring, "roam_recovering"));
     cJSON_Delete(state);
-    char before_recovery = map_cell(beyond_east);
+    char before_recovery = map_cell(beyond_west);
     for (int obstacle = 0; obstacle < 3; ++obstacle) {
         for (int i = 0; i < 10 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
         assert(chassis.moving && (chassis.last_action == LEFT || chassis.last_action == RIGHT));
@@ -683,7 +715,7 @@ static void mapped_exploration(void)
         chassis.stop_reason = "obstacle";
         chassis.moving = false;
         planner_step();
-        assert(nav_continuous_active() && map_cell(north) == '#' && map_cell(beyond_east) == before_recovery);
+        assert(nav_continuous_active() && map_cell(north) == '#' && map_cell(beyond_west) == before_recovery);
     }
     control_stop(SRC_VOICE, false);
     for (int i = 0; i < 10; ++i) sonar_step(SONAR_OPEN, -1, 0);
@@ -887,7 +919,7 @@ static void roam_retries_headings(void)
     assert(nav_set_origin(true, NORTH) && nav_roam_for_turn(130, 0));
     for (int attempt = 0; attempt < GRID_HEADINGS - 1; ++attempt) {
         for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 15, 0);
-        assert(chassis.moving && chassis.last_action == RIGHT);
+        assert(chassis.moving && chassis.last_action == LEFT);
         finish_test_move();
     }
     for (int i = 0; i < 20 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
@@ -914,31 +946,69 @@ static void roam_retries_headings(void)
     assert(chassis.moving && chassis.last_action == FORWARD);
     control_stop(SRC_VOICE, false);
     puts("PASS mapped turns test alternate headings promptly and unmapped sweeps retry from the other side");
+
+    assert(nav_roam_for_turn(130, 0));
+    const int gaps[] = {9, 9, 9, 11, 14, 18};
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 20 && !chassis.moving; ++j) sonar_step(SONAR_DISTANCE, gaps[i], 0);
+        assert(chassis.moving);
+        if (i >= 2 && i < 5) assert(chassis.last_action == BACK);
+        else assert(chassis.last_action == LEFT || chassis.last_action == RIGHT);
+        finish_test_move();
+    }
+    for (int j = 0; j < 20 && !chassis.moving; ++j) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD);
+    control_stop(SRC_VOICE, false);
+    puts("PASS failed sweep, measured retreats from 9 to 18 cm, turn and resume");
 }
 
 typedef struct { double x1, y1, x2, y2; } sim_wall_t;
 typedef struct {
     double x, y, heading, width, height, goal_x, goal_y;
     sim_wall_t wall;
+    int wall_height, sonar_height;
     bool has_wall, has_goal;
     uint32_t ticket;
-    int moves, turns, elapsed, ticks;
+    int moves, turns, elapsed, ticks, sound_interval;
 } sim_room_t;
 
-static bool sim_hits_wall(const sim_room_t *room, double x, double y)
+// Distances in cm from the axle midpoint. Both sensors lie on the longitudinal axis.
+enum { FRONT_SONAR = 11, REAR_MICS = 10, TRACK_WIDTH = 14, SONAR_HEIGHT = 10 };
+
+static bool sim_hits_wall(const sim_room_t *room, double x, double y, int height)
 {
-    const double margin = 5;
-    return x < margin || y < margin || x >= room->width - margin || y >= room->height - margin ||
-           (room->has_wall && x >= room->wall.x1 - margin && x <= room->wall.x2 + margin &&
-            y >= room->wall.y1 - margin && y <= room->wall.y2 + margin);
+    return x < 0 || y < 0 || x >= room->width || y >= room->height ||
+           (room->has_wall && (!room->wall_height || room->wall_height >= height) &&
+            x >= room->wall.x1 && x <= room->wall.x2 && y >= room->wall.y1 && y <= room->wall.y2);
+}
+
+static bool sim_body_hits_wall(const sim_room_t *room)
+{
+    // Project the 26 x 17.5 cm wheel envelope and wall onto both rectangles' axes.
+    const double half_length = 13, half_width = 8.75;
+    double dx = cos(room->heading), dy = sin(room->heading);
+    double radius_x = half_length * fabs(dx) + half_width * fabs(dy);
+    double radius_y = half_length * fabs(dy) + half_width * fabs(dx);
+    if (room->x <= radius_x || room->x >= room->width - radius_x ||
+        room->y <= radius_y || room->y >= room->height - radius_y) return true;
+    if (!room->has_wall) return false;
+
+    double wall_x = (room->wall.x2 - room->wall.x1) / 2;
+    double wall_y = (room->wall.y2 - room->wall.y1) / 2;
+    double offset_x = room->wall.x1 + wall_x - room->x;
+    double offset_y = room->wall.y1 + wall_y - room->y;
+    return fabs(offset_x) <= radius_x + wall_x && fabs(offset_y) <= radius_y + wall_y &&
+           fabs(offset_x * dx + offset_y * dy) <= half_length + wall_x * fabs(dx) + wall_y * fabs(dy) &&
+           fabs(offset_y * dx - offset_x * dy) <= half_width + wall_x * fabs(dy) + wall_y * fabs(dx);
 }
 
 static int sim_sonar(const sim_room_t *room)
 {
     double dx = cos(room->heading), dy = sin(room->heading);
+    int height = room->sonar_height ? room->sonar_height : SONAR_HEIGHT;
     for (int cm = 1; cm <= 250; ++cm) {
-        double x = room->x + dx * cm, y = room->y + dy * cm;
-        if (sim_hits_wall(room, x, y) ||
+        double x = room->x + dx * (FRONT_SONAR + cm), y = room->y + dy * (FRONT_SONAR + cm);
+        if (sim_hits_wall(room, x, y, height) ||
             (room->has_goal && hypot(x - room->goal_x, y - room->goal_y) < 9)) return cm;
     }
     return -1;
@@ -958,6 +1028,11 @@ static void sim_room_tick(sim_room_t *room)
         }
         int clearance = room->has_goal ? sonar_approach_clearance(robot_config.stop_cm) :
                         sonar_roam_clearance(robot_config.stop_cm);
+        double speed_scale = 1;
+        if (move_source == SRC_VOICE) {
+            clearance = sonar_voice_clearance(robot_config.stop_cm);
+            speed_scale = (double)chassis.pwm / robot_config.nav_speed;
+        }
         int ms = 40;
         if (chassis.duration_ms && ms > chassis.duration_ms - room->elapsed) ms = chassis.duration_ms - room->elapsed;
         if (chassis.last_action == FORWARD && cm >= 0 && cm < clearance) {
@@ -967,13 +1042,21 @@ static void sim_room_tick(sim_room_t *room)
         } else if (chassis.last_action == LEFT || chassis.last_action == RIGHT) {
             bool left = chassis.last_action == LEFT;
             int quarter_ms = left ? robot_config.turn_left_ms : robot_config.turn_right_ms;
-            room->heading += (left ? 1 : -1) * pi * ms / (2 * quarter_ms);
+            room->heading += (left ? 1 : -1) * pi * ms * speed_scale / (2 * quarter_ms);
         } else {
-            double distance = (double)robot_config.cell_cm * ms / robot_config.step_ms;
+            double distance = (double)robot_config.cell_cm * ms * speed_scale / robot_config.step_ms;
             if (chassis.last_action == BACK) distance = -distance;
-            room->x += cos(room->heading) * distance;
-            room->y += sin(room->heading) * distance;
-            assert(!sim_hits_wall(room, room->x, room->y));
+            drive_target_t wheels = drive_steer(chassis.pwm, steering);
+            double turn = distance * (wheels.right - wheels.left) / (TRACK_WIDTH * chassis.pwm);
+            distance *= (wheels.left + wheels.right) / (2.0 * chassis.pwm);
+            room->x += cos(room->heading + turn / 2) * distance;
+            room->y += sin(room->heading + turn / 2) * distance;
+            room->heading += turn;
+        }
+        if (sim_body_hits_wall(room)) {
+            fprintf(stderr, "collision at (%.1f, %.1f) heading %.2f, echo %d, %d turns and %d moves\n",
+                    room->x, room->y, room->heading, cm, room->turns, room->moves);
+            assert(false);
         }
         room->elapsed += ms;
         chassis.elapsed_ms = room->elapsed;
@@ -983,11 +1066,14 @@ static void sim_room_tick(sim_room_t *room)
         }
     }
     cm = sim_sonar(room);
-    if (room->has_goal && nav_sound_turn() && room->ticks % 3 == 0) {
+    int interval = room->sound_interval ? room->sound_interval : 3;
+    if (room->has_goal && nav_sound_turn() && room->ticks % interval == 0) {
         double dx = room->goal_x - room->x, dy = room->goal_y - room->y;
-        // The lateral array folds front and rear bearings onto the same half-circle.
-        double angle = asin(sin(atan2(dy, dx) - room->heading));
-        nav_observe_sound(42, (int)round(angle * 180 / pi), hypot(dx, dy) <= 39, now);
+        double along = dx * cos(room->heading) + dy * sin(room->heading) + REAR_MICS;
+        double lateral = dy * cos(room->heading) - dx * sin(room->heading);
+        double lag = round((hypot(along, lateral + 5) - hypot(along, lateral - 5)) * SAMPLE_RATE / 34300);
+        int angle = mic_bearing_degrees(lag, 100);
+        nav_observe_sound(42, angle, !chassis.moving && abs(angle) <= 15 && hypot(dx, dy) <= FRONT_SONAR + 39, now);
     }
     ++room->ticks;
     sonar_step(cm < 0 ? SONAR_OPEN : SONAR_DISTANCE, cm, 0);
@@ -997,7 +1083,7 @@ static void sim_room_approach(sim_room_t room, direction_t initial, int max_turn
 {
     assert(nav_approach_for_turn(initial, 130, 42));
     for (int i = 0; i < 1250 && nav_continuous_active(); ++i) sim_room_tick(&room);
-    double distance = hypot(room.goal_x - room.x, room.goal_y - room.y);
+    double distance = hypot(room.goal_x - room.x, room.goal_y - room.y) - FRONT_SONAR;
     if (nav_continuous_active() || distance < 25 || distance > 39 || room.turns > max_turns) {
         fprintf(stderr, "room %s: ended at (%.0f, %.0f), %.0f cm from goal after %d turns and %d drives\n",
                 name, room.x, room.y, distance, room.turns, room.moves);
@@ -1005,18 +1091,83 @@ static void sim_room_approach(sim_room_t room, direction_t initial, int max_turn
     assert(!nav_continuous_active() && !chassis.moving);
     assert_nav_message("approach_near_source");
     assert(distance >= 25 && distance <= 39 && room.turns <= max_turns);
+    if (!room.has_wall) assert(room.moves == 1);
     printf("PASS room %s: stopped %.0f cm from goal after %d turns and %d drives\n",
            name, distance, room.turns, room.moves);
 }
 
+static void voice_drive_room(void)
+{
+    robot_config_t saved = robot_config;
+    robot_config.speed = MOTOR_MAX_PWM;
+    robot_config.nav_speed = 103;
+    robot_config.turn_left_ms = 520;
+    robot_config.turn_right_ms = 610;
+    const struct {
+        action_t action;
+        voice_move_t move;
+        int initial_cm, expected;  // Signed cm or degrees.
+    } cases[] = {
+        {FORWARD, VOICE_MOVE_AUTO, -1, 75},
+        {FORWARD, VOICE_MOVE_AUTO, 60, 42},
+        {FORWARD, VOICE_MOVE_AUTO, 30, 12},
+        {FORWARD, VOICE_MOVE_FINE, 60, 6},
+        {BACK, VOICE_MOVE_AUTO, -1, -15},
+        {BACK, VOICE_MOVE_AUTO, 7, -25},
+        {BACK, VOICE_MOVE_FINE, 7, -6},
+        {LEFT, VOICE_MOVE_AUTO, -1, 90},
+        {RIGHT, VOICE_MOVE_AUTO, -1, -90},
+        {RIGHT, VOICE_MOVE_FINE, -1, -20},
+        {LEFT, VOICE_MOVE_FACE, -1, 40},
+    };
+    initial_angle = mic_bearing_degrees(3, 100);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); ++i) {
+        sim_room_t room = {.x = 65, .y = 80, .width = 400, .height = 160};
+        if (cases[i].initial_cm > 0) room.width = room.x + FRONT_SONAR + cases[i].initial_cm;
+        sim_room_tick(&room);
+        assert(chassis.cm == cases[i].initial_cm);
+        uint32_t ticket = nav_voice_drive(cases[i].action, VOICE_NORMAL_PWM, cases[i].move, 42);
+        assert(ticket && move_source == SRC_VOICE);
+        if (cases[i].action == BACK) assert(chassis.pwm <= DRIVE_REVERSE_MAX && chassis.duration_ms <= VOICE_BACK_MAX_MS);
+        for (int frame = 0; frame < 80 && chassis.moving; ++frame) sim_room_tick(&room);
+        assert(chassis.result == MOTION_DONE && chassis.ticket == ticket && room.turns + room.moves == 1);
+        double outcome = room.turns ? room.heading * 180 / 3.141592653589793 : room.x - 65;
+        assert(fabs(outcome - cases[i].expected) < 1);
+    }
+    initial_angle = 0;
+    sonar_step(SONAR_DISTANCE, sonar_voice_clearance(robot_config.stop_cm), 0);
+    assert(!nav_voice_drive(FORWARD, VOICE_NORMAL_PWM, VOICE_MOVE_AUTO, 42));
+    sonar_step(SONAR_OPEN, -1, 0);
+    assert(!nav_voice_drive(FORWARD, VOICE_NORMAL_PWM, VOICE_MOVE_AUTO, 41));
+    robot_config.speed = 100;
+    assert(nav_voice_drive(FORWARD, VOICE_NORMAL_PWM, VOICE_MOVE_AUTO, 42));
+    assert(chassis.pwm == 100 && chassis.duration_ms == 3 * robot_config.step_ms);
+    control_stop(SRC_VOICE, false);
+    assert(chassis.result == MOTION_ABORTED && !chassis.moving);
+    robot_config = saved;
+    puts("PASS voice drive: 75/42/12 cm by clearance, 15/25 cm back, 90 degree turns, nudges and face sound");
+}
+
 static void closed_loop_navigation(void)
 {
-    sim_room_t corner = {.x = 8, .y = 100, .heading = 3.141592653589793, .width = 240, .height = 240};
+    // A horizontal center ray can miss low objects. This tests geometry, not beam spread.
+    sim_room_t beam = {.x = 40, .y = 60, .width = 400, .height = 120, .has_wall = true,
+                       .wall = {71, 55, 78, 65}, .wall_height = 25};
+    assert(sim_sonar(&beam) == 20);
+    beam.wall_height = 6;
+    assert(sim_sonar(&beam) == -1);
+    beam.sonar_height = 5;
+    assert(sim_sonar(&beam) == 20);
+    beam.wall_height = 4;
+    assert(sim_hits_wall(&beam, 72, 60, 0) && sim_sonar(&beam) == -1);
+    puts("PASS a 5 cm center ray sees a 6 cm block missed at 10 cm, and can miss a 4 cm block");
+
+    sim_room_t corner = {.x = 15, .y = 100, .heading = 3.141592653589793, .width = 240, .height = 240};
     sonar_step(SONAR_DISTANCE, sim_sonar(&corner), 0);
     assert(nav_roam_for_turn(130, 0));
     for (int i = 0; i < 180; ++i) sim_room_tick(&corner);
     assert(nav_continuous_active() && corner.turns > 0 && corner.moves >= 2);
-    assert(hypot(corner.x - 8, corner.y - 100) > 40);
+    assert(hypot(corner.x - 15, corner.y - 100) > 40);
     control_stop(SRC_VOICE, false);
     puts("PASS room unmapped exploration escapes a close wall and continues");
 
@@ -1034,12 +1185,18 @@ static void closed_loop_navigation(void)
 
     sim_room_approach((sim_room_t){.x = 40, .y = 40, .width = 240, .height = 240,
                                   .goal_x = 170, .goal_y = 104, .has_goal = true}, DIR_LEFT, 4, "diagonal");
+    sim_room_approach((sim_room_t){.x = 40, .y = 160, .width = 240, .height = 240,
+                                  .goal_x = 180, .goal_y = 80, .has_goal = true, .sound_interval = 9},
+                      DIR_RIGHT, 1, "right intermittent");
     sim_room_approach((sim_room_t){.x = 40, .y = 100, .width = 240, .height = 240,
                                   .goal_x = 190, .goal_y = 100, .has_goal = true,
                                   .has_wall = true, .wall = {85, 60, 110, 144}}, DIR_CENTER, 10, "wall bypass");
     sim_room_approach((sim_room_t){.x = 40, .y = 41, .width = 240, .height = 240,
                                   .goal_x = 190, .goal_y = 41, .has_goal = true,
                                   .has_wall = true, .wall = {85, 0, 110, 91}}, DIR_CENTER, 12, "one-sided bypass");
+    sim_room_approach((sim_room_t){.x = 40, .y = 199, .width = 240, .height = 240,
+                                  .goal_x = 190, .goal_y = 199, .has_goal = true,
+                                  .has_wall = true, .wall = {85, 149, 110, 240}}, DIR_CENTER, 12, "mirrored bypass");
 }
 
 static void web_command_order(void)
@@ -1153,6 +1310,7 @@ int main(int argc, char **argv)
     open_explore_recheck_and_resume();
     roam_backtrack_and_auto_resume();
     roam_retries_headings();
+    voice_drive_room();
     closed_loop_navigation();
     web_command_order();
     provisioning_and_restart();

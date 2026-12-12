@@ -86,6 +86,44 @@ static void test_sse_lines(void)
     free(line.large);
 }
 
+static void check_prompts(void)
+{
+    hardware_context_t hw = {0};
+    char *request = harness_request("月亮为什么跟着我？", false, true, true, &hw);
+    assert(request && strstr(request, "四岁") && strstr(request, CHAT_PROMPT) && !strstr(request, STORY_PROMPT));
+    assert(!strstr(request, "25字") && !strstr(request, "max_tokens"));
+    cJSON_free(request);
+    request = harness_request("小智，讲个小车在前面往左转的故事", false, true, true, &hw);
+    assert(request && strstr(request, "讲完一件小事") && strstr(request, "半分钟") && !strstr(request, CHAT_PROMPT));
+    assert(!strstr(request, "25字") && !strstr(request, "max_tokens") && !strstr(request, "speech_direction"));
+    cJSON_free(request);
+    request = harness_request("讲个故事，别讲太长，讲短一点", false, true, true, NULL);
+    assert(request && strstr(request, STORY_PROMPT) && strstr(request, "想听短一点") && !strstr(request, "想多听一点"));
+    cJSON_free(request);
+    request = harness_request("详细讲讲，雨是从哪儿来的？", false, true, true, NULL);
+    assert(request && strstr(request, CHAT_PROMPT) && strstr(request, "想多听一点"));
+    cJSON_free(request);
+    request = harness_request("往前走", true, false, false, NULL);
+    assert(request && strstr(request, "move_forward") && !strstr(request, CHAT_PROMPT) && !strstr(request, STORY_PROMPT));
+    cJSON_free(request);
+    assert(harness_add_turn("讲个故事", "小熊找到了月亮。"));
+    assert(harness_add_turn("后来呢", "月亮躲进了云里。"));
+    request = harness_request("接着讲", false, true, true, &hw);
+    assert(request && strstr(request, STORY_PROMPT) && strstr(request, "躲进了云里"));
+    cJSON_free(request);
+    request = harness_request("不要讲故事了", false, true, true, NULL);
+    assert(request && strstr(request, CHAT_PROMPT) && !strstr(request, STORY_PROMPT));
+    cJSON_free(request);
+    request = harness_request("你前面有多远", false, true, true, &hw);
+    assert(request && strstr(request, CHAT_PROMPT) && strstr(request, "speech_direction"));
+    cJSON_free(request);
+    robot_config.history = false;
+    request = harness_request("后来呢", false, true, true, NULL);
+    assert(request && !strstr(request, STORY_PROMPT) && !strstr(request, "躲进了云里"));
+    cJSON_free(request);
+    puts("PASS four-year-old conversation, story and follow-ups, short/detail preferences, switch back to hardware, history off");
+}
+
 int main(void)
 {
     test_sse_lines();
@@ -134,6 +172,7 @@ int main(void)
     assert(!strcmp(memory->rows[0].user,"q0") && memory->count == MAX_TURNS);
     assert(harness_clear(false)); boot(); assert(memory->count == 0 && !strcmp(memory->note,"hello"));
     assert(harness_clear(true)); boot(); assert(memory->count == 0 && !memory->note[0]);
+    check_prompts();
     free(memory);
     puts("PASS complete long SSE, explicit overflow/length errors, v1/v2 history, rollover and failed writes");
 }

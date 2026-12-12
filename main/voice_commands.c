@@ -19,19 +19,28 @@ static const struct {
     {VOICE_CMD_FORWARD, "wang qian zou", STOP},
     {VOICE_CMD_FORWARD, "xiang qian zou", STOP},
     {VOICE_CMD_FORWARD, "wang qian kai", STOP},
+    {VOICE_CMD_FORWARD, "wang qian yi dian", STOP},
+    {VOICE_CMD_FORWARD, "wang qian zou yi dian", STOP},
+    {VOICE_CMD_FORWARD, "wang qian nuo yi dian", STOP},
     {VOICE_CMD_BACK, "hou tui", STOP},
     {VOICE_CMD_BACK, "wang hou tui", STOP},
     {VOICE_CMD_BACK, "xiang hou tui", STOP},
     {VOICE_CMD_BACK, "wang hou zou", STOP},
     {VOICE_CMD_BACK, "dao che", STOP},
+    {VOICE_CMD_BACK, "hou tui yi dian", STOP},
+    {VOICE_CMD_BACK, "wang hou tui yi dian", STOP},
     {VOICE_CMD_LEFT, "zuo zhuan", STOP},
     {VOICE_CMD_LEFT, "wang zuo zhuan", STOP},
     {VOICE_CMD_LEFT, "xiang zuo zhuan", STOP},
     {VOICE_CMD_LEFT, "chao zuo zhuan", STOP},
+    {VOICE_CMD_LEFT, "zuo zhuan yi dian", STOP},
+    {VOICE_CMD_LEFT, "wang zuo zhuan yi dian", STOP},
     {VOICE_CMD_RIGHT, "you zhuan", STOP},
     {VOICE_CMD_RIGHT, "wang you zhuan", STOP},
     {VOICE_CMD_RIGHT, "xiang you zhuan", STOP},
     {VOICE_CMD_RIGHT, "chao you zhuan", STOP},
+    {VOICE_CMD_RIGHT, "you zhuan yi dian", STOP},
+    {VOICE_CMD_RIGHT, "wang you zhuan yi dian", STOP},
     {VOICE_CMD_STOP, "ting che", STOP},
     {VOICE_CMD_STOP, "ting zhi", STOP},
     {VOICE_CMD_STOP, "ting xia", STOP},
@@ -199,8 +208,8 @@ static void decode_frame(const command_frame_t *packet)
         used = 0;
         // Raise weak syllables from the established speaker. The idle stop
         // probe keeps its normal floor and gain to avoid boosting room noise.
-        pcm_raise_quiet(input, chunk, packet->quiet_focus ? 120 : 280,
-                       packet->quiet_focus ? 640 : PCM_GAIN_DEFAULT_Q8);
+        pcm_raise_quiet(input, chunk, packet->quiet_focus ? 64 : 280,
+                       packet->quiet_focus ? 4 * 256 : PCM_GAIN_DEFAULT_Q8);
         esp_mn_state_t state = model->detect(data, input);
         if (state == ESP_MN_STATE_DETECTING) continue;
         decoding.done = true;
@@ -236,6 +245,9 @@ static void decode_frame(const command_frame_t *packet)
                     if (*token == ' ') ++decoding.syllables;
                 }
                 decoding.command = phrases[i].command;
+                if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_RIGHT && strstr(phrases[i].pinyin, " yi dian")) {
+                    decoding.move = VOICE_MOVE_FINE;
+                }
                 decoding.voiced_at_match_ms = packet->voiced_ms;
                 if (decoding.command == VOICE_CMD_NAME) {
                     // Keep decoding the rest of the utterance if the short name hits before the whole phrase.

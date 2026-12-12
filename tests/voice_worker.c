@@ -87,12 +87,12 @@ static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
         {VOICE_CMD_CALL_APPROACH, "ni guo lai"}, {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bie guo lai"},
         {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"}, {VOICE_CMD_CALL_APPROACH, "guo lai"},
         {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"}, {VOICE_CMD_NAME_NON_MOTION, "ni bie guo lai"},
+        {VOICE_CMD_FORWARD, "qian jin"}, {VOICE_CMD_LEFT, "zuo zhuan yi dian"},
+        {VOICE_CMD_FORWARD, "wang qian zou yi dian"}, {VOICE_CMD_BACK, "hou tui yi dian"},
+        {VOICE_CMD_RIGHT, "you zhuan yi dian"},
     };
     int index = pcm[0] - 30;
-    if (index < 0 || index >= (int)(sizeof(script) / sizeof(*script))) {
-        if (pcm[0] != 40) return ESP_MN_STATE_DETECTING;
-        index = 1;
-    }
+    if (index < 0 || index >= (int)(sizeof(script) / sizeof(*script))) return ESP_MN_STATE_DETECTING;
     recognized = (esp_mn_results_t){.num = 1, .command_id = {script[index].command}, .prob = {0.9f}};
     strcpy(recognized.string, script[index].phrase);
     if (pcm[0] == 36) strcpy(recognized.raw_string, "xiao zhi ni bu yao guo lai");
@@ -259,6 +259,17 @@ int main(void)
     work_one(); work_one();
     assert(voice_commands_settled(voice_commands_snapshot(), &end) && frames->count == 1);
     name_dialog();
+    const voice_command_t moves[] = {VOICE_CMD_LEFT, VOICE_CMD_FORWARD, VOICE_CMD_BACK, VOICE_CMD_RIGHT};
+    for (unsigned i = 0; i < sizeof(moves) / sizeof(*moves); ++i) {
+        voice_commands_reset();
+        spoken(41 + i, 3);
+        voice_match_t match = voice_commands_snapshot();
+        assert(match.command == moves[i] && match.move == VOICE_MOVE_FINE);
+    }
+    voice_commands_reset();
+    spoken(40, 3);
+    assert(voice_commands_snapshot().move == VOICE_MOVE_AUTO);
+    puts("PASS offline small movements are distinct from normal commands");
     voice_commands_deinit();
     assert(!frames && !worker && !data);
     puts("PASS ordered history/live frames, final-frame stop, in-flight cancellation and overflow recovery");

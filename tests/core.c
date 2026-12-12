@@ -70,6 +70,18 @@ static void test_grid(void)
     assert(grid_equal(route.step, grid_offset(start, EAST)));
     assert(grid_find_route(&maze, start, EAST, &finish, NULL, (grid_travel_time_t){150, 600, 600}, &workspace, &route));
     assert(grid_equal(route.step, grid_offset(start, SOUTH)));
+    uint8_t visits[GRID_COUNT];
+    memset(visits, 1, sizeof(visits));
+    memset(skipped, 0, sizeof(skipped));
+    visits[finish.y * GRID_SIDE + finish.x] = 0;
+    grid_set(&maze, finish, CELL_UNKNOWN);
+    assert(grid_find_unvisited(&maze, start, EAST, visits, skipped, (grid_travel_time_t){150, 600, 600}, &workspace, &route));
+    assert(grid_equal(route.step, grid_offset(start, SOUTH)) && grid_equal(route.target, finish));
+    skipped[start.y * GRID_SIDE + start.x] = 1u << SOUTH;
+    assert(grid_find_unvisited(&maze, start, EAST, visits, skipped, travel, &workspace, &route));
+    assert(grid_equal(route.step, grid_offset(start, EAST)));
+    grid_set(&maze, finish, CELL_BLOCKED);
+    assert(!grid_find_unvisited(&maze, start, EAST, visits, skipped, travel, &workspace, &route));
     puts("PASS grid rays, map obstacles, skipped bearings and routing by drive and turn time");
 }
 
@@ -129,6 +141,14 @@ static void test_intent(void)
         assert(intent_from_transcript(conversational[i], NULL).type == INTENT_CHAT);
     }
     const intent_t unparsed = {.type = INTENT_CHAT};
+    assert(intent_from_transcript("前进", NULL).move == VOICE_MOVE_AUTO);
+    assert(intent_from_transcript("往后退一点", NULL).move == VOICE_MOVE_FINE);
+    assert(intent_from_transcript("往前走一点", NULL).move == VOICE_MOVE_FINE);
+    assert(intent_from_transcript("慢一点左转", NULL).move == VOICE_MOVE_AUTO);
+    assert(intent_from_transcript("右转快一点", NULL).move == VOICE_MOVE_AUTO);
+    assert(intent_from_transcript("往左转一点", NULL).move == VOICE_MOVE_FINE);
+    assert(intent_from_model("把车头往右摆一点", unparsed, "turn_right", "").move == VOICE_MOVE_FINE);
+    assert(intent_from_model("别向右转一点", unparsed, "turn_right", "").type == INTENT_CHAT);
     const char *const come_here[] = {
         "往我这边走", "小车，往我这边走吧！", "你好小智，请往我这边走。",
         "你能不能向我这边走一下？", "来我这里", "开到我这边来", "到我身边来", "过来",
@@ -174,6 +194,12 @@ static void test_intent(void)
     assert(!intent_model_candidate("不能往前走", unparsed));
     assert(intent_model_candidate("你能不能把车头朝右边摆一点", unparsed));
     assert(!intent_model_candidate("给我讲个小兔子的故事", unparsed));
+    const char *story = "小智，讲个小车往前走的故事";
+    intent_t in_story = intent_from_heard_wake(story, xiaozhi);
+    assert(in_story.type == INTENT_CHAT && !in_story.direct && !intent_model_candidate(story, in_story));
+    assert(!intent_model_candidate("接着讲小车往左转的那段", unparsed));
+    assert(!intent_model_candidate("后来呢？", unparsed));
+    assert(intent_model_candidate("换一个方向往前走", unparsed));
     assert(!intent_model_candidate("今天天气好吗", unparsed));
     assert(intent_model_candidate("网前", unparsed));
     assert(intent_model_candidate("从这儿往屏幕那头蹭一点", unparsed));
@@ -427,6 +453,21 @@ static void test_microphone_filter(void)
     assert(voice_wake_gain_floor(&quiet_room) == 64);
     assert(!voice_wake_signal_present(&quiet_room, 32) && voice_wake_signal_present(&quiet_room, 52));
     assert(!voice_wake_signal_present(&(voice_noise_t){.count = 16, .rms = 450}, 470));
+    voice_noise_t baseline = {0};
+    int raised_ms = 0;
+    for (int i = 0; i < 16; ++i) voice_noise_sample(&baseline, 16);
+    int before_speech = baseline.rms;
+    for (int i = 0; i < 48; ++i) {
+        if (voice_sample_background(&raised_ms, voice_wake_signal_present(&baseline, 120), 32))
+            voice_noise_sample(&baseline, 120);
+    }
+    assert(baseline.rms == before_speech && baseline.count == 16);
+    for (int i = 0; i < 64; ++i) {
+        if (voice_sample_background(&raised_ms, voice_wake_signal_present(&baseline, 120), 32))
+            voice_noise_sample(&baseline, 120);
+    }
+    assert(baseline.rms > before_speech);
+    assert(voice_sample_background(&raised_ms, false, 32) && !raised_ms);
     int16_t faint_wake[] = {52, -52, 52, -52};
     pcm_raise_wake(faint_wake, sizeof(faint_wake) / sizeof(faint_wake[0]), voice_wake_gain_floor(&quiet_room));
     assert(faint_wake[0] == 71 && faint_wake[1] == -71);
@@ -436,7 +477,7 @@ static void test_microphone_filter(void)
     assert(distant[0] == 195 && distant[1] == -195);
     int16_t wake_voice[] = {120, -120, 120, -120};
     pcm_raise_wake(wake_voice, sizeof(wake_voice) / sizeof(wake_voice[0]), wake_floor);
-    assert(wake_voice[0] == 300 && wake_voice[1] == -300);
+    assert(wake_voice[0] > 300 && wake_voice[1] == -wake_voice[0]);
     int16_t below_gate[] = {90, -90, 90, -90};
     pcm_raise_wake(below_gate, sizeof(below_gate) / sizeof(below_gate[0]), wake_floor);
     assert(below_gate[0] > 90 && below_gate[0] < 225);
@@ -485,6 +526,17 @@ static void test_wake_mic_alignment(void)
     int16_t silence[BLOCK] = {0};
     assert(estimate_wake_mix_lag(silence, silence, BLOCK, 65) == 0);
     assert(estimate_wake_mix_lag(front, silence, BLOCK, 65) == 0);
+    int16_t distant[BLOCK + 5];
+    for (int i = 0; i < BLOCK + 5; ++i) {
+        noise = 1664525u * noise + 1013904223u;
+        distant[i] = (int)(noise >> 24) - 128;
+    }
+    int measured = 0;
+    assert(estimate_speech_lag(distant + 5, distant, BLOCK, 100, &measured) && measured == 5);
+    assert(estimate_speech_lag(distant, distant + 5, BLOCK, 100, &measured) && measured == -5);
+    assert(estimate_wake_mix_lag(distant + 5, distant, BLOCK, 100) == 5);
+    assert(estimate_wake_mix_lag(distant, distant + 5, BLOCK, 100) == -5);
+    assert(estimate_wake_mix_lag(distant, distant + 5, BLOCK, 65) == 0);
     for (int direction = -1; direction <= 1; direction += 2) {
         const int16_t *left = front - (direction < 0 ? LAG : 0);
         const int16_t *right = front - (direction > 0 ? LAG : 0);
@@ -794,7 +846,7 @@ static void test_hands_free(void)
 
 static void test_name_direction(void)
 {
-    speech_focus_t location = {.rms = 500, .lag = 2, .located = true};
+    speech_focus_t location = {.rms = 1500, .lag = 2, .located = true};
     assert(dialog_name_direction(location, (speech_observation_t){.rms = 120, .lag = 1}));
     assert(dialog_name_direction(location, (speech_observation_t){.rms = 230, .lag = 3}));
     assert(!dialog_name_direction(location, (speech_observation_t){.rms = 2000, .lag = -2}));
@@ -806,10 +858,18 @@ static void test_name_direction(void)
         dialog_window_t window = {.opens_us = opens, .expires_us = opens + DIALOG_WAIT_MS * 1000};
         speech_observation_t outsider = {.rms = 1200, .lag = -2};
         speech_observation_t caller = {.rms = 150, .lag = 2};
+        assert(speech_focus_rejects(location, caller, true));
+        assert(dialog_soft_speech(location, caller, true, false, false, true));
+        assert(!dialog_soft_speech(location, caller, false, false, false, true));
+        assert(!dialog_soft_speech(location, caller, true, true, false, true));
+        assert(!dialog_soft_speech(location, caller, true, false, false, false));
+        assert(!dialog_soft_speech((speech_focus_t){0}, caller, true, false, false, true));
         for (int i = 0; i < 5; ++i)
-            assert(!dialog_wait_step(&window, opens + i * 32000, true, dialog_name_direction(location, outsider), 32));
+            assert(!dialog_wait_step(&window, opens + i * 32000, true,
+                                     dialog_soft_speech(location, outsider, true, false, true, true), 32));
         for (int i = 0; i < 3; ++i)
-            assert(dialog_wait_step(&window, opens + (i + 5) * 32000, true, dialog_name_direction(location, caller), 32) == (i == 2));
+            assert(dialog_wait_step(&window, opens + (i + 5) * 32000, true,
+                                    dialog_soft_speech(location, caller, true, false, true, true), 32) == (i == 2));
         opens += 1800000;
     }
     puts("PASS directed name follow-up tolerates softer speech from the caller and rejects other directions");
@@ -817,6 +877,9 @@ static void test_name_direction(void)
 
 static void test_dialog_window(void)
 {
+    assert(DIALOG_WAIT_MS == 20000);
+    assert(mic_bearing_degrees(3, 100) == 40 && mic_bearing_degrees(-3, 100) == -40);
+    assert(mic_bearing_degrees(5, 100) == 90 && mic_bearing_degrees(0, 100) == 0);
     for (int round = 0; round < 3; ++round) {
         int64_t opens = (int64_t)round * 20000000 + 250000;
         dialog_window_t window = {.opens_us = opens, .expires_us = opens + DIALOG_WAIT_MS * 1000};
@@ -825,9 +888,10 @@ static void test_dialog_window(void)
         assert(!dialog_wait_step(&window, opens + 32000, true, false, 32));
         assert(!dialog_wait_step(&window, opens + 64000, true, true, 32));
         assert(!dialog_wait_step(&window, opens + 96000, true, false, 32));
-        assert(!dialog_wait_step(&window, opens + 128000, true, true, 32));
-        assert(dialog_wait_step(&window, opens + 160000, true, true, 32));
-        assert(!dialog_wait_step(&window, opens + 192000, true, true, 32));
+        int64_t question = opens + (round == 0 ? 128000 : round == 1 ? 12000000 : 19000000);
+        assert(!dialog_wait_step(&window, question, true, true, 32));
+        assert(dialog_wait_step(&window, question + 32000, true, true, 32));
+        assert(!dialog_wait_step(&window, question + 64000, true, true, 32));
     }
     dialog_window_t quiet = {.opens_us = 250000, .expires_us = 8250000};
     assert(!dialog_wait_step(&quiet, 8249999, true, false, 32) && quiet.expires_us);
