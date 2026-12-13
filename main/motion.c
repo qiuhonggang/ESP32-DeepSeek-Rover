@@ -1,4 +1,5 @@
 #include "robot.h"
+#include "crash_trace.h"
 #include <stdlib.h>
 #include <string.h>
 #include "driver/gpio.h"
@@ -47,7 +48,7 @@ static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
 {
     sonar_state_t sonar = current_sonar(now);
     if (action == BACK) {
-        bool guarded = source == SRC_ROAM || source == SRC_ROAM_BACKTRACK || source == SRC_APPROACH;
+        bool guarded = source == SRC_ROAM || source == SRC_ROAM_BACKTRACK;
         return !guarded || sonar_can_guard(sonar);
     }
     if (!sonar_can_guard(sonar)) return false;
@@ -56,7 +57,6 @@ static bool shift_allowed(action_t action, motion_source_t source, int64_t now)
         if (action != FORWARD) return sonar_roam_can_turn(sonar, status.cm);
         minimum = sonar_roam_clearance(minimum);
     }
-    if (action == FORWARD && source == SRC_APPROACH) minimum = sonar_approach_clearance(minimum);
     if (action == FORWARD && source == SRC_VOICE) minimum = sonar_voice_clearance(minimum);
     return !drive_front_blocked(sonar, status.cm, minimum);
 }
@@ -146,18 +146,18 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     if (action < FORWARD || action > WIGGLE || wheel < -1 || wheel > 3 ||
         (wheel >= 0 && source != SRC_WEB) || source == SRC_REMOTE || source == SRC_GAMEPAD) return 0;
     bool sustained = action == FORWARD && source == SRC_CONTINUOUS;
-    bool leased = action == FORWARD && duration_ms == 0 && (source == SRC_ROAM || source == SRC_APPROACH);
+    bool leased = action == FORWARD && duration_ms == 0 && (source == SRC_ROAM);
     int maximum = action == FORWARD ? 700 : 390;
     if (source == SRC_NAV) maximum = action == FORWARD ? 1800 : 1700;
     if (source == SRC_VOICE) {
         if (action == FORWARD) maximum = VOICE_FORWARD_MAX_MS;
         if (action == LEFT || action == RIGHT) maximum = 1700;
     }
-    if (source == SRC_APPROACH || source == SRC_CONTINUOUS || source == SRC_ROAM) {
+    if (source == SRC_CONTINUOUS || source == SRC_ROAM) {
         if (action != FORWARD && action != LEFT && action != RIGHT &&
-            !((source == SRC_ROAM || source == SRC_APPROACH) && action == BACK)) return 0;
+            !((source == SRC_ROAM) && action == BACK)) return 0;
         maximum = action == FORWARD ? 1800 : 1700;
-        if ((source == SRC_APPROACH || leased) && speed > APPROACH_MAX_PWM) speed = APPROACH_MAX_PWM;
+        if (leased && speed > ROAM_MAX_PWM) speed = ROAM_MAX_PWM;
         if (action == BACK) {
             maximum = ROAM_BACKOFF_MS;
             if (speed > ROAM_BACKOFF_PWM) speed = ROAM_BACKOFF_PWM;
@@ -218,18 +218,16 @@ uint32_t motion_submit(action_t action, int speed, int duration_ms, motion_sourc
     return ticket;
 }
 
-bool motion_renew(uint32_t ticket, int steering)
+bool motion_renew(uint32_t ticket)
 {
-    if (steering < -DRIVE_STEER_MAX || steering > DRIVE_STEER_MAX) return false;
     taskENTER_CRITICAL(&guard);
     int64_t now = esp_timer_get_time();
     int lease = command.lease_ms;
     bool active = lease && ticket && status.ticket == ticket && status.result == MOTION_RUNNING &&
                   status.armed && !command.driving && command.action == FORWARD &&
-                  (command.source == SRC_APPROACH || (command.source == SRC_ROAM && !steering)) &&
+                  command.source == SRC_ROAM &&
                   (!command.started || now < command.until);
     if (active) {
-        command.target = drive_steer(command.speed, steering);
         if (command.started) command.until = now + lease * 1000;
     }
     taskEXIT_CRITICAL(&guard);
@@ -310,6 +308,9 @@ bool motion_drive_keep(uint32_t ticket, int64_t deadline)
 
 static void echo_isr(void *unused)
 {
+#ifdef ROVER_CRASH_TRACE
+    ++trace_echo_edges;
+#endif
     (void)unused;
     int level = gpio_get_level(PIN_ECHO);
     int64_t now = esp_timer_get_time();

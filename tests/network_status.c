@@ -83,12 +83,11 @@ static void esp_netif_get_ip_info(int netif, esp_netif_ip_info_t *ip) {
     (void)netif; *ip = (esp_netif_ip_info_t){.ip.octet = {192, 168, 1, 9}};
 }
 static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) { ++wifi_reads; strcpy(ap->ssid, "test"); return ESP_OK; }
-audio_status_t audio_status(bool full) { ++audio_reads; return (audio_status_t){.speech_rms=full, .command_queue_overruns=7}; }
+audio_status_t audio_status(bool full) { ++audio_reads; return (audio_status_t){.speech_rms=full, .command_queue_overruns=7, .boot_reason="brownout", .rx_age_ms=13, .tx_age_ms=17, .soft_followups=2}; }
 void motion_read_wheel_pwm(int pwm[4]) { ++wheel_reads; memset(pwm, 0, 4 * sizeof(*pwm)); }
 const char *gamepad_status(void) { return "waiting"; }
 const char *gamepad_drive_status(void) { return "ready"; }
 const char *action_name(action_t action) { (void)action; return "stop"; }
-const char *direction_name(direction_t dir) { (void)dir; return "unknown"; }
 const char *playback_result_name(playback_result_t r) { (void)r; return "complete"; }
 int audio_volume(void) { return 28; }
 const wake_option_t *audio_selected_wake(void) { static const wake_option_t wake = {.phrase = "你好"}; return &wake; }
@@ -164,6 +163,10 @@ int main(int argc, char **argv)
     char query[64];
     snprintf(query,sizeof(query),"view=live&map_id=%s",item(item(full,"nav"),"map_id")->valuestring);
     cJSON *live = snapshot(query, 1, 1, 1);
+    assert(!strcmp(cJSON_GetStringValue(item(live,"boot_reason")), "brownout"));
+    assert(cJSON_GetNumberValue(item(live,"rx_age_ms")) == 13);
+    assert(cJSON_GetNumberValue(item(live,"tx_age_ms")) == 17);
+    assert(cJSON_GetNumberValue(item(live,"soft_followups")) == 2);
     assert(!has(item(live,"nav"),"cells") && !has(live,"resources") && has(live,"capture_result"));
     wire_size("live_cached", live);
     const struct { const char *view; int audio, wheels, ssid; } cases[] = {
@@ -198,7 +201,7 @@ int main(int argc, char **argv)
         if (!strcmp(view,"diag")) assert(has(s,"echo_us") && !has(s,"resources"));
         if (cases[i].audio) {
             bool detail = !strcmp(view,"voice_detail");
-            assert(cloud && !nav && has(cloud,"reply") && has(s,"left_rms"));
+            assert(cloud && !nav && has(cloud,"reply") && has(s,"mic_rms"));
             assert(has(cloud,"first_play_ms") == detail && has(s,"command_queue_overruns") == detail);
             assert(has(cloud,"endpoint_ms") == detail && has(cloud,"queue_ms") == detail);
             assert(has(cloud,"intent_ms") == detail && has(cloud,"asr_connect_ms") == detail);

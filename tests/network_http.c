@@ -212,17 +212,23 @@ int main(void)
         assert(r.status == 500 && !strcmp(r.response, "no_memory"));
     }
     fail_at = 0;
-    const char *settings_body = "{\"volume\":45,\"ap_password\":\"\",\"name_mode\":true}";
-    const char *wake_modes[] = {"{\"require_wake\":true}", "{\"hands_free\":true}", "{\"hands_free\":false}",
-                                "{\"name_mode\":true}", "{\"volume\":45}", "{\"name_mode\":false}"};
-    const unsigned expected_modes[] = {VOICE_WAKE_EVERY_TURN, VOICE_WAKE_NEARBY, VOICE_WAKE_FOLLOWUP,
-                                       VOICE_WAKE_NAME, VOICE_WAKE_NAME, VOICE_WAKE_FOLLOWUP};
+    const char *settings_body = "{\"volume\":45,\"ap_password\":\"\",\"require_wake\":true}";
+    const char *wake_modes[] = {"{\"require_wake\":true}", "{\"volume\":45}", "{\"require_wake\":false}"};
+    const unsigned expected_modes[] = {VOICE_WAKE_EVERY_TURN, VOICE_WAKE_EVERY_TURN, VOICE_WAKE_FOLLOWUP};
     robot_config_t next_mode = robot_config;
     for (unsigned i = 0; i < sizeof(wake_modes) / sizeof(*wake_modes); ++i) {
         cJSON *update = cJSON_Parse(wake_modes[i]);
         assert(update && apply_config(update, &next_mode) && next_mode.wake_mode == expected_modes[i]);
         cJSON_Delete(update);
     }
+    const char *invalid[] = {"{\"name_mode\":true}", "{\"hands_free\":true}"};
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        robot_config_t copy = robot_config;
+        cJSON *update = cJSON_Parse(invalid[i]);
+        assert(update && !apply_config(update, &copy));
+        cJSON_Delete(update);
+    }
+    next_mode = robot_config;
     cJSON *conflict = cJSON_Parse("{\"require_wake\":true,\"hands_free\":true}");
     assert(conflict && !apply_config(conflict, &next_mode));
     cJSON_Delete(conflict);
@@ -265,7 +271,7 @@ int main(void)
     r.received = 0;
     post_config(&r);
     assert(r.status == 200 && restarted && restarting && stores[0].value.volume == 45);
-    assert(stores[0].value.wake_mode == VOICE_WAKE_NAME);
+    assert(stores[0].value.wake_mode == VOICE_WAKE_EVERY_TURN);
     assert(stores[0].value.wake_choice == 14);
     assert(!strcmp(stores[0].value.ap_password, "dedicated-ap-key"));
     puts("PASS config write failure cancels restart; committed settings restart even if the timer fails");

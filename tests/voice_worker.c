@@ -66,6 +66,7 @@ static int xTaskCreatePinnedToCoreWithCaps(void (*task)(void *), const char *nam
     *handle = &fake_model;
     return pdPASS;
 }
+static void vTaskDelay(unsigned ticks) { assert(ticks == 1); }
 static void vTaskDeleteWithCaps(TaskHandle_t task) { assert(task == &fake_model); }
 static model_iface_data_t *create(const char *name, int timeout)
 { assert(name && timeout == 3600); return &fake_model; }
@@ -83,22 +84,32 @@ static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
     }
     static const struct { voice_command_t command; const char *phrase; } script[] = {
         {VOICE_CMD_STOP, "ting che"}, {VOICE_CMD_FORWARD, "qian jin"},
-        {VOICE_CMD_NAME, "xiao zhi"}, {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"},
-        {VOICE_CMD_CALL_APPROACH, "ni guo lai"}, {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bie guo lai"},
-        {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"}, {VOICE_CMD_CALL_APPROACH, "guo lai"},
-        {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai"}, {VOICE_CMD_NAME_NON_MOTION, "ni bie guo lai"},
+        {VOICE_CMD_TRAVEL_LEFT, "wang zuo bian zou"}, {VOICE_CMD_NON_MOTION, "bie guo lai"},
+        {VOICE_CMD_NON_MOTION, "ni bie guo lai"}, {VOICE_CMD_NON_MOTION, "ni bu yao guo lai"},
+        {VOICE_CMD_TRAVEL_LEFT, "wang zuo bian zou"}, {VOICE_CMD_NON_MOTION, "bu yao guo lai"},
+        {VOICE_CMD_TRAVEL_LEFT, "wang zuo bian zou"}, {VOICE_CMD_NON_MOTION, "bie wang zuo bian zou"},
         {VOICE_CMD_FORWARD, "qian jin"}, {VOICE_CMD_LEFT, "zuo zhuan yi dian"},
         {VOICE_CMD_FORWARD, "wang qian zou yi dian"}, {VOICE_CMD_BACK, "hou tui yi dian"},
         {VOICE_CMD_RIGHT, "you zhuan yi dian"},
+        {VOICE_CMD_FORWARD, "qian jin"}, {VOICE_CMD_NON_MOTION, "qian jing"},
+        {VOICE_CMD_FORWARD, "qian jin"}, {VOICE_CMD_NON_MOTION, "bie qian jin"},
+        {VOICE_CMD_LEFT, "zuo zhuan"}, {VOICE_CMD_RIGHT, "you zhuan"},
+        {VOICE_CMD_BACK, "hou tui"}, {VOICE_CMD_FORWARD, "wang qian zou"},
+        {VOICE_CMD_NON_MOTION, "bie hou tui"}, {VOICE_CMD_NON_MOTION, "bie zuo zhuan"},
+        {VOICE_CMD_NON_MOTION, "bie you zhuan"}, {VOICE_CMD_LEFT, "zuo zhuan"},
+        {VOICE_CMD_EMERGENCY, "ji ting"}, {VOICE_CMD_SUSTAIN, "yi zhi wang qian zou"},
+        {VOICE_CMD_TRAVEL_RIGHT, "wang you bian zou"}, {VOICE_CMD_FORWARD, "qian jin"},
     };
     int index = pcm[0] - 30;
     if (index < 0 || index >= (int)(sizeof(script) / sizeof(*script))) return ESP_MN_STATE_DETECTING;
     recognized = (esp_mn_results_t){.num = 1, .command_id = {script[index].command}, .prob = {0.9f}};
     strcpy(recognized.string, script[index].phrase);
-    if (pcm[0] == 36) strcpy(recognized.raw_string, "xiao zhi ni bu yao guo lai");
-    if (pcm[0] == 38) {
+    if (pcm[0] == 36) strcpy(recognized.raw_string, "ni bu yao guo lai");
+    if (pcm[0] == 47) strcpy(recognized.raw_string, "qian jing");
+    if (pcm[0] == 59 || pcm[0] == 60) strcpy(recognized.raw_string, recognized.string);
+    if (pcm[0] == 38 || pcm[0] == 45 || pcm[0] == 56 || pcm[0] == 57) {
         recognized.num = 2;
-        recognized.command_id[1] = VOICE_CMD_NAME_NON_MOTION;
+        recognized.command_id[1] = pcm[0] == 56 ? VOICE_CMD_RIGHT : VOICE_CMD_NON_MOTION;
         recognized.prob[1] = 0.84f;
     }
     return ESP_MN_STATE_DETECTED;
@@ -110,7 +121,7 @@ static char *esp_srmodel_filter(srmodel_list_t *m, const char *prefix, const cha
 static const esp_mn_iface_t *esp_mn_handle_from_name(const char *name) { assert(name); return &iface; }
 static int esp_mn_commands_alloc(const esp_mn_iface_t *m, model_iface_data_t *d)
 { assert(m && d); return ESP_OK; }
-static int esp_mn_commands_add(int c, const char *p) { assert(c && p); return ESP_OK; }
+static int esp_mn_commands_add(int c, const char *p) { assert(c && p && !strstr(p, "xiao zhi")); return ESP_OK; }
 static void esp_mn_commands_free(void) {}
 static int esp_mn_commands_update(void) { return 0; }
 void pcm_raise_quiet(int16_t *p, size_t n, int f, int g) { assert(p && n && f && g && owner); }
@@ -140,69 +151,64 @@ static void spoken(unsigned value, unsigned frames_count)
     work_one();
 }
 
-static void name_dialog(void)
+static void travel_dialog(void)
 {
     voice_commands_reset();
-    spoken(1, 20);
-    assert(voice_address_result(voice_commands_snapshot(), 330, false, true, DIR_CENTER) == NAME_IGNORE);
-    spoken(34, 10);
-    assert(voice_address_result(voice_commands_snapshot(), 490, false, true, DIR_CENTER) == NAME_IGNORE);
-
-    voice_commands_reset();
-    spoken(32, 45); // occur too late to serve as the address at the start of the sentence
-    spoken(34, 16);
-    assert(voice_address_result(voice_commands_snapshot(), 980, false, true, DIR_CENTER) == NAME_IGNORE);
-
-    voice_commands_reset();
-    spoken(32, 16);
-    voice_match_t name = voice_commands_snapshot();
-    assert(name.name_score == 90 && !name.done);
-    assert(voice_address_result(name, 260, false, true, DIR_CENTER) == NAME_ACK);
-    spoken(34, 22);
-    voice_match_t split = voice_commands_snapshot();
-    assert(split.command == VOICE_CMD_CALL_APPROACH && split.name_score == 90);
-    assert(voice_address_result(split, 610, false, true, DIR_CENTER) == NAME_APPROACH);
-    assert(voice_address_result(split, 610, false, false, DIR_CENTER) == NAME_IGNORE);
-
-    voice_commands_reset();
-    spoken(33, 36);
-    voice_match_t whole = voice_commands_snapshot();
-    assert(whole.command == VOICE_CMD_NAMED_APPROACH && !whole.name_score);
-    assert(voice_address_result(whole, 580, false, true, DIR_CENTER) == NAME_APPROACH);
-    assert(voice_address_result(whole, 580, false, true, DIR_UNKNOWN) == NAME_LOCATE);
-    for (int i = 0; i < 6; ++i) push(1, true);
-    assert(voice_address_result(voice_commands_snapshot(), 680, false, true, DIR_CENTER) == NAME_IGNORE);
-
-    const unsigned negatives[] = {35, 36, 38};
-    for (unsigned i = 0; i < sizeof(negatives) / sizeof(*negatives); ++i) {
+    spoken(32, 8);
+    assert(voice_commands_snapshot().command == VOICE_CMD_TRAVEL_LEFT);
+    for (int i = 33; i < 40; ++i) {
         voice_commands_reset();
-        spoken(negatives[i], 40);
-        assert(voice_address_result(voice_commands_snapshot(), 650, false, true, DIR_CENTER) == NAME_IGNORE);
+        spoken(i, 8);
+        voice_command_t cmd = voice_commands_snapshot().command;
+        assert(cmd == ((i == 36 || i == 38) ? VOICE_CMD_NONE : VOICE_CMD_NON_MOTION));
     }
-    voice_commands_reset();
-    spoken(32, 17);
-    spoken(39, 18);
-    assert(voice_address_result(voice_commands_snapshot(), 570, false, true, DIR_CENTER) == NAME_CHAT);
+    puts("PASS no short-name grammar, negative speech and ambiguous directions never drive");
+}
 
+static voice_match_t read_phrase(int token)
+{
     voice_commands_reset();
-    spoken(32, 17);
-    spoken(37, 18); // the decoder only caught the tail of a possible refusal
-    assert(voice_address_result(voice_commands_snapshot(), 570, false, true, DIR_CENTER) == NAME_CHAT);
+    spoken(token, 3);
+    return voice_commands_snapshot();
+}
 
-    voice_commands_reset();
-    spoken(34, 20);
-    assert(voice_address_result(voice_commands_snapshot(), 330, true, true, DIR_CENTER) == NAME_APPROACH);
-    assert(voice_address_result(voice_commands_snapshot(), 330, true, false, DIR_CENTER) == NAME_IGNORE);
-    puts("PASS named local approach, split name and command, directed follow-up, background speech and negative commands");
+static void check_local_routing(void)
+{
+    const int basic[] = {40, 41, 42, 43, 44, 49, 50, 51, 52, 60};
+    for (unsigned i = 0; i < sizeof(basic) / sizeof(*basic); ++i) {
+        voice_match_t match = read_phrase(basic[i]);
+        assert(voice_commands_local(match, 480, true));
+        assert(voice_commands_local(match, 480, false));
+        match.voiced_after_match_ms = 128;
+        assert(!voice_commands_local(match, 480, true));
+    }
+    const int refuse[] = {45, 46, 47, 48, 53, 54, 55, 56};
+    for (unsigned i = 0; i < sizeof(refuse) / sizeof(*refuse); ++i) {
+        voice_match_t match = read_phrase(refuse[i]);
+        assert(!voice_commands_local(match, 480, true));
+        assert(!voice_commands_local(match, 480, false));
+    }
+    assert(read_phrase(48).refused_action == FORWARD);
+    assert(read_phrase(53).refused_action == BACK);
+    assert(read_phrase(54).refused_action == LEFT);
+    assert(read_phrase(55).refused_action == RIGHT);
+    assert(voice_commands_local(read_phrase(30), 180, true));
+    assert(voice_commands_local(read_phrase(57), 180, false));
+    for (int i = 58; i <= 59; ++i) {
+        voice_match_t match = read_phrase(i);
+        assert(!voice_commands_local(match, 800, true));
+        assert(voice_commands_local(match, 800, false));
+    }
+    puts("PASS local basic motion online/offline, reject tails, near-ties, homophones and negation, preserve stops and route review");
 }
 
 int main(void)
 {
     fail_task = true;
-    assert(!voice_commands_init((srmodel_list_t *)&fake_model, 256, 60, false));
+    assert(!voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
     assert(!worker && !frames && !data);
     fail_task = false;
-    assert(voice_commands_init((srmodel_list_t *)&fake_model, 256, 60, true));
+    assert(voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
     voice_commands_reset();
     // A stalled worker never runs inference on the capture stack. History and
     // live PCM share one ordered timeline even after the sender reuses its PCM.
@@ -258,7 +264,7 @@ int main(void)
     push(3, false);
     work_one(); work_one();
     assert(voice_commands_settled(voice_commands_snapshot(), &end) && frames->count == 1);
-    name_dialog();
+    travel_dialog();
     const voice_command_t moves[] = {VOICE_CMD_LEFT, VOICE_CMD_FORWARD, VOICE_CMD_BACK, VOICE_CMD_RIGHT};
     for (unsigned i = 0; i < sizeof(moves) / sizeof(*moves); ++i) {
         voice_commands_reset();
@@ -270,6 +276,7 @@ int main(void)
     spoken(40, 3);
     assert(voice_commands_snapshot().move == VOICE_MOVE_AUTO);
     puts("PASS offline small movements are distinct from normal commands");
+    check_local_routing();
     voice_commands_deinit();
     assert(!frames && !worker && !data);
     puts("PASS ordered history/live frames, final-frame stop, in-flight cancellation and overflow recovery");

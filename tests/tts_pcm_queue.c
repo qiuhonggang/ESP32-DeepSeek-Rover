@@ -27,36 +27,25 @@ void heap_caps_free(void *block)
 static void test_published_bytes(void)
 {
     tts_pcm_queue_t queue = {0};
-    static const uint8_t input[16001] = {17, 28, 39};
+    const uint8_t input[] = {17,28,39,40,51,62,73};
     const uint8_t *data;
     assert(!tts_pcm_peek(&queue, &data) && !data);
+    fail_at = allocations + 1;
+    assert(!tts_pcm_init(&queue, 5) && !live_blocks);
+    assert(tts_pcm_init(&queue, 5) && !tts_pcm_init(&queue, 5));
     assert(tts_pcm_append(&queue, input, 3));
     assert(tts_pcm_peek(&queue, &data) == 3);
-    // Another callback can append while the resampler reads the first block.
-    assert(tts_pcm_append(&queue, input + 3, sizeof(input) - 3));
-    assert(!memcmp(data, input, 3));
-    size_t offset = 3;
-    tts_pcm_consume(&queue, offset);
-    assert(live_blocks == 4);
-    size_t count;
-    while ((count = tts_pcm_peek(&queue, &data))) {
-        assert(!memcmp(data, input + offset, count));
-        size_t before = live_blocks;
-        tts_pcm_consume(&queue, count);
-        assert(live_blocks == before - 1);
-        offset += count;
-    }
-    assert(offset == sizeof(input) && !live_blocks);
-
-    fail_at = allocations + 2;
-    assert(!tts_pcm_append(&queue, input, sizeof(input)));
+    assert(!tts_pcm_append(&queue, input + 3, 3) && queue.used == 3);
+    assert(tts_pcm_append(&queue, input + 3, 2) && !memcmp(data, input, 3));
+    tts_pcm_consume(&queue, 2);
+    assert(tts_pcm_peek(&queue, &data) == 3);
+    assert(tts_pcm_append(&queue, input + 5, 2) && !memcmp(data, input + 2, 3));
+    tts_pcm_consume(&queue, 3);
+    assert(tts_pcm_peek(&queue, &data) == 2 && !memcmp(data, input + 5, 2));
     assert(live_blocks == 1);
     tts_pcm_clear(&queue);
-    assert(!live_blocks && !queue.head && !queue.tail);
-    assert(tts_pcm_append(&queue, input, 1));
     tts_pcm_clear(&queue);
-    tts_pcm_clear(&queue);
-    assert(!live_blocks);
+    assert(!live_blocks && !queue.data && !queue.used);
 }
 
 static void test_stream(void)
@@ -74,6 +63,7 @@ static void test_stream(void)
     tts_pcm_queue_t queue = {0};
     size_t next = 0, written = 0;
     peak_blocks = 0;
+    assert(tts_pcm_init(&queue, 16384));
     while (next < INPUT_BYTES) {
         size_t n = INPUT_BYTES - next;
         if (n > 9731) n = 9731; // deliberately split 16-bit samples and memory blocks
@@ -85,11 +75,13 @@ static void test_stream(void)
             written += pcm_resample_24_to_16(&resampler, data, n, actual + written, OUTPUT_SAMPLES - written);
             tts_pcm_consume(&queue, n);
         }
-        assert(!live_blocks);
+        assert(live_blocks == 1);
     }
     written += pcm_resampler_finish_16(&resampler, actual + written);
     assert(written == samples && !memcmp(expected, actual, samples * sizeof(*actual)));
-    assert(peak_blocks == 3);
+    assert(peak_blocks == 1);
+    tts_pcm_clear(&queue);
+    assert(!live_blocks);
     free(actual);
     free(expected);
     free(input);

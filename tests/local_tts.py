@@ -74,7 +74,7 @@ with tempfile.TemporaryDirectory(prefix="rover-local-tts-") as tmp:
         header.parent.mkdir(exist_ok=True)
         header.write_text('#include "local_sdk.h"\n')
     (work / "local_wait.inc").write_text(cloud[cloud.index("static void report_local_playback("):
-                                               cloud.index("static bool speak_local(")])
+                                               cloud.rindex("static bool speak_local(")])
     binary = work / "local_tts"
     subprocess.run([*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
                     *shlex.split(os.environ.get("CFLAGS", "")), "-I", work, "-I", repo / "tests", "-I", repo / "main",

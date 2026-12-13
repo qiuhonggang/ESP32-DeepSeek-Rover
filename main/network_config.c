@@ -1,12 +1,14 @@
 #include "network_config.h"
 #include <string.h>
 
-static const char current_key[] = "config-v10";
-static const char previous_key[] = "config-v9";
+static const char current_key[] = "config-v11";
+static const char v10_key[] = "config-v10";
+static const char v9_key[] = "config-v9";
 static const struct {const char *key; size_t size;} versions[] = {
     {current_key, sizeof(robot_config_t)},
-    {previous_key, sizeof(robot_config_t)},
-    {"config-v8", sizeof(robot_config_t)},
+    {v10_key, offsetof(robot_config_t, reserved_v11)},
+    {v9_key, offsetof(robot_config_t, reserved_v11)},
+    {"config-v8", offsetof(robot_config_t, reserved_v11)},
     {"config-v7", offsetof(robot_config_t, wake_mode)},
     {"config-v6", offsetof(robot_config_t, quiet_pwm)},
     {"config-v5", offsetof(robot_config_t, swap_rear)},
@@ -21,7 +23,7 @@ const network_tuning_t network_tunings[] = {
     TUNE(stop_cm, 10, 100), TUNE(speed, 80, MOTOR_MAX_PWM), TUNE(nav_speed, 65, 180),
     TUNE(step_ms, 130, 1800), TUNE(turn_left_ms, 120, 1700), TUNE(turn_right_ms, 120, 1700),
     TUNE(cell_cm, 20, 45), TUNE(vad_rms, 50, 3500), TUNE(barge_rms, 80, 4500),
-    TUNE(mic_spacing_mm, 40, 220), TUNE(volume, 0, SPEAKER_MAX_VOLUME), TUNE(ref_delay, 0, 3),
+    TUNE(volume, 0, SPEAKER_MAX_VOLUME), TUNE(ref_delay, 0, 3),
 };
 #undef TUNE
 const size_t network_tuning_count = sizeof(network_tunings) / sizeof(network_tunings[0]);
@@ -113,12 +115,13 @@ esp_err_t network_config_read(robot_config_t *config, bool legacy_available, con
             nvs_close(handle);
             if (err != ESP_OK) return err;
             if (bytes != versions[v].size || !valid_strings(&saved)) return ESP_ERR_INVALID_SIZE;
+            // Retired nearby and name-only modes now require a full wake.
+            if (saved.wake_mode > VOICE_WAKE_EVERY_TURN) saved.wake_mode = VOICE_WAKE_FOLLOWUP;
             if (!valid_tuning(&saved)) return ESP_ERR_INVALID_STATE;
             // Legacy customized keys may predate the policy for newly chosen passwords.
-            bool modern = versions[v].key == current_key || versions[v].key == previous_key;
+            bool modern = versions[v].key == current_key || versions[v].key == v10_key || versions[v].key == v9_key;
             if (modern && (!saved.console_key[0] || strlen(saved.ap_password) < 8))
                 return ESP_ERR_INVALID_STATE;
-            if (v && saved.mic_spacing_mm == 65) saved.mic_spacing_mm = DEFAULT_MIC_SPACING_MM;
             if (bytes <= offsetof(robot_config_t, wifi_profiles) && saved.legacy_ssid[0]) {
                 if (!wifi_profiles_add(&saved.wifi_profiles, NULL, saved.legacy_ssid, saved.legacy_password))
                     return ESP_ERR_INVALID_STATE;

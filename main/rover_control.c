@@ -19,7 +19,7 @@ static esp_timer_handle_t restart_timer;
 static atomic_int phase = RUNNING;
 static atomic_uint pad_generation;
 static control_phase_t before_restart;
-static bool startup_arm_pending = true;
+static bool startup_arm_pending;
 static atomic_int epoch;
 static int retired[RETIRED_SESSIONS];
 static unsigned next_retired;
@@ -110,16 +110,6 @@ void control_voice_capture(void)
     control_lock();
     if (control_motion_available_locked() && !nav_continuous_active()) nav_stop_locked(false);
     control_unlock();
-}
-
-bool control_hands_free_idle(void)
-{
-    if (!control_try_lock()) return false;
-    motion_status_t chassis = motion_status();
-    bool idle = control_motion_available_locked() && nav_idle_locked() &&
-                !chassis.moving && !chassis.braking && chassis.result != MOTION_RUNNING;
-    control_unlock();
-    return idle;
 }
 
 void control_wifi_lost(void)
@@ -315,8 +305,8 @@ void control_tick_locked(void)
     const char *message = "remote_stopped";
     if (reason && !strcmp(reason, "lease")) message = "drive_lease_expired";
     else if (reason && !strcmp(reason, "lock")) message = "locked";
-    else if (reason && !strcmp(reason, "obstacle")) message = "approach_obstacle";
-    else if (reason && !strcmp(reason, "echo")) message = "approach_no_echo";
+    else if (reason && !strcmp(reason, "obstacle")) message = "travel_obstacle";
+    else if (reason && !strcmp(reason, "echo")) message = "travel_sensor_fault";
     end_remote(message, false);
 }
 
@@ -328,6 +318,10 @@ static void restart_after_response(void *unused)
 
 void control_start(void)
 {
+    // Never re-arm on a crash, watchdog or brownout. A deliberate power
+    // cycle, reset button or settings restart retains normal startup behavior.
+    esp_reset_reason_t reset = esp_reset_reason();
+    startup_arm_pending = reset == ESP_RST_POWERON || reset == ESP_RST_EXT || reset == ESP_RST_SW;
     lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(lock ? ESP_OK : ESP_ERR_NO_MEM);
     epoch = (int)(esp_random() % INT_MAX) + 1;

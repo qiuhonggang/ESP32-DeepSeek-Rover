@@ -34,6 +34,8 @@ int64_t esp_timer_get_time(void);
 esp_err_t esp_timer_create(const esp_timer_create_args_t *args, esp_timer_handle_t *timer);
 esp_err_t esp_timer_start_once(esp_timer_handle_t timer, uint64_t delay);
 uint32_t esp_random(void);
+typedef enum { ESP_RST_POWERON, ESP_RST_EXT, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_BROWNOUT } esp_reset_reason_t;
+esp_reset_reason_t esp_reset_reason(void);
 void esp_restart(void);
 
 typedef int nvs_open_mode_t;

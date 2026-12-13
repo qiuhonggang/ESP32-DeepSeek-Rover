@@ -9,7 +9,7 @@ import tempfile
 repo = Path(__file__).resolve().parents[1]
 cloud = (repo / "main/cloud.c").read_text()
 limits = "\n".join(line for line in cloud.splitlines() if line.startswith((
-    "#define FLASH_TEXT_IDLE_US ", "#define TTS_AUDIO_IDLE_US ", "#define TTS_MAX_BYTES ",
+    "#define FLASH_TEXT_IDLE_US ", "#define TTS_AUDIO_IDLE_US ", "#define TTS_SHORT_IDLE_US ", "#define TTS_SHORT_START_US ", "#define TTS_MAX_BYTES ",
     "#define HTTP_REUSE_MS ", "#define FLASH_STREAM_READ_MS ",
     "#define HTTP_POST_TIMEOUT_MS ", "#define ASR_WRITE_TIMEOUT_MS ", "#define HTTP_BODY_POLL_MS ",
     "#define HTTP_WRITE_CHUNK ", "#define HTTP_AUDIO_WRITE_CHUNK ",
@@ -27,6 +27,7 @@ source = r'''
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
+#include "crash_trace.h"
 #include "tts_text.h"
 
 #define MALLOC_CAP_SPIRAM 0
@@ -47,6 +48,7 @@ source = r'''
 #define ESP_ERR_HTTP_EAGAIN 37
 #define PCM_TTS_TAIL_SAMPLES 8
 #define PCM_TTS_INPUT_RATE 24000
+#define CLOUD_HOLD_SAMPLES (16000 * 6)
 typedef int BaseType_t;
 typedef int SemaphoreHandle_t;
 typedef struct { bool has_partial; } pcm_resampler_t;
@@ -70,11 +72,12 @@ static int retired_tts;
 enum scenario {
     SUCCESS, FLASH_SLOW, FLASH_LENGTH, FLASH_FILTER, FLASH_TIMEOUT, FLASH_EOF,
     WS_FAIL_AFTER_AUDIO, WS_FAIL_BEFORE_AUDIO, WS_STALL, WS_PLAYER_FAILED, WS_CANCELLED,
-    HTTP_CUT_ONCE, HTTP_CUT_TWICE, STORY, USAGE_TAIL,
+    HTTP_CUT_ONCE, HTTP_CUT_TWICE, HTTP_STALL, HTTP_TRICKLE, WS_TRICKLE, STORY, USAGE_TAIL,
 };
 static enum scenario scenario;
 static tts_stream_t socket_state;
 static int64_t simulated_us;
+static unsigned fallbacks;
 static unsigned read_count, http_requests, http_reads, recovered, audio_end;
 static bool rendered, cancelled, http_is_complete;
 static char http_handle;
@@ -146,12 +149,26 @@ static void esp_http_client_cleanup(void *client) { (void)client; }
 static int esp_http_client_read(void *client, char *buffer, size_t capacity)
 {
     if (client == &http_handle) {
-        if (!http_reads++) {
-            assert(capacity >= 12);
-            memset(buffer, 0, 12);
-            return 12;
+        if (scenario == HTTP_TRICKLE && http_reads < 1000) {
+            simulated_us += 1000000;
+            memset(buffer, 0, 6);
+            http_reads += 6;
+            return 6;
         }
-        if ((scenario == HTTP_CUT_ONCE && http_requests == 1) || scenario == HTTP_CUT_TWICE) return -1;
+        if (scenario == HTTP_STALL) {
+            simulated_us += 250000;
+            return -ESP_ERR_HTTP_EAGAIN;
+        }
+        bool cut = (scenario == HTTP_CUT_ONCE && http_requests == 1) || scenario == HTTP_CUT_TWICE;
+        unsigned target = cut ? 20097 : 12;
+        if (http_reads < target) {
+            unsigned bytes = target - http_reads;
+            if (bytes > capacity) bytes = capacity;
+            memset(buffer, 0, bytes);
+            http_reads += bytes;
+            return (int)bytes;
+        }
+        if (cut) return -1;
         http_is_complete = true;
         return 0;
     }
@@ -205,10 +222,17 @@ static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started, si
     (void)id; (void)resampler;
     if (submitted[0] && scenario != WS_FAIL_BEFORE_AUDIO) {
         rendered = *started = true;
-        *consumed = 6;
-        atomic_store(&stream->pcm_bytes, 6);
+        if (scenario != WS_TRICKLE) {
+            *consumed = 6;
+            atomic_store(&stream->pcm_bytes, 6);
+        }
     }
     if (atomic_load(&stream->input_finished)) {
+        if (scenario == WS_TRICKLE && simulated_us < 30000000) {
+            *consumed += 6;
+            atomic_store(&stream->pcm_bytes, *consumed);
+            return true;
+        }
         if (scenario == WS_CANCELLED) {
             cancelled = true;
             return false;
@@ -226,12 +250,15 @@ static bool enqueue_pcm(uint32_t id, const int16_t *buffer, size_t count)
 { (void)id; (void)buffer; (void)count; return true; }
 static size_t pcm_resample_24_to_16(pcm_resampler_t *state, const uint8_t *pcm, size_t bytes,
                                      int16_t *out, size_t capacity)
-{ (void)state; (void)pcm; assert(bytes == 12 && capacity >= 4); memset(out, 0, 8); return 4; }
+{ (void)pcm; assert(bytes / 3 <= capacity); state->has_partial = bytes & 1;
+  memset(out, 0, bytes / 3 * 2); return bytes / 3; }
 static size_t pcm_resampler_finish_16(pcm_resampler_t *state, int16_t *tail) { (void)state; (void)tail; return 0; }
 static void audio_end_play(uint32_t id) { assert(id == 1); ++audio_end; }
-static bool finish_playback(uint32_t id) { return id == 1; }
+static bool finish_playback(uint32_t id) { audio_end_play(id); return id == 1; }
+static bool speak_local(const char *reply, uint32_t id)
+{ assert(current(id) && *reply); ++fallbacks; return true; }
 static bool audio_prepare_playback_retry(uint32_t id) { return current(id); }
-static bool audio_begin_cloud_play(uint32_t id, bool websocket) { (void)websocket; return current(id); }
+static bool audio_begin_cloud_play(uint32_t id, bool websocket, bool brief) { (void)brief; (void)websocket; return current(id); }
 static void audio_recover_playback(uint32_t id) { assert(id == 1); ++recovered; }
 static void xSemaphoreTake(SemaphoreHandle_t mutex, int timeout) { (void)mutex; (void)timeout; }
 static void xSemaphoreGive(SemaphoreHandle_t mutex) { (void)mutex; }
@@ -248,7 +275,7 @@ static void reset(enum scenario test)
     first_submit = 0;
     scenario = test;
     rendered = cancelled = false;
-    simulated_us = read_count = audio_end = http_requests = recovered = 0;
+    simulated_us = fallbacks = read_count = audio_end = http_requests = recovered = 0;
     atomic_store(&tts_retried, false);
     last_phase = "";
     submitted[0] = 0;
@@ -305,15 +332,34 @@ int main(void)
     assert(run(WS_FAIL_AFTER_AUDIO, reply, sizeof(reply)) && rendered && !strcmp(reply, submitted) &&
            http_requests == 1 && atomic_load(&tts_retried));
     assert(run(WS_FAIL_BEFORE_AUDIO, reply, sizeof(reply)) && !rendered && http_requests == 1);
-    assert(run(WS_STALL, reply, sizeof(reply)) && simulated_us >= TTS_AUDIO_IDLE_US && http_requests == 1);
+    assert(run(WS_STALL, reply, sizeof(reply)) && simulated_us >= TTS_SHORT_IDLE_US &&
+           simulated_us < TTS_AUDIO_IDLE_US && !http_requests && fallbacks == 1);
+    assert(tts_idle_limit(73) == TTS_AUDIO_IDLE_US);
+    reset(HTTP_STALL);
+    assert(speak_http("固定测试文字。", 1, true) && http_requests == 1 && fallbacks == 1 &&
+           simulated_us >= TTS_SHORT_IDLE_US && simulated_us < TTS_AUDIO_IDLE_US);
+    reset(HTTP_TRICKLE);
+    assert(speak_http("短回答。", 1, true) && fallbacks == 1 && http_requests == 1 && !audio_end);
+    assert(simulated_us == TTS_SHORT_START_US && http_reads > 6);
+    assert(run(WS_TRICKLE, reply, sizeof(reply)) && fallbacks == 1 && !http_requests && !audio_end);
+    assert(simulated_us >= TTS_SHORT_START_US && simulated_us < TTS_SHORT_START_US + 1000000);
+    reset(HTTP_TRICKLE);
+    const int64_t shared = tts_start_deadline(72);
+    simulated_us += 6000000;
+    assert(speak_http_before("短回答。", 1, false, shared) && fallbacks == 1 && simulated_us == shared);
+    assert(!tts_start_deadline(73));
+    assert(tts_read_deadline(TTS_SHORT_IDLE_US, shared, 3 * CLOUD_HOLD_SAMPLES) > shared);
+    puts("PASS trickling WS and HTTP share one startup deadline, long and already playable audio are exempt");
+    puts("PASS idle short WS and HTTP skip extra network attempts and rescue complete text locally");
     assert(!run(WS_PLAYER_FAILED, reply, sizeof(reply)) && !strcmp(last_phase, "tts_playback_error") && !http_requests);
     assert(!run(WS_CANCELLED, reply, sizeof(reply)) && !http_requests);
 
     reset(HTTP_CUT_ONCE);
     assert(speak_http("固定测试文字。", 1, true) && http_requests == 2 && atomic_load(&tts_retried));
     reset(HTTP_CUT_TWICE);
-    assert(!speak_http("固定测试文字。", 1, true) && http_requests == 2 &&
-           !strcmp(last_phase, "tts_stream_incomplete") && recovered);
+    assert(speak_http("固定测试文字。", 1, true) && http_requests == 2 &&
+           http_reads == 20097 && fallbacks == 1 && !audio_end);
+    puts("PASS 20097-byte short read twice falls back locally without publishing an incomplete reply");
     puts("PASS slow advancing Flash, missing terminator after stop, stalled/aborted Flash");
     puts("PASS one HTTP replay for interrupted WS or HTTP; no replay after cancellation or I2S failure");
 }

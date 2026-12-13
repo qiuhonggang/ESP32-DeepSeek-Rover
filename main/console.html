@@ -155,18 +155,15 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
 </section>
 <details id="voice_details"><summary>录音、耗时与故障详情</summary><dl>
   <dt>局域网</dt><dd id="ip">—</dd><dt>唤醒与回声</dt><dd id="wake">—</dd>
+  <dt>启动与音频任务</dt><dd id="audio_boot">—</dd>
   <dt>音频诊断</dt><dd id="audio_io">—</dd><dt>播报结束原因</dt><dd id="playback_result">—</dd>
   <dt>最近一次录音</dt><dd id="capture">—</dd><dt>本轮硬件读数</dt><dd id="turn_hardware">—</dd>
   <dt>本轮耗时</dt><dd id="stream_timings">—</dd><dt>Flash Token</dt><dd id="token_usage">—</dd>
 </dl></details>
 <section><h2>麦克风与扬声器</h2>      <div class="mic-test test-group">
 
-        <p class="small">站到小车左侧或右侧说一句，观察下面的电平和方位。</p>
-        <div class="fields">
-          <label>左麦 <span id="mic_left">—</span><meter id="mic_left_meter" min="0" max="4096" value="0"></meter></label>
-          <label>右麦 <span id="mic_right">—</span><meter id="mic_right_meter" min="0" max="4096" value="0"></meter></label>
-        </div>
-        <p>说话方位 <strong id="mic_direction">—</strong></p>
+        <p class="small">单麦接右声道，L/R 接 3V3。请按车头方向说“往左边走”或“往右边走”，遇障停车。</p>
+        <label>麦克风 <span id="mic_level">—</span><meter id="mic_meter" min="0" max="4096" value="0"></meter></label>
       </div>
 
   <div class="row"><button data-command="debug_asr">只测语音识别</button><button data-command="tone">喇叭测试音</button><button data-command="wake_feedback">测试唤醒应答</button></div>
@@ -293,11 +290,8 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
         <label class="check"><input type="checkbox" name="history">保存近期对话</label>
         <label class="check"><input type="checkbox" name="barge">播报时可直接开口打断</label>
         <label class="check"><input type="checkbox" name="require_wake">每句话都要唤醒（多人环境）</label>
-        <label class="check"><input type="checkbox" name="hands_free" aria-describedby="hands_free_hint">近距离免唤醒</label>
-        <label class="check"><input type="checkbox" name="name_mode" aria-describedby="name_mode_hint">叫名字模式</label>
       </div>
-      <p class="small" id="hands_free_hint">小车停稳时，靠近车头直接问话。要让小车移动，请先说唤醒词。</p>
-      <p class="small" id="name_mode_hint">说「小智，你过来」可离线执行。只叫「小智」也能接话，随后朝小车说话即可继续。</p>
+      <p class="small">先说完整唤醒词，可以连着说问题。默认每次回复后有 20 秒可以直接接着问，说「不聊了」结束。开启逐句唤醒后，每次提问都要先唤醒。</p>
       <details>
         <summary>测距、电机和声音</summary>
         <div class="fields">
@@ -308,7 +302,6 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
           <label>左转 90°（ms）<input name="turn_left_ms" type="number" min="120" max="1700" required></label>
           <label>右转 90°（ms）<input name="turn_right_ms" type="number" min="120" max="1700" required></label>
           <label>格边长（cm）<input name="cell_cm" type="number" min="20" max="45" required></label>
-          <label>双麦拾音孔中心距（mm）<input name="mic_spacing_mm" type="number" min="40" max="220" required></label>
           <label>收音门限（RMS）<input name="vad_rms" type="number" min="50" max="3500" required></label>
           <label>播报中插话门限（RMS）<input name="barge_rms" type="number" min="80" max="4500" required></label>
           <label>播报音量（%）<input name="volume" type="number" min="0" max="100" required></label>
@@ -349,7 +342,7 @@ const byId = id => document.getElementById(id);
 const form = byId('config');
 const field = name => form.elements.namedItem(name);
 const canvas = byId('map'), pen = canvas.getContext('2d');
-const numeric = ['stop_cm','speed','nav_speed','step_ms','turn_left_ms','turn_right_ms','cell_cm','vad_rms','barge_rms','mic_spacing_mm','volume','ref_delay'];
+const numeric = ['stop_cm','speed','nav_speed','step_ms','turn_left_ms','turn_right_ms','cell_cm','vad_rms','barge_rms','volume','ref_delay'];
 const wifiList = byId('wifi_networks'), wifiAdd = byId('wifi_add');
 const wifiSaved = new Map();
 const wifiEncoder = new TextEncoder();
@@ -378,12 +371,9 @@ const navLabels = {origin_required:'待校准起点',origin_set:'起点已对齐
   motion_refused:'前进被拦截',navigation_timeout:'达到本轮时限，可从这里继续',
   scan_inconclusive:'部分方向测距未稳定，暂无路线',sonar_fault:'测距故障，已停车',sonar_stale:'测距采样过期，已停车',
   map_rechecking:'正在复查当前位置周围',map_rechecked:'附近复查完成',map_rechecked_partial:'附近已复查，无有效距离的方向保留原样',
-  approach_turning:'正朝声源侧转向',approach_measuring:'转向后重新测距',approach_moving:'正沿车头方向连续靠近',
-  approach_near_source:'可能已到声源附近，已停车',approach_check_obstacle:'前方有障碍，正在确认声源',
-  approach_bypassing:'正在绕开障碍',approach_backing:'正在后退腾出转向空间',approach_wait_clear:'暂无绕行通道，已停车等待',
-  forward_moving:'正在持续前进',approach_obstacle:'前方有障碍，已停',approach_no_echo:'测距异常或采样过期，已停',
-  approach_detour:'正在转向找通道',approach_wait_sound:'已停稳，等你继续说话',approach_sound_lost:'没再听到声源，已停',
-  approach_cancelled:'已取消行驶',approach_refused:'行驶未启动',
+  travel_left:'正在左转',travel_right:'正在右转',travel_measuring:'转向后重新测距',
+  forward_moving:'正在持续前进',travel_obstacle:'前方有障碍，已停',travel_sensor_fault:'测距异常或采样过期，已停',
+  travel_cancelled:'已取消行驶',travel_refused:'行驶未启动',
   roam_moving:'自由探索中',roam_turning:'自由探索转向',roam_backing:'前方太近，正在后退腾出转向空间',roam_measuring:'正在重新测距',
   roam_wait_clear:'已停车检测，通道恢复后继续探索',
   roam_recovering:'避障中断了步进，继续自由探索，暂停更新地图',
@@ -409,7 +399,7 @@ const wheels = ['左前','右前','左后','右后'];
 const actions = {move_forward:'前进',move_backward:'后退',turn_left:'左转',turn_right:'右转',happy_wiggle:'摇摆'};
 const intents = {...actions, forward_until_blocked:'持续前进', roam:'自由探索', stop:'停车',
   emergency:'急停并锁定',end_dialog:'结束对话',volume:'调整音量',voice_pace:'调整速度',motor_enable:'启用电机',
-  approach:'过来', face_sound:'听声转向', explore:'扫描建图', navigate:'地点导航', mark:'标记地点', remember:'记住偏好', wake:'重新唤醒'};
+  left_until_blocked:'左转后持续前进', right_until_blocked:'右转后持续前进', explore:'扫描建图', navigate:'地点导航', mark:'标记地点', remember:'记住偏好', wake:'重新唤醒'};
 const motorStops = {echo:'当前动作需要有效测距',echo_range:'回波信号异常',stale:'测距采样过期',obstacle:'前方避障保护',lock:'电机锁定',stop:'停车指令',pwm:'PWM 输出故障',lease:'控制续期结束'};
 const motorResults = {idle:'空闲',running:'执行中',done:'脉冲已发完',aborted:'已中断'};
 const gamepadLabels = {starting:'正在启动手柄蓝牙',unpaired:'手柄未配对',
@@ -422,7 +412,6 @@ const gamepadDriveLabels = {no_input:'等待第一帧按键数据', stale:'超�
   driving:'正在遥控，松开 ZR 或按 B 停车', obstacle:'前向测距已拦停，可直接后退；回中后可重新尝试前进',
   refused:'未接管底盘，可按 B 停止当前动作，再松开 ZR 并回中', arm_refused:'启用未成功，等车停稳后再轻按 +'};
 const colors = {'.':'#5f8e80','#':'#c57d7e','?':'#1c373b'};
-const directions = {left:'左侧',right:'右侧',center:'中线附近'};
 const paces = {slow:'慢',normal:'正常',fast:'快'};
 function notice(message, error = false) {
   byId('notice').textContent = message;
@@ -723,12 +712,12 @@ function draw() {
 function renderVoiceDetails(s, cloud) {
   const hardware = cloud.hardware;
   show('turn_hardware', hardware ?
-    [directions[hardware.speech_direction] || '方位不确定',
+    [
       hardware.front_cm == null ? '前方无读数' : '车头前方 ' + hardware.front_cm + ' cm',
       '语音速度档 ' + paces[cloud.voice_pace]].join(' · ') : '—');
   const stages = [
     ttsPaths[cloud.tts_path],
-    cloud.tts_retried && '已尝试 HTTP 重新播报',
+    cloud.tts_retried && '已切换合成方式重试',
     cloud.first_play_ms && (cloud.asr_ms ? '说完→I²S ' : '开始→I²S ') + cloud.first_play_ms + ' ms',
     cloud.endpoint_ms && '收音收尾 ' + cloud.endpoint_ms + ' ms',
     cloud.queue_ms > 10 && '排队 ' + cloud.queue_ms + ' ms',
@@ -746,25 +735,26 @@ function renderVoiceDetails(s, cloud) {
   show('token_usage', cloud.prompt_tokens >= 0 && cloud.completion_tokens >= 0 ?
     '输入 ' + cloud.prompt_tokens + ' · 输出 ' + cloud.completion_tokens +
     (cloud.cached_tokens >= 0 ? ' · 缓存命中 ' + cloud.cached_tokens : '') : '—');
-  show('wake', (s.name_mode ? (s.local_commands_ready ? s.wake_word : '叫名识别未就绪') :
-    s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
-    (s.wake_ready ? ' · WakeNet 命中 ' + (s.unseparated_wakes || 0) + ' 次 · 提示音入队 ' + (s.wake_cue || 0) + ' 次' : '') +
-    (s.wake_ack_ms ? (s.name_mode ? ' · 上次说完到应答 ' : ' · 上次唤醒命中到应答确认 ') + s.wake_ack_ms + ' ms' : '') +
+  show('wake', (s.wake_ready ? s.wake_word : '唤醒模型未加载') + (s.aec ? ' · AEC' : '') +
+    (s.wake_ready ? ' · WakeNet 命中 ' + (s.wake_hits || 0) + ' 次 · 提示音入队 ' + (s.wake_cue || 0) + ' 次' : '') +
+    (s.wake_ack_ms ? ' · 上次唤醒命中到应答确认 ' + s.wake_ack_ms + ' ms' : '') +
     (s.wake_cue_submit_ms ? ' · 应答音入队到提交播放 ' + s.wake_cue_submit_ms + ' ms' : '') +
-    (s.name_mode ? ' · 叫名字 ' + (s.name_captures || 0) + ' 次' :
-      s.hands_free ? ' · 近距离免唤醒 ' + (s.hands_free_captures || 0) + ' 次' : s.require_wake ? ' · 每句话都要唤醒' : '') +
+    (s.require_wake ? ' · 每句话都要唤醒' : ' · 连续对话') +
     (s.local_commands_ready ? ' · 本地指令就绪' : '') +
     (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
-      s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : '') +
-    (s.focus_direction && s.focus_direction !== 'unknown' ? ' · 当前会话声源 ' + directions[s.focus_direction] : ''));
+      s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : ''));
+  const bootReason = ({power_on:'上电或复位',external:'外部复位',software:'软件重启',panic:'程序异常',
+    interrupt_wdt:'中断看门狗',task_wdt:'任务看门狗',watchdog:'看门狗',brownout:'欠压复位'})[s.boot_reason];
+  show('audio_boot', s.boot_reason ? (bootReason || '其他原因') + ' · 运行 ' + Math.floor(s.up_ms / 1000) +
+    ' 秒 · 距上次采集 / 输出 ' + s.rx_age_ms + ' / ' + s.tx_age_ms + ' ms · 轻声接话 ' + s.soft_followups + ' 次' : '—');
   show('audio_io', 'I²S 读写错误 ' + s.i2s_rx_errors + ' / ' + s.i2s_tx_errors +
        ' · 口令队列溢出 ' + (s.command_queue_overruns || 0) + ' 次 · 麦克风 RX 队列溢出 ' + (s.i2s_rx_queue_overruns || 0) + ' 次 · 扬声器数字峰值 ' + s.speaker_pcm_peak + ' · I²S 供数延迟 ' + (s.i2s_tx_queue_overruns || 0) + ' 次 · 缓冲耗尽 ' + s.playback_underruns + ' 次 · 插话核验暂停 ' + s.barge_checks +
-       ' 次' + (s.play_buffer_ms ? ' · 首帧入队到提交播放 ' + s.play_buffer_ms + ' ms' : '') + ' · 屏蔽旁音 ' + (s.focus_rejected || 0) + ' 帧');
+       ' 次' + (s.play_buffer_ms ? ' · 首帧入队到提交播放 ' + s.play_buffer_ms + ' ms' : '') + ' · 弱音过滤 ' + (s.focus_rejected || 0) + ' 帧');
   show('playback_result', ({complete:'完整播完',voice:'插话打断',wake_word:'唤醒词打断',manual:'手动停止',
     i2s_error:'I²S 读写错误',timeout:'等待音频超时',network_lost:'Wi-Fi 断开',
     cloud_error:'音频流异常'})[s.playback_result] || '—');
   const capture = ({capture_sent:'有效录音',capture_wake:'只听到唤醒词',capture_quiet:'有效话音太短或太轻',
-    audio_init_failed:'音频初始化失败',capture_io_error:'麦克风读取失败，本次录音已丢弃',capture_overrun:'麦克风丢帧，本次录音已丢弃',capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令',capture_name_ignored:'未确认叫名或说话方向'})[s.capture_result];
+    audio_init_failed:'音频初始化失败',capture_io_error:'麦克风读取失败，本次录音已丢弃',capture_overrun:'麦克风丢帧，本次录音已丢弃',capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令'})[s.capture_result];
   show('capture', capture ? capture + ' · ' + s.capture_ms + ' ms · 有声 ' + s.voiced_ms + ' ms · 峰值 RMS ' +
     s.capture_peak_rms + ' · 底噪 ' + s.noise_rms + ' · 收音门限 ' + s.voice_gate_rms : '—');
 }
@@ -788,11 +778,8 @@ function renderVoice(s, detail) {
   else if (!localStatus && !s.clock) show('cloud', s.clock_timed_out ? '公网校时超时，可以手动校时' : 'Wi-Fi 已连接，正在同步时钟');
   else show('cloud', (cloudLabels[cloud.phase] || cloud.phase) +
        (cloud.http ? ' · HTTP ' + cloud.http : (!localStatus && cloud.phase.endsWith('_error') ? ' · 未收到 HTTP 响应' : '')));
-  show('mic_left', s.left_rms + ' RMS');
-  show('mic_right', s.right_rms + ' RMS');
-  byId('mic_left_meter').value = s.left_rms;
-  byId('mic_right_meter').value = s.right_rms;
-  show('mic_direction', directions[s.doa] || '等待清晰话音');
+  show('mic_level', s.mic_rms + ' RMS');
+  byId('mic_meter').value = s.mic_rms;
   const slider = byId('live_volume');
   slider.disabled = false;
   if (!volumePending && !slider.matches(':active')) {
@@ -944,7 +931,7 @@ async function unlock() {
     byId('live_volume').value = cfg.volume;
     lastVolume = cfg.volume;
     show('volume_display', cfg.volume + '%');
-    for (const k of ['history','barge','require_wake','hands_free','name_mode','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
+    for (const k of ['history','barge','require_wake','swap_rear','quiet_pwm']) field(k).checked = cfg[k];
     refreshVoiceMode();
     field('wake_choice').replaceChildren(...cfg.wake_options.map((phrase,i) => new Option(phrase,i)));
     field('wake_choice').value = cfg.wake_choice;
@@ -1385,18 +1372,9 @@ for (const id of ['clear_memory','clear_all']) byId(id).addEventListener('click'
   }
 });
 function refreshVoiceMode() {
-  field('barge').disabled = field('require_wake').checked || field('name_mode').checked;
+  field('barge').disabled = field('require_wake').checked;
 }
-for (const mode of ['require_wake','hands_free','name_mode']) {
-  field(mode).addEventListener('change', () => {
-    if (field(mode).checked) {
-      for (const other of ['require_wake','hands_free','name_mode']) {
-        if (other !== mode) field(other).checked = false;
-      }
-    }
-    refreshVoiceMode();
-  });
-}
+field('require_wake').addEventListener('change', refreshVoiceMode);
 form.addEventListener('submit', async e => {
   e.preventDefault();
   const wifi_networks = wifiPayload();
@@ -1405,7 +1383,7 @@ form.addEventListener('submit', async e => {
     wake_choice:Number(field('wake_choice').value),
     profile:field('profile').value,
     history:field('history').checked, barge:field('barge').checked,
-    require_wake:field('require_wake').checked, hands_free:field('hands_free').checked, name_mode:field('name_mode').checked,
+    require_wake:field('require_wake').checked,
     swap_rear:field('swap_rear').checked, quiet_pwm:field('quiet_pwm').checked,
     polarity:[0,1,2,3].map(i => Number(field('polarity'+i).value))};
   for (const k of numeric) payload[k] = Number(field(k).value);

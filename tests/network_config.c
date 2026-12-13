@@ -80,28 +80,36 @@ int main(void)
     strcpy(original.console_key, old_key);
     strcpy(original.api_key, "test-api-key");
     assert(wifi_profiles_add(&original.wifi_profiles, NULL, "saved wifi", "password123"));
-    stores[1] = (slot_t){"config-v8", original, sizeof(original)};
+    stores[1] = (slot_t){"config-v8", original, offsetof(robot_config_t, reserved_v11)};
     assert(network_config_read(&config, true, &migrate, &bad_key) == ESP_OK && migrate && !bad_key);
     assert(config.speed == 160);
     network_config_credentials(&config, migrate == CONFIG_LEGACY_CREDENTIALS, random_key);
     assert(!strcmp(config.console_key, "123456") && !strcmp(config.ap_password, old_key));
     assert(!strcmp(config.api_key, original.api_key) && !strcmp(config.wifi_profiles.entries[0].password, "password123"));
-    assert(network_config_write(&config) == ESP_OK && !strcmp(stores[0].key, "config-v10"));
+    assert(network_config_write(&config) == ESP_OK && !strcmp(stores[0].key, "config-v11"));
 
     strcpy(config.console_key, "abcdefabcdefabcdefabcdef");
     config.speed = 190;
-    stores[0] = (slot_t){"config-v9", config, sizeof(config)};
-    stores[0].value.mic_spacing_mm = 65;
+    stores[0] = (slot_t){"config-v9", config, offsetof(robot_config_t, reserved_v11)};
     assert(network_config_read(&config, false, &migrate, &bad_key) == ESP_OK && migrate == CONFIG_RESAVE);
     network_config_credentials(&config, migrate == CONFIG_LEGACY_CREDENTIALS, random_key);
-    assert(config.mic_spacing_mm == 100 && !strcmp(config.console_key, "abcdefabcdefabcdefabcdef"));
-    stores[0].value.mic_spacing_mm = 112;
-    assert(network_config_read(&config, false, &migrate, &bad_key) == ESP_OK && config.mic_spacing_mm == 112);
-    config.mic_spacing_mm = 65;
+    assert(!strcmp(config.console_key, "abcdefabcdefabcdefabcdef"));
+    stores[0] = (slot_t){"config-v10", config, offsetof(robot_config_t, reserved_v11)};
+    stores[0].value.wake_mode = VOICE_WAKE_EVERY_TURN;
+    assert(network_config_read(&config, false, &migrate, &bad_key) == ESP_OK && migrate == CONFIG_RESAVE);
+    assert(config.wake_mode == VOICE_WAKE_EVERY_TURN && !strcmp(config.console_key, "abcdefabcdefabcdefabcdef"));
     assert(network_config_write(&config) == ESP_OK);
     robot_config_t reread = valid_config();
     assert(network_config_read(&reread, false, &migrate, &bad_key) == ESP_OK && !migrate && !bad_key);
-    assert(reread.speed == 190 && reread.mic_spacing_mm == 65);
+    assert(reread.speed == 190 && reread.wake_mode == VOICE_WAKE_EVERY_TURN);
+    for (unsigned legacy = 2; legacy <= 3; ++legacy) {
+        stores[0].value.wake_mode = legacy;
+        assert(network_config_read(&reread, false, &migrate, &bad_key) == ESP_OK);
+        assert(reread.wake_mode == VOICE_WAKE_FOLLOWUP);
+    }
+    stores[0].value.wake_mode = VOICE_WAKE_EVERY_TURN;
+    stores[0].value.reserved_v11 = 2;
+    assert(network_config_read(&reread, false, &migrate, &bad_key) == ESP_OK);
     assert(!strcmp(reread.console_key, config.console_key) && !strcmp(reread.ap_password, old_key));
 
     stores[0].value.api_key[0] = '\r';

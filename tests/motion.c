@@ -39,7 +39,7 @@ static const struct voice_case {
 };
 static const struct voice_case *voice_case;
 static bool grid_forward_case;
-static bool approach_forward_case, approach_obstacle;
+static bool roam_forward_case, roam_obstacle;
 static bool sampling_sonar, echo_level;
 static unsigned sonar_round, triggers;
 static int64_t sonar_start;
@@ -178,31 +178,25 @@ uint32_t ulTaskNotifyTake(int clear, TickType_t ticks)
         }
         return 0;
     }
-    if (approach_forward_case) {
-        int stop_tick = approach_obstacle ? 85 : 830;
+    if (roam_forward_case) {
+        int stop_tick = roam_obstacle ? 85 : 830;
         assert(s.ticket == ticket && s.armed);
         if (tick == stop_tick) {
             assert(!s.moving && s.result == MOTION_ABORTED);
-            assert(!strcmp(s.stop_reason, approach_obstacle ? "obstacle" : "lease"));
+            assert(!strcmp(s.stop_reason, roam_obstacle ? "obstacle" : "lease"));
             check_pwm(0);
             longjmp(finished, 1);
         }
         assert(s.moving && s.result == MOTION_RUNNING && s.sonar == SONAR_OPEN);
-        int pwm[4];
-        motion_read_wheel_pwm(pwm);
-        int inner = APPROACH_MAX_PWM * 70 / 100;
-        assert(pwm[0] == pwm[2] && pwm[1] == pwm[3]);
-        assert(pwm[0] == (tick > 10 && tick <= 30 ? inner : APPROACH_MAX_PWM));
-        assert(pwm[1] == (tick > 30 && tick <= 60 ? inner : APPROACH_MAX_PWM));
+        check_pwm(ROAM_MAX_PWM);
         if (tick < 800 && tick % 10 == 0) {
-            assert(!motion_renew(ticket, DRIVE_STEER_MAX + 1));
-            int correction = tick >= 10 && tick < 30 ? 30 : tick >= 30 && tick < 60 ? -30 : 0;
-            assert(motion_renew(ticket, correction));
+            assert(!motion_renew(ticket + 1));
+            assert(motion_renew(ticket));
         }
         ++tick;
         now += 10000;
-        if (approach_obstacle && tick == stop_tick) {
-            int near_cm = sonar_approach_clearance(robot_config.stop_cm) - 1;
+        if (roam_obstacle && tick == stop_tick) {
+            int near_cm = sonar_roam_clearance(robot_config.stop_cm) - 1;
             record_sonar_locked(near_cm * 58, SONAR_DISTANCE, now);
         } else if (tick % 7 == 0) {
             record_sonar_locked(0, SONAR_OPEN, now);
@@ -328,7 +322,7 @@ int main(void)
     assert(motion_submit(BACK, 110, 100, SRC_WEB, -1));
     motion_stop(false);
     record_sonar_locked(0, SONAR_OPEN, now);
-    const motion_source_t timed_forward[] = {SRC_WEB, SRC_VOICE, SRC_NAV, SRC_ROAM, SRC_APPROACH};
+    const motion_source_t timed_forward[] = {SRC_WEB, SRC_VOICE, SRC_NAV, SRC_ROAM, SRC_ROAM};
     for (size_t i = 0; i < sizeof(timed_forward) / sizeof(timed_forward[0]); ++i) {
         assert(motion_submit(FORWARD, 130, 200, timed_forward[i], -1));
         motion_stop(false);
@@ -350,18 +344,18 @@ int main(void)
         motor_task(NULL);
     puts("PASS 2 s uninterrupted four-wheel PWM without planner/ASR, hard fault, stale echo, obstacle and "
          "remote lease");
-    approach_forward_case = true;
+    roam_forward_case = true;
     for (int run = 0; run < 2; ++run) {
-        approach_obstacle = run != 0;
+        roam_obstacle = run != 0;
         tick = 0;
         now += DRIVE_BRAKE_US + 10000;
         record_sonar_locked(0, SONAR_OPEN, now);
-        ticket = motion_submit(FORWARD, robot_config.speed, 0, SRC_APPROACH, -1);
+        ticket = motion_submit(FORWARD, robot_config.speed, 0, SRC_ROAM, -1);
         assert(ticket);
         if (!setjmp(finished)) motor_task(NULL);
     }
-    approach_forward_case = false;
-    puts("PASS approach powers through no echo for over 8 s, with independent obstacle and lease protection");
+    roam_forward_case = false;
+    puts("PASS roam powers through no echo for over 8 s, with independent obstacle and lease protection");
     grid_forward_case = true;
     const motion_source_t grid_modes[] = {SRC_NAV, SRC_ROAM};
     for (size_t i = 0; i < sizeof(grid_modes) / sizeof(grid_modes[0]); ++i) {

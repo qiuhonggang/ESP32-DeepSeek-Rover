@@ -54,7 +54,6 @@ esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *data, size_t *byte
 esp_err_t nvs_commit(nvs_handle_t h) { assert(h == 1); return ESP_OK; }
 void nvs_close(nvs_handle_t h) { assert(h == 1); }
 void nav_prompt_context(char *out, size_t size) { snprintf(out, size, "map"); }
-const char *direction_name(direction_t d) { (void)d; return "center"; }
 
 static void boot(void) { free(memory); memory = NULL; harness_start(); assert(memory); }
 
@@ -115,7 +114,7 @@ static void check_prompts(void)
     assert(request && strstr(request, CHAT_PROMPT) && !strstr(request, STORY_PROMPT));
     cJSON_free(request);
     request = harness_request("你前面有多远", false, true, true, &hw);
-    assert(request && strstr(request, CHAT_PROMPT) && strstr(request, "speech_direction"));
+    assert(request && strstr(request, CHAT_PROMPT) && !strstr(request, "speech_direction"));
     cJSON_free(request);
     robot_config.history = false;
     request = harness_request("后来呢", false, true, true, NULL);

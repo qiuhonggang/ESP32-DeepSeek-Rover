@@ -4,18 +4,13 @@
 #include "robot.h"
 
 void nav_start(void);
-uint32_t nav_sound_turn(void);
-void nav_approach_prompt_done(uint32_t turn, int64_t listen_from_us);
-// Positive angles are on the chassis' left.
-void nav_observe_sound(uint32_t turn, int bearing_deg, bool near, int64_t now);
 bool nav_continuous_active(void);
 bool nav_stop_continuous(void);
 bool nav_stop_other_continuous(void);
 bool nav_set_origin(bool clear, heading_t heading);
 bool nav_explore(void);
 bool nav_explore_for_turn(uint32_t turn);
-// An unknown bearing starts listening at rest. Each advance requires fresh speech.
-bool nav_approach_for_turn(direction_t direction, int speed, uint32_t turn);
+bool nav_travel_for_turn(action_t side, int speed, uint32_t turn);
 bool nav_forward_for_turn(int speed, uint32_t turn);
 bool nav_roam_for_turn(int speed, uint32_t turn);
 bool nav_go(cell_pos_t goal);

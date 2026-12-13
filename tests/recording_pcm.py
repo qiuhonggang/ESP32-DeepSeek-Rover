@@ -40,6 +40,6 @@ void test_free(void *);
     subprocess.run([*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-D_POSIX_C_SOURCE=200809L",
                     "-Wall", "-Wextra", "-Werror", *shlex.split(os.getenv("CFLAGS", "")),
                     "-I", str(work), "-I", str(main), root / "tests/recording_pcm.c",
-                    main / "recording_pcm.c", main / "acoustics.c", main / "audio_wire.c",
+                    main / "acoustics.c", main / "audio_wire.c",
                     main / "intent.c", main / "wake_words.c", "-lm", "-o", binary], check=True)
     subprocess.run([binary], check=True)

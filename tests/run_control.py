@@ -29,7 +29,8 @@ with tempfile.TemporaryDirectory(prefix="rover-control-") as directory:
         "-lm", "-o", program,
     ], cwd=REPO, check=True)
     subprocess.run([program], check=True)
-    subprocess.run([program, "no-planner"], check=True)
+    for boot in ["no-planner", "panic", "brownout"]:
+        subprocess.run([program, boot], check=True)
     store = sdk / "rover-store"
     subprocess.run([
         *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",

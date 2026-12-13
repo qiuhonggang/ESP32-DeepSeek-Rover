@@ -22,7 +22,6 @@ declarations = """
 #include "playback_buffer.h"
 #define taskENTER_CRITICAL(lock) ((void)0)
 #define taskEXIT_CRITICAL(lock) ((void)0)
-#define PLAY_CAPACITY (2 * SAMPLE_RATE)
 #define TEST_TONE_ID UINT32_MAX
 #define WAKE_CUE_ID (UINT32_MAX - 1)
 #define TEST_TONE_SAMPLES (SAMPLE_RATE / 2)
@@ -30,22 +29,39 @@ declarations = """
 #define WAKE_CUE_TAIL_US 120000
 #define ECHO_TAIL_US 250000
 static const int frame = 512;
+#define LISTEN_NONE 0
+static uint32_t interrupted_id, reset_capture, next_id;
 static bool initialized = true, dialog_active, response_pending, force_listen;
-static uint32_t turn_id = 9, finished_approach_prompt, aborted, cancelled, play_aborted;
+static uint32_t turn_id = 9, aborted, cancelled, play_aborted;
 static dialog_window_t dialog_window;
 static unsigned tx_dma_depth = 6;
 static int64_t now;
 static audio_status_t telemetry;
+static uint32_t tx_at_ms;
+bool cloud_uplink(const uplink_t *packet) { assert(packet->type == UP_PLAY_BEGIN); return true; }
 static speaker_output_t speaker_output;
 static struct {int16_t outgoing[MAX_FRAME]; int32_t tx[MAX_FRAME * 2];} buffers, *audio_buffers=&buffers;
 static int16_t play_pcm[PLAY_CAPACITY];
 static int64_t esp_timer_get_time(void) {return now;}
-static unsigned completed_descriptors(void) {return 0;}
+#define ESP_OK 0
+#define pdMS_TO_TICKS(ms) ((ms)/10)
+static int64_t eof_at, enabled_at;
+static int din_released, hold_error;
+static unsigned completed_descriptors(void) {return eof_at && now >= eof_at ? 1 : 0;}
+static void vTaskDelay(unsigned ticks) {assert(ticks); now += ticks * 10000;}
+static int gpio_hold_dis(int pin) {
+    assert(pin==PIN_SPEAKER && completed_descriptors() && !enabled_at);
+    if (!hold_error) din_released++;
+    return hold_error;
+}
+static int gpio_set_level(int pin, int level) {
+    assert(pin == PIN_AMP_ENABLE && level == 1 && din_released == 1 && !enabled_at);
+    enabled_at = now;
+    return ESP_OK;
+}
 static bool speaker_dma_drained(unsigned a, unsigned b, unsigned n) {return a-b >= n;}
 static void open_dialog_window(int64_t at, int delay, bool wake) {(void)at; (void)delay; (void)wake;}
-static void nav_approach_prompt_done(unsigned id, int64_t at) {(void)id; (void)at;}
-static bool send_event(uplink_type_t type, unsigned id, direction_t d) {
-    assert(d == DIR_UNKNOWN);
+static bool send_event(uplink_type_t type, unsigned id) {
     if (type == UP_PLAY_ABORT) play_aborted = id;
     else {
         assert(type == UP_ABORT);
@@ -81,6 +97,28 @@ static int simulate_start(size_t threshold, size_t samples_per_tick) {
     return -1;
 }
 int main(void) {
+    assert(!release_amplifier(0) && now == 150000 && !enabled_at && !din_released);
+    eof_at = now + 16000;
+    hold_error = 1;
+    assert(!release_amplifier(0) && !enabled_at && !din_released);
+    hold_error = 0;
+    eof_at = now + 16000;
+    assert(release_amplifier(0) && enabled_at >= eof_at && now - enabled_at >= 10000);
+    assert(din_released == 1);
+    eof_at = 0;
+    puts("PASS silent DMA required before DIN release and amplifier enable, no enable on timeout or hold error");
+    // Even when the speaker is silent the writer must feed I2S and update
+    // the health indicator. A failed write must not advance it.
+    now = 1152000;
+    output_result((speaker_block_t){0}, true, false);
+    assert(tx_at_ms == 1152 && !telemetry.i2s_tx_errors);
+    now += 32000;
+    output_result((speaker_block_t){0}, false, false);
+    assert(tx_at_ms == 1152 && telemetry.i2s_tx_errors == 1);
+    now += 32000;
+    output_result((speaker_block_t){0}, true, false);
+    assert(tx_at_ms == 1216 && telemetry.i2s_tx_errors == 1);
+    puts("PASS TX health reflects silent frames and excludes failed writes");
     atomic_bool tts_cancelled = true;
     assert(!audio_begin_local_play(turn_id, &tts_cancelled) && !play.active);
     atomic_store(&tts_cancelled, false);
@@ -131,7 +169,22 @@ int main(void) {
     force_listen = false;
     assert(!audio_prepare_playback_retry(turn_id + 1) && play.active);
     assert(audio_prepare_playback_retry(turn_id) && !play.active && response_pending);
-    assert(audio_begin_cloud_play(turn_id, false) && play.cloud_stream);
+    assert(audio_begin_cloud_play(turn_id, false, true) && play.cloud_stream);
+    push(5 * SAMPLE_RATE);
+    now += 5500000;
+    assert(!fill_output(now).pcm);
+    assert(audio_prepare_playback_retry(turn_id) && !play.active);
+    assert(audio_begin_cloud_play(turn_id, true, true));
+    push(5 * SAMPLE_RATE);
+    assert(!fill_output(now).pcm);
+    audio_end_play(turn_id);
+    assert(fill_output(now).pcm);
+    reset(CLOUD_HOLD_SAMPLES);
+    push(CLOUD_HOLD_SAMPLES);
+    assert(fill_output(now).pcm);
+    assert(PLAY_DRAIN_US > PLAY_CAPACITY * 1000LL * 1000 / SAMPLE_RATE);
+    puts("PASS short reply held until validated, retry discards partial and long reply starts at limit");
+    reset(STREAM_PLAY_START_SAMPLES);
     clear_play(PLAYBACK_I2S_ERROR);
     assert(!audio_prepare_playback_retry(turn_id) && !play.active);
 
@@ -151,16 +204,35 @@ int main(void) {
     assert(aborted==turn_id && cancelled==turn_id && !strcmp(telemetry.capture_result,"capture_overrun"));
     capture_io_fault(turn_id, false);
     assert(telemetry.i2s_rx_errors==2 && !strcmp(telemetry.capture_result,"capture_io_error"));
+    reset(CLOUD_HOLD_SAMPLES);
+    push(512);
+    audio_end_play(turn_id);
+    play.paused_id = turn_id;
+    interrupt_audio(PLAYBACK_NETWORK_LOST);
+    assert(play.active && turn_id && !play.paused_id && fill_output(now).pcm);
+    interrupt_audio(PLAYBACK_MANUAL);
+    assert(!play.active && !turn_id && interrupted_id == 9);
+    turn_id = 10;
+    reset(LOCAL_PLAY_START_SAMPLES);
+    interrupt_audio(PLAYBACK_NETWORK_LOST);
+    assert(play.active && turn_id == 10);
+    reset(STREAM_PLAY_START_SAMPLES);
+    push(512);
+    interrupt_audio(PLAYBACK_NETWORK_LOST);
+    assert(!play.active && !turn_id && interrupted_id == 10 && telemetry.playback_result == PLAYBACK_NETWORK_LOST);
+    telemetry.playback_result = PLAYBACK_COMPLETE;
+    assert(audio_begin_debug_turn() && telemetry.playback_result == PLAYBACK_NONE);
+    puts("PASS Wi-Fi loss preserves completed and local audio, manual stop and partial stream cancellation still work");
     puts("PASS fast/slow network startup, short tails, burst rejection, cloud/local refill and RX/TX fault isolation");
 }
 """
 play_struct = audio[audio.index("static struct {\n    const uint8_t *clip;"):audio.index("} play;") + len("} play;")]
 block_struct = re.search(r"typedef struct \{\n    uint32_t generation, first_turn;.*?speaker_block_t;", audio, re.S)[0]
 source = declarations + play_struct + "\n" + block_struct + "\n"
-source += "\n".join(function(name) for name in ("clear_play", "audio_prepare_playback_retry",
+source += "\n".join(function(name) for name in ("release_amplifier", "clear_play", "interrupt_audio", "next_turn_locked", "audio_begin_debug_turn", "audio_prepare_playback_retry",
                                                  "begin_play", "audio_begin_cloud_play", "audio_begin_local_play", "push_play", "audio_push_play",
                                                  "audio_push_local_play", "audio_end_play",
-                                                 "fill_output", "capture_io_fault")) + checks
+                                                 "fill_output", "capture_io_fault", "output_result")) + checks
 with tempfile.TemporaryDirectory(prefix="rover-playback-") as tmp:
     program = Path(tmp) / "playback"
     subprocess.run([*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",

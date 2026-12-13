@@ -49,9 +49,9 @@ static const char *STORY_PROMPT =
     "她想接着听，就从上次的情节往下讲。她只问故事里的一件事，就回答那件事。";
 
 static const char *HARDWARE_PROMPT =
-    "speech_direction 是当前声源的左右估计。center 只能回答“在中线附近，分不清前后”；unknown 回答“没听清方向”。"
+    "我只有一个麦克风，不能听出说话人的位置。说方向时以车头朝前为准。"
     "只问方向就只答方向。front_cm 是车头前方反射物的厘米数；null 是没量到。front_sonar=open 表示量程内没收到回波。"
-    "声源在侧边时测不到人；仅在对方明确位于车头正前方时可说可能是人的大约距离。"
+    "前方距离由车头传感器测量，不能确定测到的是人。"
     "motors_armed 为电机启用，front_blocked 为前进保护，voice_pace 为语音速度档。";
 
 static const char *ACTION_PROMPT =
@@ -61,7 +61,7 @@ static const char *ACTION_PROMPT =
     "一直走、一直前进、持续往前、向前开直到遇到障碍→forward_until_blocked。单说前进、往前一点仍是 move_forward。"
     "朝左、朝右、拐向左/右→turn_left或turn_right。停一下、别再开了→stop。"
     "理解意思，不要求出现固定命令词。例如把车头朝右边摆一点→turn_right，把车往回倒一点→move_backward。"
-    "到我这边、开过来、靠近我→approach。只朝我转→face_sound。扭一扭→happy_wiggle。"
+    "往左边走或往右边走表示向该侧转弯再直行。没有明确方向的过来请求→none。扭一扭→happy_wiggle。"
     "自由探索、自己去转转、遇到障碍就转向→roam。明确要求扫描建图→explore。"
     "去已命名地点→navigate，标记地点→mark，记住偏好→remember。"
     "否定动作、转述、引用、讨论能否做到、询问车况、连续动作、跟随移动的人和不确定时→none。"
@@ -269,7 +269,7 @@ cJSON *harness_hardware_json(const hardware_context_t *hardware)
     bool ok = hardware->chassis.valid && hardware->chassis.cm > 0 ?
         cJSON_AddNumberToObject(json, "front_cm", hardware->chassis.cm) != NULL :
         cJSON_AddNullToObject(json, "front_cm") != NULL;
-    ok = ok && cJSON_AddStringToObject(json, "speech_direction", direction_name(hardware->speech_direction)) &&
+    ok = ok &&
         cJSON_AddBoolToObject(json, "front_blocked", hardware->chassis.blocked) &&
         cJSON_AddStringToObject(json, "front_sonar", sonar_state_name(hardware->chassis.sonar)) &&
         cJSON_AddBoolToObject(json, "motors_armed", hardware->chassis.armed) &&

@@ -4,13 +4,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct tts_pcm_block tts_pcm_block_t;
 typedef struct {
-    tts_pcm_block_t *head, *tail;
+    uint8_t *data;
+    size_t capacity, first, used;
 } tts_pcm_queue_t;
 
-// One WebSocket producer and one playback consumer, with metadata under the
-// stream mutex. The producer only appends, so a peek stays valid until consume.
+// The socket callback and consumer share the stream mutex. A peek remains
+// valid until consumed, even if the producer appends while the lock is free.
+bool tts_pcm_init(tts_pcm_queue_t *queue, size_t capacity);
 bool tts_pcm_append(tts_pcm_queue_t *queue, const uint8_t *data, size_t bytes);
 size_t tts_pcm_peek(const tts_pcm_queue_t *queue, const uint8_t **data);
 void tts_pcm_consume(tts_pcm_queue_t *queue, size_t bytes);

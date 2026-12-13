@@ -3,7 +3,6 @@
 #include "intent.h"
 
 typedef struct {
-    direction_t speech_direction;
     motion_status_t chassis;
     int volume, max_pwm;
     voice_pace_t pace;

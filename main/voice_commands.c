@@ -1,4 +1,5 @@
 #include "voice_commands.h"
+#include "dialog_window.h"
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
 #include "esp_log.h"
@@ -57,11 +58,10 @@ static const struct {
     {VOICE_CMD_SUSTAIN, "yi zhi qian jin", STOP},
     {VOICE_CMD_SUSTAIN, "chi xu qian jin", STOP},
     {VOICE_CMD_SUSTAIN, "yi zhi zou", STOP},
-    {VOICE_CMD_APPROACH, "wang wo zhe bian zou", STOP},
-    {VOICE_CMD_APPROACH, "xiang wo zhe bian zou", STOP},
-    {VOICE_CMD_APPROACH, "chao wo zhe bian zou", STOP},
-    {VOICE_CMD_APPROACH, "lai wo zhe bian", STOP},
-    {VOICE_CMD_APPROACH, "dao wo zhe bian lai", STOP},
+    {VOICE_CMD_TRAVEL_LEFT, "wang zuo bian zou", STOP},
+    {VOICE_CMD_TRAVEL_LEFT, "xiang zuo bian zou", STOP},
+    {VOICE_CMD_TRAVEL_RIGHT, "wang you bian zou", STOP},
+    {VOICE_CMD_TRAVEL_RIGHT, "xiang you bian zou", STOP},
     {VOICE_CMD_LOUDER, "da sheng yi dian", STOP},
     {VOICE_CMD_LOUDER, "tiao da yin liang", STOP},
     {VOICE_CMD_SOFTER, "xiao sheng yi dian", STOP},
@@ -83,26 +83,28 @@ static const struct {
     {VOICE_CMD_NON_MOTION, "wo zai na ge fang xiang", STOP},
     {VOICE_CMD_NON_MOTION, "wo zai na bian", STOP},
     {VOICE_CMD_NON_MOTION, "bu yao qian jin", FORWARD},
+    {VOICE_CMD_NON_MOTION, "bie qian jin", FORWARD},
+    {VOICE_CMD_NON_MOTION, "bu neng qian jin", FORWARD},
+    {VOICE_CMD_NON_MOTION, "bie hou tui", BACK},
+    {VOICE_CMD_NON_MOTION, "bie dao che", BACK},
+    {VOICE_CMD_NON_MOTION, "bie zuo zhuan", LEFT},
+    {VOICE_CMD_NON_MOTION, "bie you zhuan", RIGHT},
+    {VOICE_CMD_NON_MOTION, "bu yao wang zuo zhuan", LEFT},
+    {VOICE_CMD_NON_MOTION, "bu yao wang you zhuan", RIGHT},
     {VOICE_CMD_NON_MOTION, "bu yao wang qian zou", FORWARD},
     {VOICE_CMD_NON_MOTION, "bie wang qian zou", FORWARD},
     {VOICE_CMD_NON_MOTION, "bu yao hou tui", BACK},
     {VOICE_CMD_NON_MOTION, "bu yao zuo zhuan", LEFT},
     {VOICE_CMD_NON_MOTION, "bu yao you zhuan", RIGHT},
+    {VOICE_CMD_NON_MOTION, "bie wang zuo bian zou", LEFT},
+    {VOICE_CMD_NON_MOTION, "bie wang you bian zou", RIGHT},
+    {VOICE_CMD_NON_MOTION, "bu yao wang zuo bian zou", LEFT},
+    {VOICE_CMD_NON_MOTION, "bu yao wang you bian zou", RIGHT},
     {VOICE_CMD_NON_MOTION, "bu yao guo lai", STOP},
     {VOICE_CMD_NON_MOTION, "bie wang wo zhe bian zou", STOP},
-    {VOICE_CMD_NAME, "xiao zhi", STOP},
-    {VOICE_CMD_NAMED_APPROACH, "xiao zhi ni guo lai", STOP},
-    {VOICE_CMD_NAMED_APPROACH, "xiao zhi guo lai", STOP},
-    {VOICE_CMD_NAMED_APPROACH, "xiao zhi wang wo zhe bian zou", STOP},
-    {VOICE_CMD_CALL_APPROACH, "ni guo lai", STOP},
-    {VOICE_CMD_CALL_APPROACH, "guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi bie guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bie guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi bu yao guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "xiao zhi ni bu yao guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "bie guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "ni bie guo lai", STOP},
-    {VOICE_CMD_NAME_NON_MOTION, "ni bu yao guo lai", STOP},
+    {VOICE_CMD_NON_MOTION, "bie guo lai", STOP},
+    {VOICE_CMD_NON_MOTION, "ni bie guo lai", STOP},
+    {VOICE_CMD_NON_MOTION, "ni bu yao guo lai", STOP},
 };
 
 static const esp_mn_iface_t *model;
@@ -126,7 +128,7 @@ static int frame_samples;
 static unsigned submitted, submitted_voiced_ms;
 static void command_worker(void *unused);
 
-bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames, bool name_mode)
+bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames)
 {
     if (samples <= 0 || samples > MAX_FRAME || !history_frames) return false;
     char *name = models ? esp_srmodel_filter(models, ESP_MN_PREFIX, "mn7_cn") : NULL;
@@ -140,7 +142,6 @@ bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_f
         goto fail;
     }
     for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
-        if (phrases[i].command >= VOICE_CMD_NAME && !name_mode) continue;
         if (esp_mn_commands_add(phrases[i].command, phrases[i].pinyin) != ESP_OK) goto fail_commands;
     }
     if (esp_mn_commands_update()) goto fail_commands;
@@ -218,19 +219,21 @@ static void decode_frame(const command_frame_t *packet)
         if (!match || !match->num) continue;
         int id = match->command_id[0];
         float confidence = match->prob[0];
-        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_NAME_NON_MOTION) {
+        if (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_MAX_VOLUME) {
             decoding.graph_command = (voice_command_t)id;
             decoding.graph_score = confidence > 0.0f && confidence <= 1.0f ? (int)(confidence * 100.0f + 0.5f) : 0;
         }
-        bool ambiguous = false;
-        if (id == VOICE_CMD_NAMED_APPROACH || id == VOICE_CMD_CALL_APPROACH) {
+        bool movement = (id >= VOICE_CMD_FORWARD && id <= VOICE_CMD_RIGHT) ||
+            id == VOICE_CMD_TRAVEL_LEFT || id == VOICE_CMD_TRAVEL_RIGHT || id == VOICE_CMD_SUSTAIN;
+        if (movement) {
+            // A competing negation, homophone, stop or different direction
+            // must not take the fast path. Stop itself is never suppressed.
+            bool ambiguous = false;
             for (int i = 1; i < match->num && (size_t)i < sizeof(match->command_id) / sizeof(*match->command_id); ++i) {
-                int alternative = match->command_id[i];
-                if ((alternative == VOICE_CMD_NAME_NON_MOTION || alternative == VOICE_CMD_NON_MOTION) &&
-                    match->prob[i] >= confidence - 0.12f) ambiguous = true;
+                if (match->command_id[i] != id && match->prob[i] >= confidence - 0.12f) ambiguous = true;
             }
+            if (ambiguous) continue;
         }
-        if (ambiguous) continue;
         // MultiNet 7 reports the graph phrase immediately. Its unconstrained
         // string can be empty on a command hit.
         for (size_t i = 0; i < sizeof(phrases) / sizeof(phrases[0]); ++i) {
@@ -249,17 +252,6 @@ static void decode_frame(const command_frame_t *packet)
                     decoding.move = VOICE_MOVE_FINE;
                 }
                 decoding.voiced_at_match_ms = packet->voiced_ms;
-                if (decoding.command == VOICE_CMD_NAME) {
-                    // Keep decoding the rest of the utterance if the short name hits before the whole phrase.
-                    if (!decoding.name_score && decoding.score >= 65 &&
-                        packet->voiced_ms >= 96 && packet->voiced_ms <= 650) {
-                        decoding.name_score = decoding.score;
-                        decoding.voiced_at_name_ms = packet->voiced_ms;
-                    }
-                    decoding.command = VOICE_CMD_NONE;
-                    decoding.done = false;
-                    model->clean(data);
-                }
                 break;
             }
         }
@@ -296,6 +288,9 @@ static void command_worker(void *unused)
     for (;;) {
         if (xQueueReceive(frames, &packet, portMAX_DELAY) == pdTRUE) {
             process_frame(&packet, &decoder_generation);
+            // A backlog can keep xQueueReceive ready for seconds. Give the
+            // idle task a tick without dropping or reordering any PCM.
+            if (packet.sequence % 8 == 0) vTaskDelay(1);
         }
     }
 }
@@ -351,7 +346,6 @@ voice_match_t voice_commands_snapshot(void)
     if (match.command != VOICE_CMD_NONE) {
         match.voiced_after_match_ms = submitted_voiced_ms - match.voiced_at_match_ms;
     }
-    if (match.name_score) match.voiced_after_name_ms = submitted_voiced_ms - match.voiced_at_name_ms;
     return match;
 }
 
@@ -363,30 +357,25 @@ uint32_t voice_commands_overruns(void)
     return count;
 }
 
+bool voice_commands_local(voice_match_t match, int body_ms, bool online)
+{
+    voice_command_t cmd = match.command;
+    if (cmd == VOICE_CMD_STOP || cmd == VOICE_CMD_EMERGENCY) return true;
+    if (cmd == VOICE_CMD_NONE || cmd == VOICE_CMD_NON_MOTION) return false;
+    if (cmd >= VOICE_CMD_FORWARD && cmd <= VOICE_CMD_RIGHT) {
+        return dialog_local_move(match.score, body_ms, match.syllables, match.voiced_after_match_ms,
+                                 match.raw_match, cmd == VOICE_CMD_FORWARD && match.syllables == 2);
+    }
+    if (!dialog_motion_confirmed(match.score, body_ms, match.syllables)) return false;
+    // Keep whole-sentence verification for open-ended movement when online.
+    if (cmd == VOICE_CMD_SUSTAIN) return !online && match.score >= 65;
+    if (cmd == VOICE_CMD_TRAVEL_LEFT || cmd == VOICE_CMD_TRAVEL_RIGHT)
+        return !online && match.score >= 70 && match.raw_match;
+    return true;
+}
+
 bool voice_commands_settled(voice_match_t match, unsigned *checkpoint)
 {
     if (!*checkpoint) *checkpoint = match.submitted;
     return match.done || match.processed >= *checkpoint;
-}
-
-voice_address_t voice_address_result(voice_match_t match, int body_ms, bool followup, bool consistent, direction_t bearing)
-{
-    bool whole = match.command == VOICE_CMD_NAMED_APPROACH;
-    if (!consistent || (!whole && !match.name_score && !followup)) return NAME_IGNORE;
-    bool approach = whole || match.command == VOICE_CMD_CALL_APPROACH || match.command == VOICE_CMD_APPROACH;
-    if (approach) {
-        // Confirm the complete phrase at its endpoint. A clipped prefix, a late hit in a longer
-        // utterance or voiced words after a match must not drive the rover.
-        int lead = !whole && match.name_score ? 650 : 0;
-        int maximum = 300 + 220 * match.syllables + lead;
-        bool complete_suffix = match.command != VOICE_CMD_CALL_APPROACH || match.syllables >= 3 ||
-                               (followup && match.raw_match);
-        bool exact = complete_suffix && match.score >= 65 && match.syllables >= 2 && match.syllables <= 9 &&
-                     body_ms > 0 && body_ms <= maximum && match.voiced_after_match_ms <= 80;
-        if (exact) return bearing == DIR_UNKNOWN ? NAME_LOCATE : NAME_APPROACH;
-        if (whole && !match.name_score && !followup) return NAME_IGNORE;
-    }
-    if (match.name_score && match.command == VOICE_CMD_NONE && match.voiced_after_name_ms <= 80)
-        return NAME_ACK;
-    return NAME_CHAT;
 }

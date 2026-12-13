@@ -1,4 +1,5 @@
 #include "robot.h"
+#include "crash_trace.h"
 #include "cloud.h"
 #include "harness.h"
 #include "nav.h"
@@ -49,7 +50,7 @@ robot_config_t robot_config = {
     .voice = "stella", .wake_choice = WAKE_ID_XIAOZHI, .stop_cm = 10, .speed = MOTOR_MAX_PWM, .nav_speed = 103,
     .step_ms = 690, .turn_left_ms = 520, .turn_right_ms = 520, .cell_cm = 25,
     .polarity = {1, 1, 1, 1}, .vad_rms = 295, .barge_rms = 530,
-    .mic_spacing_mm = DEFAULT_MIC_SPACING_MM, .volume = SPEAKER_DEFAULT_VOLUME, .ref_delay = 0, .history = true, .barge = true,
+    .volume = SPEAKER_DEFAULT_VOLUME, .ref_delay = 0, .history = true, .barge = true,
 };
 static esp_netif_t *station, *provisioning_ap;
 static bool config_writable, api_key_invalid;
@@ -105,7 +106,7 @@ void network_load_config(void)
     config_writable = err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND;
     if (api_key_invalid) ESP_LOGW(TAG, "Stored API key is invalid; enter a new key in the console");
     robot_config.quiet_pwm = robot_config.quiet_pwm == 1;
-    if (robot_config.wake_mode > VOICE_WAKE_NAME) robot_config.wake_mode = VOICE_WAKE_FOLLOWUP;
+    if (robot_config.wake_mode > VOICE_WAKE_EVERY_TURN) robot_config.wake_mode = VOICE_WAKE_FOLLOWUP;
     robot_config.swap_rear = robot_config.swap_rear == 1;
     robot_config.tts_local = robot_config.tts_local == 1;
     uint32_t wake_id = wake_options[wake_option_index(robot_config.wake_choice)].id;
@@ -698,10 +699,8 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     cJSON_AddBoolToObject(json, "clock_timed_out", !clock && atomic_load(&clock_timed_out));
     cJSON_AddBoolToObject(json, "key_set", robot_config.api_key[0]);
     cJSON_AddBoolToObject(json, "api_key_invalid", api_key_invalid);
-    cJSON_AddNumberToObject(json, "left_rms", audio.left_rms);
-    cJSON_AddNumberToObject(json, "right_rms", audio.right_rms);
+    cJSON_AddNumberToObject(json, "mic_rms", audio.mic_rms);
     cJSON_AddNumberToObject(json, "volume", audio_volume());
-    cJSON_AddStringToObject(json, "doa", direction_name(audio.direction));
     cJSON_AddBoolToObject(json, "listening", audio.listening);
     cJSON_AddBoolToObject(json, "speaking", audio.speaking);
     if (!details) return;
@@ -716,6 +715,14 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     cJSON_AddNumberToObject(json, "i2s_rx_queue_overruns", audio.i2s_rx_queue_overruns);
     cJSON_AddNumberToObject(json, "i2s_tx_errors", audio.i2s_tx_errors);
     cJSON_AddNumberToObject(json, "speaker_pcm_peak", audio.speaker_pcm_peak);
+    cJSON_AddStringToObject(json, "boot_reason", audio.boot_reason ? audio.boot_reason : "unknown");
+#ifdef ROVER_CRASH_TRACE
+    trace_report(json);
+#endif
+    cJSON_AddNumberToObject(json, "up_ms", audio.up_ms);
+    cJSON_AddNumberToObject(json, "rx_age_ms", audio.rx_age_ms);
+    cJSON_AddNumberToObject(json, "tx_age_ms", audio.tx_age_ms);
+    cJSON_AddNumberToObject(json, "soft_followups", audio.soft_followups);
     cJSON_AddNumberToObject(json, "i2s_tx_queue_overruns", audio.i2s_tx_queue_overruns);
     cJSON_AddNumberToObject(json, "playback_underruns", audio.playback_underruns);
     cJSON_AddNumberToObject(json, "barge_checks", audio.barge_checks);
@@ -724,25 +731,18 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     cJSON_AddNumberToObject(json, "play_buffer_ms", audio.play_buffer_ms);
     cJSON_AddStringToObject(json, "playback_result", playback_result_name(audio.playback_result));
     cJSON_AddNumberToObject(json, "wake_cue", audio.wake_cue);
-    cJSON_AddNumberToObject(json, "unseparated_wakes", audio.unseparated_wakes);
-    cJSON_AddStringToObject(json, "focus_direction", direction_name(audio.focus_direction));
+    cJSON_AddNumberToObject(json, "wake_hits", audio.wake_hits);
+    cJSON_AddNumberToObject(json, "last_wake_ms", audio.last_wake_ms);
     cJSON_AddNumberToObject(json, "focus_rejected", audio.focus_rejected);
     cJSON_AddNumberToObject(json, "followup_ms", audio.followup_ms);
     cJSON_AddBoolToObject(json, "aec", audio.aec);
     cJSON_AddBoolToObject(json, "wake_ready", audio.wake_ready);
     cJSON_AddBoolToObject(json, "local_commands_ready", audio.local_commands_ready);
     cJSON_AddBoolToObject(json, "require_wake", robot_config.wake_mode == VOICE_WAKE_EVERY_TURN);
-    cJSON_AddBoolToObject(json, "hands_free", robot_config.wake_mode == VOICE_WAKE_NEARBY);
-    cJSON_AddBoolToObject(json, "name_mode", robot_config.wake_mode == VOICE_WAKE_NAME);
-    if (robot_config.wake_mode == VOICE_WAKE_NEARBY)
-        cJSON_AddNumberToObject(json, "hands_free_captures", audio.hands_free_captures);
-    if (robot_config.wake_mode == VOICE_WAKE_NAME) cJSON_AddNumberToObject(json, "name_captures", audio.name_captures);
-    cJSON_AddStringToObject(json, "wake_word", robot_config.wake_mode == VOICE_WAKE_NAME ? "小智" : audio_selected_wake()->phrase);
+    cJSON_AddStringToObject(json, "wake_word", audio_selected_wake()->phrase);
     if (full) {
         cJSON_AddNumberToObject(json, "speech_rms", audio.speech_rms);
         cJSON_AddNumberToObject(json, "capture_id", audio.capture_id);
-        cJSON_AddNumberToObject(json, "array_frames", audio.array_frames);
-        cJSON_AddNumberToObject(json, "array_eligible_frames", audio.array_eligible_frames);
         cJSON_AddNumberToObject(json, "command_candidate", audio.command_candidate);
         cJSON_AddNumberToObject(json, "command_score", audio.command_score);
         cJSON_AddNumberToObject(json, "command_graph_candidate", audio.command_graph_candidate);
@@ -751,10 +751,8 @@ static void add_voice_status(cJSON *json, bool details, bool full)
         cJSON_AddNumberToObject(json, "command_tail_ms", audio.command_tail_ms);
         cJSON_AddNumberToObject(json, "command_span_ms", audio.command_span_ms);
         cJSON_AddNumberToObject(json, "capture_stack_free", audio.capture_stack_free);
-        cJSON_AddNumberToObject(json, "array_stack_free", audio.array_stack_free);
         cJSON_AddNumberToObject(json, "focus_rms", audio.focus_rms);
         cJSON_AddNumberToObject(json, "quiet_tail_frames", audio.quiet_tail_frames);
-        cJSON_AddNumberToObject(json, "separated_wakes", audio.separated_wakes);
     }
 }
 
@@ -1002,8 +1000,6 @@ static esp_err_t get_config(httpd_req_t *req)
         cJSON_AddBoolToObject(json, "history", robot_config.history);
         cJSON_AddBoolToObject(json, "barge", robot_config.barge);
         cJSON_AddBoolToObject(json, "require_wake", robot_config.wake_mode == VOICE_WAKE_EVERY_TURN);
-        cJSON_AddBoolToObject(json, "hands_free", robot_config.wake_mode == VOICE_WAKE_NEARBY);
-        cJSON_AddBoolToObject(json, "name_mode", robot_config.wake_mode == VOICE_WAKE_NAME);
         cJSON_AddBoolToObject(json, "has_api_key", robot_config.api_key[0]);
         cJSON_AddBoolToObject(json, "api_key_invalid", api_key_invalid);
         cJSON_AddBoolToObject(json, "has_ap_password", robot_config.ap_password[0]);
@@ -1088,21 +1084,16 @@ static bool apply_config(cJSON *json, robot_config_t *next)
     }
     if (cJSON_HasObjectItem(json, "history")) next->history = get_bool(json, "history");
     if (cJSON_HasObjectItem(json, "barge")) next->barge = get_bool(json, "barge");
-    static const char *const wake_modes[] = {"require_wake", "hands_free", "name_mode"};
-    unsigned selected_mode = VOICE_WAKE_FOLLOWUP;
-    for (unsigned i = 0; i < sizeof(wake_modes) / sizeof(*wake_modes); ++i) {
-        const cJSON *setting = cJSON_GetObjectItemCaseSensitive(json, wake_modes[i]);
-        if (!setting) continue;
-        if (!cJSON_IsBool(setting)) return false;
-        unsigned mode = VOICE_WAKE_EVERY_TURN + i;
-        if (cJSON_IsTrue(setting)) {
-            if (selected_mode != VOICE_WAKE_FOLLOWUP) return false;
-            selected_mode = mode;
-        } else if (next->wake_mode == mode) {
-            next->wake_mode = VOICE_WAKE_FOLLOWUP;
-        }
+    // Old pages may submit false for both removed switches. Never silently
+    // enable an idle microphone trigger when an old form asks for one.
+    const cJSON *nearby = cJSON_GetObjectItemCaseSensitive(json, "hands_free");
+    const cJSON *name = cJSON_GetObjectItemCaseSensitive(json, "name_mode");
+    const cJSON *every = cJSON_GetObjectItemCaseSensitive(json, "require_wake");
+    if ((nearby && !cJSON_IsFalse(nearby)) || (name && !cJSON_IsFalse(name))) return false;
+    if (every) {
+        if (!cJSON_IsBool(every)) return false;
+        next->wake_mode = cJSON_IsTrue(every) ? VOICE_WAKE_EVERY_TURN : VOICE_WAKE_FOLLOWUP;
     }
-    if (selected_mode != VOICE_WAKE_FOLLOWUP) next->wake_mode = selected_mode;
     for (size_t i = 0; i < network_tuning_count; ++i) {
         const network_tuning_t *field = &network_tunings[i];
         int *value = network_tuning_value(next, field);
@@ -1210,7 +1201,7 @@ static bool control(const cJSON *json)
         return value >= 0 && value <= SPEAKER_MAX_VOLUME && network_change_volume(value, false, NULL);
     }
     if (!strcmp(cmd, "listen") || !strcmp(cmd, "debug_asr")) {
-        return audio_listen_once(!strcmp(cmd, "debug_asr"), get_bool(json, "compare_streams"));
+        return audio_listen_once(!strcmp(cmd, "debug_asr"));
     }
     if (!strcmp(cmd, "debug_chat") || !strcmp(cmd, "debug_tts") || !strcmp(cmd, "debug_stream") ||
         !strcmp(cmd, "debug_intent")) {

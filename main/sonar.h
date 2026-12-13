@@ -32,12 +32,6 @@ static inline int sonar_voice_clearance(int stop_cm)
     return stop_cm + 8;
 }
 
-static inline int sonar_approach_clearance(int stop_cm)
-{
-    int clearance = stop_cm + 8;
-    return clearance < 25 ? 25 : clearance;
-}
-
 static inline int sonar_roam_clearance(int stop_cm)
 {
     return stop_cm < 25 ? 25 : stop_cm;

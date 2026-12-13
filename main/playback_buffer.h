@@ -2,6 +2,11 @@
 #include "robot.h"
 
 enum {
+    // Hold short answers until an intact end marker. Bound the hold even if
+    // a short prompt produces much longer audio than its text suggests.
+    CLOUD_HOLD_SAMPLES = SAMPLE_RATE * 6,
+    PLAY_CAPACITY = CLOUD_HOLD_SAMPLES + SAMPLE_RATE,
+    PLAY_DRAIN_US = PLAY_CAPACITY * 1000000LL / SAMPLE_RATE + 1500000,
     PLAY_START_SAMPLES = SAMPLE_RATE * 680 / 1000,
     STREAM_PLAY_START_SAMPLES = SAMPLE_RATE * 880 / 1000,
     LOCAL_PLAY_START_SAMPLES = SAMPLE_RATE * 320 / 1000,
@@ -10,6 +15,7 @@ enum {
 static inline size_t playback_buffer_target(size_t start_samples, bool refill, size_t samples, size_t initial_samples,
                                             int64_t elapsed_us, int64_t longest_gap_us)
 {
+    if (!refill && start_samples == CLOUD_HOLD_SAMPLES) return CLOUD_HOLD_SAMPLES;
     if (start_samples == LOCAL_PLAY_START_SAMPLES) return start_samples;
     int64_t buffered_us = (int64_t)samples * 1000000 / SAMPLE_RATE;
     int64_t added_us = (int64_t)(samples - initial_samples) * 1000000 / SAMPLE_RATE;

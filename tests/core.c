@@ -119,7 +119,7 @@ static void test_intent(void)
     assert(intent_from_transcript("小鸭小鸭，前进", xiaozhi).type == INTENT_CHAT);
     assert(intent_from_transcript("不要前进", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("他说左转", NULL).type == INTENT_CHAT);
-    assert(intent_from_transcript("左转，然后前进", NULL).type == INTENT_CHAT);
+    assert(intent_from_transcript("左转，然后前进", NULL).type == INTENT_TRAVEL);
     assert(intent_from_transcript("\"左转\"", NULL).type == INTENT_CHAT);
     const struct { const char *text; action_t action; voice_pace_t pace; } requests[] = {
         {"往前", FORWARD, PACE_CURRENT}, {"往后！", BACK, PACE_CURRENT},
@@ -152,20 +152,18 @@ static void test_intent(void)
     const char *const come_here[] = {
         "往我这边走", "小车，往我这边走吧！", "你好小智，请往我这边走。",
         "你能不能向我这边走一下？", "来我这里", "开到我这边来", "到我身边来", "过来",
-        "我在你前面，过来", "我在车头前面，开过来",
     };
     for (size_t i = 0; i < sizeof(come_here) / sizeof(come_here[0]); ++i) {
         intent_t motion = intent_from_heard_wake(come_here[i], xiaozhi);
-        assert(motion.direct && motion.type == INTENT_APPROACH);
+        assert(motion.type == INTENT_CHAT && motion.feedback == MOTION_FEEDBACK_DIRECTION);
     }
-    const char *const no_approach[] = {
+    const char *const rejected[] = {
         "不要往我这边走", "他说往我这边走", "过来还是后退", "往我这边走然后右转",
         "往我这边走会不会撞到我", "我没让你过来", "我在你前面", "你能解释为什么过来吗",
     };
-    for (size_t i = 0; i < sizeof(no_approach) / sizeof(no_approach[0]); ++i) {
-        intent_t parsed = intent_from_transcript(no_approach[i], NULL);
+    for (size_t i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+        intent_t parsed = intent_from_transcript(rejected[i], NULL);
         assert(parsed.type == INTENT_CHAT);
-        assert(intent_from_model(no_approach[i], parsed, "approach", NULL).type == INTENT_CHAT);
     }
     const struct { const char *text; motion_feedback_t feedback; } local_feedback[] = {
         {"不要往我这边走", MOTION_FEEDBACK_DECLINED},
@@ -182,7 +180,6 @@ static void test_intent(void)
         intent_t parsed = intent_from_heard_wake(text, xiaozhi);
         assert(parsed.type == INTENT_CHAT && !parsed.direct && parsed.feedback == local_feedback[i].feedback);
         assert(!intent_model_candidate(text, parsed));
-        assert(intent_from_model(text, parsed, "approach", NULL).type == INTENT_CHAT);
     }
     const char *const no_feedback[] = {
         "为什么不要往我这边走？", "不能往前走吗？", "不能往前走？", "这边走有什么风景？", "不要讲刚才那个故事",
@@ -240,15 +237,10 @@ static void test_intent(void)
     assert(intent_from_model("网前", unparsed, "move_forward", NULL).action == FORWARD);
     assert(intent_from_model("能不能再往后挪挪", unparsed, "move_backward", "slow").pace == PACE_SLOW);
     assert(intent_from_model("现在把车停住", unparsed, "stop", NULL).type == INTENT_STOP);
-    assert(intent_from_model("你开过来呀", unparsed, "approach", NULL).type == INTENT_APPROACH);
-    assert(intent_from_model("开到我这边", intent_from_transcript("开到我这边", NULL),
-                            "approach", NULL).type == INTENT_APPROACH);
     assert(intent_from_model("后退", intent_from_transcript("后退", NULL), "move_forward", NULL).type == INTENT_CHAT);
-    assert(intent_from_model("他说过来", unparsed, "approach", NULL).type == INTENT_CHAT);
     assert(intent_from_model("你不要往前再问能不能", unparsed, "move_forward", NULL).type == INTENT_CHAT);
     assert(intent_from_model("先往前，然后右转", unparsed, "move_forward", NULL).type == INTENT_CHAT);
     assert(intent_from_model("往前会不会撞到桌子", unparsed, "move_forward", NULL).type == INTENT_CHAT);
-    assert(intent_from_model("前面有什么", unparsed, "approach", NULL).type == INTENT_CHAT);
     assert(intent_from_model("去客厅", unparsed, "navigate", NULL).type == INTENT_CHAT);
     assert(intent_from_model("往后", unparsed, "gpio_write", NULL).type == INTENT_CHAT);
     intent_t forward = intent_from_transcript("前进。", xiaozhi);
@@ -305,11 +297,6 @@ static void test_intent(void)
     assert(intent_from_transcript("不要再往前走", NULL).type == INTENT_STOP);
     assert(intent_from_transcript("急停", NULL).type == INTENT_MOTOR_LOCK);
     assert(intent_from_transcript("急停，急停", NULL).type == INTENT_MOTOR_LOCK);
-    assert(dialog_forward_needs_asr(2, 300, false, true));
-    assert(dialog_forward_needs_asr(3, 470, true, false));
-    assert(!dialog_forward_needs_asr(3, 470, false, false));
-    assert(!dialog_forward_needs_asr(3, 470, true, true));
-    assert(dialog_forward_needs_asr(3, 790, true, true));
     assert(intent_from_transcript("别往前走", NULL).action == FORWARD);
     assert(intent_from_transcript("请一直走", xiaozhi).type == INTENT_SUSTAIN_FORWARD);
     assert(intent_from_model("请向前开直到遇到障碍", unparsed, "move_forward", NULL).type ==
@@ -318,13 +305,35 @@ static void test_intent(void)
     assert(intent_from_model("你自己到处转转吧", unparsed, "roam", NULL).type == INTENT_ROAM);
     assert(intent_from_model("自由探索然后右转", unparsed, "roam", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("停止自由探索", xiaozhi).type == INTENT_STOP);
-    assert(intent_approach_direction("过来", DIR_CENTER) == DIR_CENTER);
-    assert(intent_approach_direction("我在车头前面，过来", DIR_CENTER) == DIR_CENTER);
-    assert(intent_approach_direction("我在车头前面，过来", DIR_UNKNOWN) == DIR_CENTER);
-    assert(intent_approach_direction("你好，小智，我在你前面开过来。", DIR_UNKNOWN) == DIR_CENTER);
-    assert(intent_approach_direction("过来", DIR_UNKNOWN) == DIR_UNKNOWN);
-    assert(intent_approach_direction("我在你前面，过来", DIR_LEFT) == DIR_LEFT);
-    assert(intent_approach_direction("过来", DIR_LEFT) == DIR_LEFT);
+    const char *sides[] = {"往左边走", "请先左转，然后往前走", "你好小智，慢慢往左边走。",
+                           "向左走，遇到障碍停车为止", "一直往左边走", "左转再直走"};
+    for (unsigned i = 0; i < sizeof(sides)/sizeof(*sides); ++i) {
+        intent_t parsed = intent_from_heard_wake(sides[i], xiaozhi);
+        assert(parsed.type == INTENT_TRAVEL && parsed.direct && parsed.action == LEFT);
+        assert(parsed.pace == (i == 2 ? PACE_SLOW : PACE_CURRENT));
+    }
+    intent_t side = intent_from_transcript("先右转，再慢慢往前走", NULL);
+    assert(side.type == INTENT_TRAVEL && side.action == RIGHT && side.pace == PACE_SLOW);
+    side = intent_from_transcript("往右边挪一点", NULL);
+    assert(side.type == INTENT_DRIVE && side.action == RIGHT && side.move == VOICE_MOVE_FINE);
+    assert(intent_direction_reply("左边吧。", 4, 5, true).action == LEFT);
+    assert(intent_direction_reply("右边", 4, 5, true).action == RIGHT);
+    assert(intent_direction_reply("前面", 4, 5, true).type == INTENT_SUSTAIN_FORWARD);
+    assert(!intent_direction_reply("左边", 0, 1, true).direct);
+    assert(!intent_direction_reply("左边", 4, 6, true).direct);
+    assert(!intent_direction_reply("左边", 4, 5, false).direct);
+    assert(intent_from_transcript("我在你左手边，你过来", NULL).action == LEFT);
+    assert(intent_from_transcript("我在你右边，开过来", NULL).action == RIGHT);
+    assert(intent_from_transcript("朝我转", NULL).feedback == MOTION_FEEDBACK_TURN);
+    assert(intent_from_transcript("往左边走吗？", NULL).conflicting);
+    assert(intent_from_transcript("先右转九十度，然后一直前进，遇到障碍物就停下来。", NULL).type == INTENT_TRAVEL);
+    const char *reject[] = {"左边", "左边还是右边", "别往右边走", "先向左走再向右走", "他说往左边走",
+                            "能说一遍往左边走吗", "小兔子往右边走", "往左边走是什么意思"};
+    for (unsigned i = 0; i < sizeof(reject)/sizeof(*reject); ++i) {
+        assert(intent_from_transcript(reject[i], NULL).type == INTENT_CHAT);
+        assert(intent_from_model(reject[i], (intent_t){0}, "turn_left", NULL).type == INTENT_CHAT);
+        if (i) assert(!intent_direction_reply(reject[i], 4, 5, true).direct);
+    }
     intent_t quieter = intent_from_transcript("你好小智，小声一点。", xiaozhi);
     assert(quieter.type == INTENT_VOLUME_CHANGE && quieter.volume == -8);
     intent_t volume = intent_from_transcript("把音量调到百分之三十五。", NULL);
@@ -354,15 +363,10 @@ static void test_intent(void)
     intent_t fast_back = intent_from_transcript("后退快一点", NULL);
     assert(fast_back.type == INTENT_DRIVE && fast_back.action == BACK && fast_back.pace == PACE_FAST);
     assert(intent_from_transcript("加速右转", NULL).action == RIGHT);
-    assert(intent_from_transcript("慢慢左转，然后前进", NULL).type == INTENT_CHAT);
+    assert(intent_from_transcript("慢慢左转，然后前进", NULL).type == INTENT_TRAVEL);
     assert(intent_from_transcript("不要快一点后退", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("急停", NULL).type == INTENT_MOTOR_LOCK);
     assert(intent_from_transcript("急停，急停", NULL).type == INTENT_MOTOR_LOCK);
-    assert(dialog_forward_needs_asr(2, 300, false, true));
-    assert(dialog_forward_needs_asr(3, 470, true, false));
-    assert(!dialog_forward_needs_asr(3, 470, false, false));
-    assert(!dialog_forward_needs_asr(3, 470, true, true));
-    assert(dialog_forward_needs_asr(3, 790, true, true));
     assert(intent_from_transcript("开启电机", NULL).type == INTENT_MOTOR_ENABLE);
     assert(intent_from_transcript("我在你哪个方向？", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("我离你多远？", NULL).type == INTENT_CHAT);
@@ -377,56 +381,8 @@ static void test_intent(void)
     puts("PASS wake prefix, allowlisted motion, named navigation and UTF-8 output");
 }
 
-static void test_speech_direction(void)
-{
-    assert(speech_direction((unsigned[]){0, 2, 0, 0}) == DIR_UNKNOWN);
-    assert(speech_direction((unsigned[]){30, 7, 2, 1}) == DIR_LEFT);
-    assert(speech_direction((unsigned[]){0, 1, 1, 6}) == DIR_RIGHT);
-    assert(speech_direction((unsigned[]){0, 1, 6, 2}) == DIR_CENTER);
-    assert(speech_direction((unsigned[]){0, 4, 1, 4}) == DIR_UNKNOWN);
-    speech_bearing_t b = {0};
-    int lags[] = {-1, 0, 1, -1, 0, 1};
-    for (unsigned i = 0; i < 6; ++i) speech_bearing_add(&b, 42, 1000000 + i * 32000, lags[i]);
-    assert(speech_bearing_lag(&b, 42, 1300000, SPEECH_LAG_UNKNOWN) == 0);
-    assert(speech_bearing_lag(&b, 43, 1300000, 0) == SPEECH_LAG_UNKNOWN);
-    assert(speech_bearing_lag(&b, 42, 1900000, 0) == SPEECH_LAG_UNKNOWN);
-    for (unsigned i = 0; i < 6; ++i) speech_bearing_add(&b, 43, 2000000 + i * 32000, i % 2 ? 3 : -3);
-    assert(speech_bearing_lag(&b, 43, 2200000, 0) == SPEECH_LAG_UNKNOWN);
-    speech_bearing_add(&b, 43, 2700000, 0);
-    speech_bearing_add(&b, 43, 2732000, 0);
-    assert(speech_bearing_lag(&b, 43, 2800000, SPEECH_LAG_UNKNOWN) == SPEECH_LAG_UNKNOWN);
-    assert(speech_bearing_lag(&b, 43, 2800000, 0) == 0);
-    speech_bearing_t side = {0};
-    speech_bearing_add(&side, 55, 3000000, -2);
-    speech_bearing_add(&side, 55, 3032000, -1);
-    assert(speech_approach_lag(&side, 55, 3032000) == SPEECH_LAG_UNKNOWN);
-    speech_bearing_add(&side, 55, 3064000, -2);
-    assert(speech_bearing_lag(&side, 55, 3064000, SPEECH_LAG_UNKNOWN) == SPEECH_LAG_UNKNOWN);
-    assert(speech_approach_lag(&side, 55, 3064000) == -1);
-    assert(speech_approach_offset(&side, -1) == -5.0f / 3);
-    assert(speech_approach_offset(&side, 0) == 0);
-    assert(speech_approach_lag(&side, 55, 4000000) == SPEECH_LAG_UNKNOWN);
-    assert(speech_approach_lag(&side, 56, 3064000) == SPEECH_LAG_UNKNOWN);
-    side.lag[0] = 2;
-    assert(speech_approach_lag(&side, 55, 3064000) == SPEECH_LAG_UNKNOWN);
-    assert(speech_approach_offset(&side, -1) == -1.5f);
-    puts("PASS direction voting accepts three consistent approach frames and rejects sparse, conflicting or stale positions");
-}
-
 static void test_microphone_filter(void)
 {
-    for (int ms = 16; ms <= 32; ms *= 2) {
-        int hold = 0;
-        assert(!array_speech_needed(&hold, ms, false, false));
-        assert(array_speech_needed(&hold, ms, false, true));
-        for (int t = ms; t < ARRAY_SPEECH_HOLD_MS; t += ms) {
-            assert(array_speech_needed(&hold, ms, false, false));
-        }
-        assert(!array_speech_needed(&hold, ms, false, false));
-        for (int t = 0; t < 2 * ARRAY_SPEECH_HOLD_MS; t += ms) {
-            assert(array_speech_needed(&hold, ms, true, false));
-        }
-    }
     pcm_highpass_t filter = {0};
     int16_t signal[160];
     for (int i = 0; i < 200; ++i) pcm_highpass(&filter, 3000);
@@ -487,125 +443,35 @@ static void test_microphone_filter(void)
     int16_t peak[1024] = {30000};
     pcm_raise_wake(peak, sizeof(peak) / sizeof(peak[0]), wake_floor);
     assert(peak[0] >= 32000);
-    for (int ms = 16; ms <= 32; ms *= 2) {
-        wake_mic_t mic = {0};
-        assert(wake_mic_select(&mic, 112, 120, 116, wake_floor, wake_floor, ms) == WAKE_MIC_MIX);
-        assert(wake_mic_select(&mic, 250, 200, 25, wake_floor, wake_floor, ms) == WAKE_MIC_LEFT);
-        for (int elapsed = 0; elapsed < 2 * WAKE_MIC_HOLD_MS; elapsed += ms) {
-            assert(wake_mic_select(&mic, 200, 250, 25, wake_floor, wake_floor, ms) == WAKE_MIC_LEFT);
-        }
-        for (int remaining = WAKE_MIC_HOLD_MS; remaining > ms; remaining -= ms) {
-            assert(wake_mic_select(&mic, 16, 20, 16, wake_floor, wake_floor, ms) == WAKE_MIC_LEFT);
-        }
-        assert(wake_mic_select(&mic, 16, 20, 16, wake_floor, wake_floor, ms) == WAKE_MIC_MIX);
-        assert(wake_mic_select(&mic, 60, 220, 140, wake_floor, wake_floor, ms) == WAKE_MIC_RIGHT);
-        mic = (wake_mic_t){0};
-        int loud_room_floor = voice_wake_gain_floor(&(voice_noise_t){.count = 16, .rms = 450});
-        assert(wake_mic_select(&mic, 445, 465, 60, loud_room_floor, loud_room_floor, ms) == WAKE_MIC_MIX);
-        assert(wake_mic_select(&mic, 120, 460, 239, wake_floor, loud_room_floor, ms) == WAKE_MIC_LEFT);
-        for (int remaining = WAKE_MIC_HOLD_MS; remaining > ms; remaining -= ms) {
-            assert(wake_mic_select(&mic, 460, 120, 239, loud_room_floor, wake_floor, ms) == WAKE_MIC_LEFT);
-        }
-        assert(wake_mic_select(&mic, 460, 120, 239, loud_room_floor, wake_floor, ms) == WAKE_MIC_RIGHT);
-    }
     puts("PASS microphone high-pass and bounded weak signal gain");
-}
-
-static void test_wake_mic_alignment(void)
-{
-    enum { BLOCK = 256, LAG = 3, PREFIX = WAKE_MIX_MAX_LAG };
-    static const int16_t waveform[] = {0, 470, 760, 760, 470, 0, -470, -760, -760, -470};
-    int16_t signal[3 * BLOCK + PREFIX];
-    uint32_t noise = 1;
-    for (size_t i = 0; i < sizeof(signal) / sizeof(signal[0]); ++i) {
-        noise = 1664525u * noise + 1013904223u;
-        signal[i] = waveform[i % (sizeof(waveform) / sizeof(waveform[0]))] + (int)(noise >> 26) - 32;
-    }
-    const int16_t *front = signal + PREFIX;
-    assert(estimate_wake_mix_lag(front, front, BLOCK, 65) == 0);
-    int16_t silence[BLOCK] = {0};
-    assert(estimate_wake_mix_lag(silence, silence, BLOCK, 65) == 0);
-    assert(estimate_wake_mix_lag(front, silence, BLOCK, 65) == 0);
-    int16_t distant[BLOCK + 5];
-    for (int i = 0; i < BLOCK + 5; ++i) {
-        noise = 1664525u * noise + 1013904223u;
-        distant[i] = (int)(noise >> 24) - 128;
-    }
-    int measured = 0;
-    assert(estimate_speech_lag(distant + 5, distant, BLOCK, 100, &measured) && measured == 5);
-    assert(estimate_speech_lag(distant, distant + 5, BLOCK, 100, &measured) && measured == -5);
-    assert(estimate_wake_mix_lag(distant + 5, distant, BLOCK, 100) == 5);
-    assert(estimate_wake_mix_lag(distant, distant + 5, BLOCK, 100) == -5);
-    assert(estimate_wake_mix_lag(distant, distant + 5, BLOCK, 65) == 0);
-    for (int direction = -1; direction <= 1; direction += 2) {
-        const int16_t *left = front - (direction < 0 ? LAG : 0);
-        const int16_t *right = front - (direction > 0 ? LAG : 0);
-        int16_t output[BLOCK], mixed[BLOCK];
-        wake_mix_t mix = {0};
-        assert(!pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
-        int lag = estimate_wake_mix_lag(left + BLOCK, right + BLOCK, BLOCK, 65);
-        assert(lag == direction * LAG);
-        assert(pcm_align_wake_mix(&mix, left + BLOCK, right + BLOCK, BLOCK, lag, output));
-        for (size_t i = 16; i < BLOCK; ++i) assert(output[i] == front[BLOCK + i - LAG]);
-
-        assert(pcm_align_wake_mix(&mix, left + 2 * BLOCK, right + 2 * BLOCK, BLOCK, lag, output));
-        for (size_t i = 0; i < BLOCK; ++i) {
-            assert(output[i] == front[2 * BLOCK + i - LAG]); // Includes samples delayed across the frame boundary.
-            mixed[i] = (left[2 * BLOCK + i] + right[2 * BLOCK + i]) / 2;
-        }
-        int direct_rms = pcm_rms(mixed, BLOCK), aligned_rms = pcm_rms(output, BLOCK);
-        assert(2 * direct_rms > aligned_rms && 5 * direct_rms < 4 * aligned_rms);
-        printf("PASS wake mix alignment at lag %+d: direct RMS %d, aligned RMS %d\n", lag, direct_rms, aligned_rms);
-
-        assert(pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
-        for (size_t i = 16; i < BLOCK; ++i) assert(output[i] == (left[i] + right[i]) / 2);
-        assert(!pcm_align_wake_mix(&mix, left, right, BLOCK, 0, output));
-    }
-    for (size_t i = 0; i < sizeof(signal) / sizeof(signal[0]); ++i) signal[i] /= 10;
-    int16_t quiet_mix[BLOCK], aligned[BLOCK];
-    for (int i = 0; i < BLOCK; ++i) quiet_mix[i] = (front[i] + front[i - LAG]) / 2;
-    voice_noise_t quiet_room = {.count = 16, .rms = 16};
-    int left_rms = pcm_rms(front, BLOCK), right_rms = pcm_rms(front - LAG, BLOCK);
-    assert(left_rms < 64 && right_rms < 64);
-    assert(voice_wake_signal_present(&quiet_room, left_rms) && voice_wake_signal_present(&quiet_room, right_rms));
-    int lag = estimate_wake_mix_lag(front, front - LAG, BLOCK, 65);
-    assert(lag == LAG);
-    wake_mix_t mix = {0};
-    assert(pcm_align_wake_mix(&mix, front, front - LAG, BLOCK, lag, aligned));
-    pcm_raise_wake(aligned, BLOCK, voice_wake_gain_floor(&quiet_room));
-    assert(pcm_rms(aligned, BLOCK) >= 2 * pcm_rms(quiet_mix, BLOCK));
-    printf("PASS faint delayed fixture: direct RMS %d, aligned and amplified RMS %d\n",
-           pcm_rms(quiet_mix, BLOCK), pcm_rms(aligned, BLOCK));
 }
 
 static void test_asr_window(void)
 {
     enum { MS = SAMPLE_RATE / 1000, N = 4700 * MS };
-    static int16_t pcm[N], original[N];
+    static int16_t pcm[N];
     for (size_t i = 0; i < N; ++i) {
         bool word = (i >= 1800 * MS && i < 2080 * MS) || (i >= 2700 * MS && i < 3500 * MS);
         pcm[i] = (i % 2 ? 1 : -1) * (word ? 455 : 24);
-        original[i] = (i % 2 ? 1 : -1) * (word ? 440 : 48);
     }
-    asr_window_t w = pcm_asr_window(pcm, original, N, 32);
+    asr_window_t w = pcm_asr_window(pcm, N, 32);
     assert(w.clear_voice && w.first == 1300 * MS && w.end == 3900 * MS);
-    // A faint syllable such as “不” before a pause survives even if only the
-    // original microphone mix contains it. No samples are cut from the middle.
-    for (size_t i = 820 * MS; i < 880 * MS; ++i) original[i] = i % 2 ? 86 : -86;
-    w = pcm_asr_window(pcm, original, N, 32);
+    // Retain a faint negation before a pause.
+    for (size_t i = 820 * MS; i < 880 * MS; ++i) pcm[i] = i % 2 ? 86 : -86;
+    w = pcm_asr_window(pcm, N, 32);
     assert(w.clear_voice && w.first == 320 * MS && w.end == 3900 * MS);
-    w = pcm_asr_window(pcm, original, N, 112);
+    w = pcm_asr_window(pcm, N, 112);
     assert(!w.clear_voice && !w.first && w.end == N);
-    w = pcm_asr_window(pcm, original, N, 0);
+    w = pcm_asr_window(pcm, N, 0);
     assert(!w.clear_voice && !w.first && w.end == N);
     for (size_t i = 0; i < N; ++i) pcm[i] = i % 2 ? 120 : -120;
-    w = pcm_asr_window(pcm, NULL, N, 16);
+    w = pcm_asr_window(pcm, N, 16);
     assert(!w.clear_voice && !w.first && w.end == N);
     memset(pcm, 0, sizeof(pcm));
     for (size_t i = 1000 * MS; i < 1040 * MS; ++i) pcm[i] = 5000;
-    w = pcm_asr_window(pcm, NULL, N, 16);
+    w = pcm_asr_window(pcm, N, 16);
     assert(!w.clear_voice && !w.first && w.end == N);
-    puts("PASS ASR exterior silence, dual-channel weak prefix, interior pause and noise fallback");
+    puts("PASS ASR exterior silence, weak prefix, interior pause and noise fallback");
 }
 
 static void test_speaker_output(void)
@@ -657,25 +523,15 @@ static void test_speaker_output(void)
 
 static void test_speech_focus(void)
 {
-    const speech_observation_t heard[] = {
-        {1600, 2}, {1650, 2}, {1400, 3}, {1550, 2}, {1380, 1}, {860, -3},
-        {620, -2}, {700, SPEECH_LAG_UNKNOWN}, {0, SPEECH_LAG_UNKNOWN},
-    };
-    speech_focus_t focus = speech_focus_select(heard, sizeof(heard) / sizeof(heard[0]));
-    assert(focus.located && focus.lag == 2 && focus.rms > 1300);
-    assert(speech_focus_rejects(focus, (speech_observation_t){1750, -2}, true));
-    assert(speech_focus_rejects(focus, (speech_observation_t){1750, -2}, false));
-    assert(!speech_focus_rejects(focus, (speech_observation_t){950, 1}, true));
-    assert(speech_focus_rejects(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, true));
-    assert(!speech_focus_rejects(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, false));
-    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, 96));
-    assert(speech_focus_quiet_tail(focus, (speech_observation_t){330, SPEECH_LAG_UNKNOWN}, 128));
-    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){400, 1}, 128));
-    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){850, SPEECH_LAG_UNKNOWN}, 128));
-    assert(!speech_focus_quiet_tail((speech_focus_t){0}, (speech_observation_t){330, 1}, 256));
-    assert(!speech_focus_select(heard + 5, 3).located);
-    assert(!speech_focus_rejects((speech_focus_t){0}, (speech_observation_t){1750, -2}, true));
-    puts("PASS focus tolerates adjacent microphone lags and rejects voices from another direction");
+    const speech_observation_t heard[] = {{1600}, {1500}, {1400}, {100}};
+    speech_focus_t focus = speech_focus_select(heard, 4);
+    assert(focus.rms == 1500 && !speech_focus_select(heard, 1).rms);
+    assert(speech_focus_rejects(focus, (speech_observation_t){330}, true));
+    assert(!speech_focus_rejects(focus, (speech_observation_t){330}, false));
+    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){330}, 96));
+    assert(speech_focus_quiet_tail(focus, (speech_observation_t){330}, 128));
+    assert(!speech_focus_quiet_tail(focus, (speech_observation_t){850}, 128));
+    puts("PASS single-channel relative level and tail thresholds");
 }
 
 static void test_audio(void)
@@ -815,71 +671,127 @@ static void test_wifi_rotation(void)
     puts("PASS ordered Wi-Fi startup, disconnect, timeout, fallback AP and recovery");
 }
 
-static void test_hands_free(void)
+static void test_followup_room_change(void)
 {
-    voice_noise_t quiet = {.count = 32, .rms = 48};
-    voice_noise_t fan = {.count = 32, .rms = 340};
-    for (int ms = 16; ms <= 32; ms *= 2) {
-        dialog_voice_t near = {0};
-        for (int elapsed = ms; elapsed <= DIALOG_NEAR_SPEECH_MS; elapsed += ms) {
-            assert(dialog_near_step(&near, true, true, 1, 450, 390, &quiet, &quiet, ms) ==
-                   (elapsed == DIALOG_NEAR_SPEECH_MS));
+    for (int block = 16; block <= 32; block *= 2) {
+        dialog_room_t room = {0};
+        assert(dialog_recent_floor(&room, block, true, 112) == 112);
+        for (int ms = 0; ms < 3000; ms += block) dialog_room_push(&room, 192);
+        // A loud onset must not raise its own start threshold.
+        for (int ms = 0; ms < 256; ms += block) dialog_room_push(&room, 820);
+        int baseline = dialog_recent_floor(&room, block, true, 112);
+        assert(baseline == 192 && !dialog_mono_syllable(350, baseline, 160));
+        assert(dialog_mono_syllable(620, baseline, 160));
+        assert(dialog_recent_floor(&room, block, true, 224) == 224);
+        // Repeated faint background voices used to restart the quiet timer
+        // indefinitely. A genuine continuation is still accepted immediately.
+        int quiet = 0;
+        for (int ms = 0; ms < 800; ms += block) {
+            int level = (ms / block) % 3 ? 212 : 334;
+            dialog_room_push(&room, level);
+            int floor = dialog_recent_floor(&room, block, false, 112);
+            bool speech = dialog_extends_question(level, 960, floor);
+            quiet = dialog_trailing_quiet_ms(quiet, speech, false, block);
         }
-        assert(!dialog_near_step(&near, false, true, 0, 500, 500, &quiet, &quiet, ms));
-        for (int i = 0; i < 20; ++i) {
-            assert(!dialog_near_step(&near, true, true, 3, 700, 590, &quiet, &quiet, ms));
-            assert(!dialog_near_step(&near, true, true, 0, 130, 120, &quiet, &quiet, ms));
-            assert(!dialog_near_step(&near, true, true, 0, 440, 400, &fan, &fan, ms));
-            assert(!dialog_near_step(&near, true, true, SPEECH_LAG_UNKNOWN, 700, 590, &quiet, &quiet, ms));
-            assert(!dialog_near_step(&near, false, true, 0, 700, 590, &quiet, &quiet, ms));
-        }
+        assert(quiet >= 648);
+        assert(dialog_extends_question(684, 960, 208));
+        // Never carry the previous wake's much higher level into a soft reply.
+        assert(dialog_extends_question(210, 312, 192));
+        assert(!dialog_extends_question(125, 312, 192));
     }
-    assert(intent_hands_free_allows(intent_from_transcript("车前面有什么？", NULL).type));
-    assert(intent_hands_free_allows(INTENT_STOP) && intent_hands_free_allows(INTENT_MOTOR_LOCK));
-    const intent_type_t blocked[] = {INTENT_DRIVE, INTENT_APPROACH, INTENT_FACE_SOUND, INTENT_GOTO,
-        INTENT_EXPLORE, INTENT_ROAM, INTENT_SUSTAIN_FORWARD, INTENT_MOTOR_ENABLE, INTENT_REPEAT_WAKE};
-    for (unsigned i = 0; i < sizeof(blocked) / sizeof(*blocked); ++i) {
-        assert(!intent_hands_free_allows(blocked[i]));
-    }
-    puts("PASS hands-free onset at 192 ms, side/noise/playback inhibition and no motor start authorization");
+    puts("PASS recent room level, onset exclusion, background chatter and soft question endpoint");
 }
 
-static void test_name_direction(void)
+static void test_mono_followup(void)
 {
-    speech_focus_t location = {.rms = 1500, .lag = 2, .located = true};
-    assert(dialog_name_direction(location, (speech_observation_t){.rms = 120, .lag = 1}));
-    assert(dialog_name_direction(location, (speech_observation_t){.rms = 230, .lag = 3}));
-    assert(!dialog_name_direction(location, (speech_observation_t){.rms = 2000, .lag = -2}));
-    assert(!dialog_name_direction(location, (speech_observation_t){.rms = 550, .lag = SPEECH_LAG_UNKNOWN}));
-    assert(dialog_name_direction((speech_focus_t){0}, (speech_observation_t){.rms = 180, .lag = 0}));
-    assert(!dialog_name_direction((speech_focus_t){0}, (speech_observation_t){.rms = 800, .lag = 2}));
-    int64_t opens = 250000;
-    for (int turn = 0; turn < 2; ++turn) {
-        dialog_window_t window = {.opens_us = opens, .expires_us = opens + DIALOG_WAIT_MS * 1000};
-        speech_observation_t outsider = {.rms = 1200, .lag = -2};
-        speech_observation_t caller = {.rms = 150, .lag = 2};
-        assert(speech_focus_rejects(location, caller, true));
-        assert(dialog_soft_speech(location, caller, true, false, false, true));
-        assert(!dialog_soft_speech(location, caller, false, false, false, true));
-        assert(!dialog_soft_speech(location, caller, true, true, false, true));
-        assert(!dialog_soft_speech(location, caller, true, false, false, false));
-        assert(!dialog_soft_speech((speech_focus_t){0}, caller, true, false, false, true));
-        for (int i = 0; i < 5; ++i)
-            assert(!dialog_wait_step(&window, opens + i * 32000, true,
-                                     dialog_soft_speech(location, outsider, true, false, true, true), 32));
-        for (int i = 0; i < 3; ++i)
-            assert(dialog_wait_step(&window, opens + (i + 5) * 32000, true,
-                                    dialog_soft_speech(location, caller, true, false, true, true), 32) == (i == 2));
-        opens += 1800000;
+    // Observed after a loud standalone wake on a single INMP441. The
+    // direction-free focus check used to discard the entire question.
+    speech_focus_t wake = {.rms = 1521};
+    speech_observation_t word = {.rms = 543};
+    assert(speech_focus_rejects(wake, word, true));
+    int noise = dialog_onset_noise(144, 352, 1078, 600000);
+    assert(!dialog_mono_caller(447, noise, 295, true));
+    assert(dialog_mono_caller(960, noise, 295, true) && dialog_mono_syllable(960, noise, 295));
+    assert(dialog_onset_noise(144, 352, 1078, 1100000) == 144);
+    assert(dialog_onset_noise(80, 96, 1521, 300000) == 80);
+    assert(dialog_onset_noise(80, 480, 320, 300000) == 80);
+    assert(!dialog_mono_caller(543, 80, 295, false));
+    assert(!dialog_mono_caller(543, 80, 600, true));
+    assert(!dialog_mono_caller(543, 280, 295, true));
+    assert(!dialog_mono_syllable(340, 80, 295));
+    for (int step = 16; step <= 32; step *= 2) {
+        dialog_window_t w = {.opens_us = 2000000, .expires_us = 22000000};
+        bool soft;
+        for (int ms = 0; ms < 2000; ms += step)
+            assert(!dialog_followup_step(&w, ms * 1000, true, false, true, true, step, &soft));
+        for (int ms = 0; ms < 1600; ms += step) {
+            int rms = ms % 256 < 32 ? 540 : 332;
+            assert(!dialog_followup_step(&w, 2000000 + ms * 1000, true, false,
+                dialog_mono_caller(rms, 80, 295, true), dialog_mono_syllable(rms, 80, 295), step, &soft));
+        }
+        assert(!dialog_followup_step(&w, 3700000, false, false, true, true, step, &soft));
+        for (int ms = step; ms <= 160; ms += step) {
+            bool began = dialog_followup_step(&w, 3800000 + ms * 1000, true, false,
+                dialog_mono_caller(word.rms, 80, 295, true),
+                dialog_mono_syllable(word.rms, 80, 295), step, &soft);
+            assert(began == (ms == 160) && soft == began);
+        }
+        assert(!w.expires_us);
+        w = (dialog_window_t){.expires_us = 20000000};
+        for (int ms = 0; ms < 512; ms += step)
+            assert(!dialog_followup_step(&w, 20000000 + ms * 1000, true, false, true, true, step, &soft));
     }
-    puts("PASS directed name follow-up tolerates softer speech from the caller and rejects other directions");
+    puts("PASS single mic follow-up after loud wake, noise bursts, disabled and expired windows");
+}
+
+static void test_live_followup(void)
+{
+    bool soft;
+    for (int block = 16; block <= 32; block *= 2) {
+        dialog_window_t w = {0};
+        for (int ms = 0; ms < 1000; ms += block)
+            assert(!dialog_followup_step(&w, ms * 1000, true, true, true, true, block, &soft));
+        w = (dialog_window_t){.opens_us = 250000, .expires_us = 20250000};
+        for (int ms = 0; ms < 250; ms += block)
+            assert(!dialog_followup_step(&w, ms * 1000, true, true, true, true, block, &soft));
+        // Feed the silence between the two burst patterns as real DMA frames.
+        for (int ms = 0; ms < 17408; ms += block)
+            assert(!dialog_followup_step(&w, 250000 + ms * 1000, true, false,
+                                         ms < 17000 && ms % 128 < 32, true, block, &soft));
+        assert(dialog_mono_syllable(365, 112, 160));
+        assert(!dialog_mono_syllable(225, 112, 160));
+        for (int ms = 0; ms < 1312; ms += block)
+            assert(!dialog_followup_step(&w, 17658000 + ms * 1000, true, false, true, ms % 256 < 32,
+                                         block, &soft));
+        assert(!dialog_followup_step(&w, 19000000, false, true, true, true, block, &soft));
+        // A short gap in a quiet question must not lop off the first syllable.
+        for (int ms = block; ms <= 192; ms += block) {
+            bool heard = ms <= 64 || ms > 96;
+            bool began = dialog_followup_step(&w, 19000000 + ms * 1000, true, false, heard, true, block, &soft);
+            assert(began == (ms == 192) && soft == began);
+        }
+        assert(!w.expires_us && !w.caller_frames);
+        w = (dialog_window_t){.opens_us = 250000, .expires_us = 20250000};
+        for (int ms = block; ms <= 96; ms += block) {
+            bool began = dialog_followup_step(&w, 250000 + ms * 1000, true, true, true, true, block, &soft);
+            assert(began == (ms == 96) && !soft);
+        }
+        w = (dialog_window_t){.opens_us = 250000, .expires_us = 20250000};
+        for (int ms = block; ms <= 320; ms += block)
+            assert(!dialog_followup_step(&w, 20090000 + ms * 1000, true, false, true, true, block, &soft));
+    }
+    bool pending = false;
+    assert(!dialog_resume_voice(192, true, &pending) && pending);
+    assert(!dialog_resume_voice(224, false, &pending) && !pending);
+    assert(!dialog_resume_voice(256, true, &pending));
+    assert(dialog_resume_voice(288, true, &pending));
+    assert(dialog_resume_voice(0, true, &pending));
+    puts("PASS loud wake then soft speech, timing, stale noise, gap and expiry");
 }
 
 static void test_dialog_window(void)
 {
     assert(DIALOG_WAIT_MS == 20000);
-    assert(mic_bearing_degrees(3, 100) == 40 && mic_bearing_degrees(-3, 100) == -40);
-    assert(mic_bearing_degrees(5, 100) == 90 && mic_bearing_degrees(0, 100) == 0);
     for (int round = 0; round < 3; ++round) {
         int64_t opens = (int64_t)round * 20000000 + 250000;
         dialog_window_t window = {.opens_us = opens, .expires_us = opens + DIALOG_WAIT_MS * 1000};
@@ -919,41 +831,92 @@ static void test_dialog_window(void)
     assert(noise.rms == 16 && voice_noise_gate(&noise, 295) == 295);
     assert(voice_capture_gate(&noise, 295, 0) == 295);
     assert(voice_capture_gate(&noise, 295, 80) == 64);
+    for (unsigned step = 16; step <= 32; step *= 2) {
+        dialog_room_t room = {0};
+        assert(dialog_room_level(&room, step, 112) == 112);
+        for (int n = 0; n < 190; ++n) dialog_room_push(&room, n % 6 ? 530 : 3800);
+        for (unsigned n = 0; n < (1100 + step - 1) / step; ++n) dialog_room_push(&room, 2400);
+        assert(dialog_room_level(&room, step, 80) == 544);
+    }
+    // Replay a 20 second window including the background observed after
+    // TTS. A fresh turn must be able to start near the end of the window.
+    speech_focus_t speaker = {.rms = 1121};
+    for (unsigned block = 16; block <= 32; block *= 2) {
+        for (int speak = 0; speak < 2; ++speak) {
+            dialog_window_t w = {.opens_us = 250000, .expires_us = 250000 + DIALOG_WAIT_MS * 1000};
+            int starts = 0;
+            for (int ms = 0; ms < DIALOG_WAIT_MS + 500; ms += block) {
+                int power = ms >= DIALOG_WAIT_MS || (speak && ms >= 19200) ? 845 :
+                            (ms % 256 < 32 ? 690 : 379);
+                bool voiced = dialog_followup_speech(speaker, (speech_observation_t){power}, 160, true);
+                if (dialog_wait_step(&w, 250000 + ms * 1000, true, voiced, block)) {
+                    assert(ms >= 19200 && ms < DIALOG_WAIT_MS);
+                    ++starts;
+                }
+            }
+            assert(starts == speak && !w.expires_us);
+        }
+    }
+    assert(dialog_followup_speech(speaker, (speech_observation_t){379}, 160, false));
+    assert(dialog_followup_speech(speaker, (speech_observation_t){390}, 80, true));
+    assert(!dialog_followup_speech(speaker, (speech_observation_t){230}, 160, true));
+    speech_focus_t wake_focus = {.rms = 900};
+    speech_observation_t soft = {.rms = 315}, other = {.rms = 160};
+    assert(dialog_wake_evidence(true, true, true, wake_focus, (speech_observation_t){570}, 544)
+           == WAKE_NO_SPEECH);
+    assert(dialog_wake_evidence(true, true, true, wake_focus, (speech_observation_t){1350}, 544)
+           == WAKE_CLEAR_SPEECH);
+    assert(dialog_wake_evidence(false, true, true, wake_focus, soft, 80) == WAKE_SOFT_SPEECH);
+    assert(dialog_wake_evidence(false, true, true, wake_focus, other, 80) == WAKE_NO_SPEECH);
+    assert(dialog_wake_evidence(false, false, true, wake_focus, soft, 80) == WAKE_NO_SPEECH);
+    assert(dialog_wake_evidence(false, true, false, wake_focus, soft, 80) == WAKE_NO_SPEECH);
+    assert(dialog_wake_evidence(true, true, true, wake_focus, (speech_observation_t){900}, 80) ==
+           WAKE_CLEAR_SPEECH);
     for (int block_ms = 16; block_ms <= 32; block_ms *= 2) {
         int quiet = dialog_trailing_quiet_ms(448, false, true, block_ms);
-        for (int after = block_ms; after < DIALOG_WAKE_ACK_QUIET_MS; after += block_ms) {
+        assert(quiet == 0);
+        for (int elapsed = block_ms; elapsed <= DIALOG_WAKE_ACK_MS; elapsed += block_ms) {
             quiet = dialog_trailing_quiet_ms(quiet, false, false, block_ms);
-            assert(quiet == after && quiet < DIALOG_WAKE_ACK_QUIET_MS);
+            assert(quiet == elapsed);
         }
         assert(dialog_trailing_quiet_ms(quiet, true, false, block_ms) == 0);
-        assert(dialog_trailing_quiet_ms(quiet, false, false, block_ms) == DIALOG_WAKE_ACK_QUIET_MS);
-
-        int wake_quiet = dialog_wake_quiet_ms(700, false, false, false, true, block_ms);
-        for (int elapsed = block_ms; elapsed <= DIALOG_WAKE_ACK_QUIET_MS; elapsed += block_ms) {
-            wake_quiet = dialog_wake_quiet_ms(wake_quiet, false, false, false, false, block_ms);
-            assert(wake_quiet == elapsed && dialog_rewake_only(true, elapsed - wake_quiet, false));
+        wake_tail_t tail = {0};
+        for (int ms = block_ms; ms <= 320; ms += block_ms) {
+            dialog_wake_step(&tail, WAKE_NO_SPEECH, block_ms);
+            assert(dialog_wake_ack_due(&tail) == (ms == 320));
         }
-        wake_quiet = 0;
-        for (int elapsed = block_ms; elapsed <= 224; elapsed += block_ms) {
-            wake_quiet = dialog_wake_quiet_ms(wake_quiet, false, true, true, false, block_ms);
-            assert(wake_quiet == 0); // Under ordinary VAD gate, but sustained after the wake.
+        // A trailing syllable, a single weak frame at 192 ms, and recurring
+        // noise cannot convert a standalone wake into a cloud question.
+        for (int kind = 0; kind < 5; ++kind) {
+            tail = (wake_tail_t){0};
+            for (int ms = block_ms; ms <= 544; ms += block_ms) {
+                bool burst = kind == 0 ? ms <= 160 : kind == 1 ? ms == 192 :
+                             kind == 2 ? ms % 384 == 192 : kind == 3 ? ms % 64 == 0 : ms % 96 != 0;
+                dialog_wake_step(&tail, burst ? WAKE_SOFT_SPEECH : WAKE_NO_SPEECH, block_ms);
+                if (dialog_wake_ack_due(&tail)) break;
+            }
+            assert(!tail.continued && dialog_wake_ack_due(&tail));
+            assert(tail.elapsed_ms >= 320 && tail.elapsed_ms <= 544);
+            if (kind < 3) assert(tail.elapsed_ms == 320);
         }
-        assert(!dialog_rewake_only(true, 224 - wake_quiet, false));
-        assert(dialog_wake_quiet_ms(64, false, false, true, false, block_ms) == 64 + block_ms);
-        assert(dialog_wake_quiet_ms(64, false, true, false, false, block_ms) == 64 + block_ms);
+        // Keep a command spoken without a pause, including a soft one, or
+        // one starting just as the normal acknowledgement window expires.
+        for (int onset = 0; onset <= 320; onset += 32) {
+            for (int kind = WAKE_SOFT_SPEECH; kind <= WAKE_CLEAR_SPEECH; ++kind) {
+                tail = (wake_tail_t){0};
+                for (int ms = block_ms; ms <= 544; ms += block_ms) {
+                    bool word = ms >= onset && ms != onset + 96;
+                    dialog_wake_step(&tail, word ? (wake_evidence_t)kind : WAKE_NO_SPEECH, block_ms);
+                    assert(!dialog_wake_ack_due(&tail));
+                }
+                assert(tail.continued && tail.quiet_ms == 0);
+                for (int ms = block_ms; ms <= 1120; ms += block_ms)
+                    dialog_wake_step(&tail, ms % 192 ? WAKE_NO_SPEECH : WAKE_SOFT_SPEECH, block_ms);
+                assert(tail.continued && tail.quiet_ms == 1120 && !dialog_wake_ack_due(&tail));
+            }
+        }
     }
-    assert(!dialog_rewake_only(false, 0, false));
-    assert(dialog_rewake_only(true, 0, false));
-    assert(dialog_rewake_only(true, 128, false));
-    assert(!dialog_rewake_only(true, 96, true));
-    assert(!dialog_rewake_only(true, 416, false)); // Preserve a quiet command appended to the wake word.
-    int quiet_ms = 0;
-    for (int elapsed = 32; elapsed <= DIALOG_OFFLINE_ACK_QUIET_MS; elapsed += 32) {
-        quiet_ms = dialog_wake_quiet_ms(quiet_ms, false, false, false, false, 32);
-        assert(quiet_ms == elapsed && dialog_rewake_only(true, elapsed - quiet_ms, false));
-    }
-    assert(quiet_ms == 320 && DIALOG_OFFLINE_ACK_DRAIN_US == 320000);
-    assert(dialog_wake_quiet_ms(quiet_ms, false, true, true, false, 32) == 0);
+    puts("PASS standalone wake, periodic noise, soft and immediate commands, late onset and quiet endpoint");
     assert(intent_from_transcript("不聊了。", NULL).type == INTENT_END_DIALOG);
     assert(intent_from_transcript("不要结束对话。", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("停下。", NULL).type == INTENT_STOP);
@@ -961,6 +924,16 @@ static void test_dialog_window(void)
     assert(dialog_capture_silence_ms(true, 192, true) == 520);
     assert(dialog_capture_silence_ms(true, 448, false) == 520);
     assert(dialog_capture_silence_ms(false, 192, false) == 520);
+    assert(dialog_local_move(70, 400, 2, 64, true, true));
+    assert(!dialog_local_move(69, 400, 2, 0, true, true));
+    assert(dialog_local_move(85, 400, 2, 0, false, true));
+    assert(!dialog_local_move(84, 400, 2, 0, false, true));
+    assert(!dialog_local_move(99, 701, 2, 0, true, true));
+    assert(!dialog_local_move(99, 90, 2, 0, true, true));
+    assert(!dialog_local_move(99, 390, 2, 96, true, false));
+    assert(dialog_local_move(70, 610, 3, 0, false, false));
+    assert(!dialog_local_move(69, 610, 3, 0, false, false));
+    assert(dialog_local_move(50, 610, 3, 0, true, false));
     assert(dialog_motion_confirmed(45, 580, 2));
     assert(dialog_motion_confirmed(35, 990, 3));
     assert(dialog_motion_confirmed(65, 1300, 5));
@@ -985,6 +958,30 @@ static void test_dialog_window(void)
 
 static void test_barge_in(void)
 {
+    // Ambient speech observed during TTS buffering, then a burst of room
+    // speech as playback began. Do not treat it as a new utterance.
+    for (unsigned ms = 16; ms <= 32; ms *= 2) {
+        dialog_room_t room = {0};
+        int background[] = {165, 479, 291, 305, 560};
+        for (unsigned n = 0; n < 5; ++n)
+            for (unsigned elapsed = 0; elapsed < 256; elapsed += ms)
+                dialog_room_push(&room, background[n]);
+        int ambient = dialog_room_percentile(&room, ms, 0, 144);
+        assert(ambient >= 416 && !dialog_barge_ready(ambient, 600000));
+        assert(dialog_barge_ready(ambient, 768000));
+        int threshold = dialog_barge_floor(ambient, 530, 1237);
+        assert(threshold >= 1248 && dialog_barge_floor(ambient, 2900, 1237) == 2900);
+        assert(dialog_barge_ready(96, 0) && dialog_barge_floor(96, 530, 1237) == 530);
+        barge_in_t guard = {0};
+        for (int i = 0; i < 70; ++i)
+            assert(!barge_in_step(&guard, 620, true, threshold, ms));
+        bool accepted = false;
+        for (int i = 0; i < 50 && !accepted; ++i) {
+            barge_in_reference(&guard, 0, ms);
+            accepted = barge_in_step(&guard, 3200, true, threshold, ms);
+        }
+        assert(accepted);
+    }
     // The same quiet near-end voice can probe an explicitly solicited reply.
     // Echo-only and stale DMA samples cannot open a command capture.
     for (int person = 0; person <= 1; ++person) {
@@ -1142,8 +1139,6 @@ static void test_sonar_clearance(void)
     assert(sonar_roam_can_turn(SONAR_DISTANCE, 6));
     assert(sonar_roam_can_turn(SONAR_OPEN, -1));
     assert(!sonar_obstacle(SONAR_STALE, 5, 10));
-    assert(sonar_approach_clearance(10) == 25);
-    assert(sonar_approach_clearance(40) == 48);
     puts("PASS only a fresh distance below the configured threshold flags an obstacle");
 }
 
@@ -1252,13 +1247,12 @@ static void test_gamepad_control(void)
     puts("PASS all four stick and D-pad directions, deadman, emergency precedence and neutral after reconnect");
 }
 
+
 int main(void)
 {
     test_grid();
     test_intent();
-    test_speech_direction();
     test_microphone_filter();
-    test_wake_mic_alignment();
     test_speaker_output();
     test_asr_window();
     test_speech_focus();
@@ -1267,9 +1261,10 @@ int main(void)
     test_gamepad_control();
     test_wifi_profiles();
     test_wifi_rotation();
+    test_followup_room_change();
+    test_mono_followup();
+    test_live_followup();
     test_dialog_window();
-    test_hands_free();
-    test_name_direction();
     test_barge_in();
     test_audio();
     test_tts_resampler_stream();

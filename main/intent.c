@@ -102,7 +102,7 @@ static bool drive_suffix(const char *suffix, bool amount_required)
 }
 
 static const struct { const char *phrase; voice_pace_t pace; } pace_words[] = {
-    {"慢一点", PACE_SLOW}, {"慢一些", PACE_SLOW}, {"慢点", PACE_SLOW}, {"慢慢", PACE_SLOW},
+    {"慢一点", PACE_SLOW}, {"慢一些", PACE_SLOW}, {"慢点", PACE_SLOW}, {"慢慢地", PACE_SLOW}, {"慢慢", PACE_SLOW},
     {"慢速", PACE_SLOW}, {"快一点", PACE_FAST}, {"快一些", PACE_FAST}, {"快点", PACE_FAST},
     {"快速", PACE_FAST}, {"正常速度", PACE_NORMAL}, {"恢复正常速度", PACE_NORMAL},
     {"减速", PACE_SLOW}, {"降速", PACE_SLOW}, {"加速", PACE_FAST}, {"提速", PACE_FAST},
@@ -121,24 +121,10 @@ static voice_pace_t pace_word(const char *text, const char **rest)
     return PACE_CURRENT;
 }
 
-static const char *const in_front[] = {
-    "我在你前面", "我在你正前方", "我在你前方", "我在车头前面", "我在车头前方",
-    "我在车头的前面", "我就在你前面", NULL,
-};
-
-static bool approach_request(const char *text)
+static bool unspecified_travel(const char *text)
 {
-    for (size_t i = 0; in_front[i]; ++i) {
-        const char *rest = consume(text, in_front[i]);
-        if (rest) {
-            text = rest;
-            size_t pause;
-            while ((pause = pause_separator(text)) != 0) text += pause;
-            break;
-        }
-    }
     static const char *const requests[] = {
-        "过来", "开过来", "走过来", "靠过来", "靠近我", "往我这边走", "向我这边走",
+        "过来", "往这边走", "往那边走", "开过来", "走过来", "靠过来", "靠近我", "往我这边走", "向我这边走",
         "朝我这边走", "往我这边开", "向我这边开", "朝我这边开", "往我这边来",
         "向我这边来", "朝我这边来", "到我这边来", "来我这边", "来我这里", "来我这儿",
         "到我这里", "到我这儿", "到我这边", "开到我这边来", "开到我这边",
@@ -151,14 +137,22 @@ static bool approach_request(const char *text)
     return false;
 }
 
+static bool obstacle_limit(const char *text)
+{
+    static const char *const limits[] = {"直到遇到障碍", "直到遇到障碍物", "直到有障碍", "直到碰到障碍",
+        "遇到障碍就停", "遇到障碍再停", "遇到障碍物再停", "遇到东西再停", "有东西挡住再停",
+        "遇到障碍物停下来", "遇到障碍就停下来", "遇到障碍物就停下来",
+        "遇到障碍停下来", "遇到障碍为止", "直到遇到障碍物为止", "遇到障碍停车为止", "遇到障碍物停车为止", "遇到障碍停车", "遇到障碍物就停车",
+        "遇到障碍物就停", "遇到东西就停", "遇到障碍就停车", "碰到障碍就停", "有障碍就停", NULL};
+    return in(text, limits);
+}
+
 static bool sustain_request(const char *text)
 {
-    static const char *const explicit[] = {"直走别停", "一直走", "一直走吧", "一直直走", NULL};
+    static const char *const explicit[] = {"直走别停", "一直走", "一直走吧", "一直直走", "直走", "向前直走", "往前直走", "直行", NULL};
     static const char *const durations[] = {"一直", "持续", "不停地", "继续", NULL};
     static const char *const forward[] = {"往前走", "向前走", "朝前走", "向前开", "往前开", "朝前开",
         "往前", "向前", "前进", "直走", "直行", NULL};
-    static const char *const limits[] = {"直到遇到障碍", "直到遇到障碍物", "直到有障碍", "直到碰到障碍",
-        "遇到障碍就停", "遇到障碍再停", "遇到障碍物再停", "遇到东西再停", "有东西挡住再停", NULL};
     if (in(text, explicit)) return true;
     const char *head = text;
     for (size_t i = 0; durations[i]; ++i) {
@@ -170,9 +164,84 @@ static bool sustain_request(const char *text)
         if (!tail) continue;
         if (head != text && (!*tail || !strcmp(tail, "吧"))) return true;
         size_t separator = pause_separator(tail);
-        if (in(tail + separator, limits)) return true;
+        if (obstacle_limit(tail + separator)) return true;
     }
     return false;
+}
+
+// Only a complete direction + travel verb can start continuous travel.
+// Consume optional ordering and speed words without searching inside a story.
+static const char *take_word(const char *text, const char *const *words)
+{
+    for (size_t i = 0; words[i]; ++i) {
+        const char *end = consume(text, words[i]);
+        if (end) return end;
+    }
+    return text;
+}
+
+static bool side_travel(const char *text, voice_pace_t pace, intent_t *out)
+{
+    static const char *const durations[] = {"一直", "持续", "继续", NULL};
+    static const char *const towards[] = {"向", "往", "朝", NULL};
+    static const char *const pivots[] = {"转弯", "转", "拐", NULL};
+    static const char *const next[] = {"然后再", "然后", "接着", "再", NULL};
+    static const char *const verbs[] = {"往前走", "向前走", "往前开", "向前开", "直走", "前进",
+        "直行", "前行", "行驶", "走过去", "开过去", "走", "开", "挪", NULL};
+    text = take_word(text, durations);
+    const char *side = take_word(text, towards);
+    const char *rest = consume(side, "左");
+    action_t action = rest ? LEFT : RIGHT;
+    if (!rest) rest = consume(side, "右");
+    if (!rest) return false;
+    const char *edge = consume(rest, "手边");
+    if (!edge) edge = consume(rest, "边");
+    if (edge) rest = edge;
+    const char *p = take_word(rest, pivots);
+    bool pivot = p != rest;
+    if (!pivot && text == side && !edge) return false;
+    if (pivot) {
+        static const char *const angle[] = {"九十度", "90度", "90°", NULL};
+        p = take_word(p, angle);
+        p += pause_separator(p);
+        p = take_word(p, next);
+    }
+    p = take_word(p, durations);
+    voice_pace_t inner = pace_word(p, &p);
+    if (pace && inner) return false;
+    p = take_word(p, durations);
+    const char *tail = take_word(p, verbs);
+    if (tail == p) return false;
+    voice_pace_t after = pace_word(tail, &tail);
+    if (after && (inner || pace)) return false;
+    bool fine = drive_suffix(tail, true);
+    if (fine && pivot) return false;
+    if (!fine && (!strncmp(p, "挪", 3) || (!drive_suffix(tail, false) &&
+        !obstacle_limit(tail + pause_separator(tail))))) return false;
+    *out = (intent_t){.type = fine ? INTENT_DRIVE : INTENT_TRAVEL, .action = action,
+        .move = fine ? VOICE_MOVE_FINE : 0, .direct = true,
+        .pace = pace ? pace : inner ? inner : after};
+    return true;
+}
+
+// A bare direction is actionable only in the immediately following dialogue turn.
+intent_t intent_direction_reply(const char *text, uint32_t asked, uint32_t turn, bool followup)
+{
+    static const struct { const char *word; action_t side; } options[] = {
+        {"左边", LEFT}, {"右边", RIGHT}, {"前面", FORWARD}, {"前边", FORWARD},
+        {"左", LEFT}, {"右", RIGHT}, {"前方", FORWARD},
+    };
+    if (!followup || !asked || !turn || turn != asked + 1 || !text) return (intent_t){0};
+    for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
+        const char *p = consume(text, options[i].word);
+        if (!p) continue;
+        const char *suffix = consume(p, "吧");
+        if (suffix) p = suffix;
+        if (*p && strcmp(p, "。") && strcmp(p, "！") && strcmp(p, "!") && strcmp(p, ".")) continue;
+        return (intent_t){.type = options[i].side == FORWARD ? INTENT_SUSTAIN_FORWARD : INTENT_TRAVEL,
+                          .action = options[i].side, .direct = true};
+    }
+    return (intent_t){0};
 }
 
 static void drive_intent(const char *text, intent_t *intent)
@@ -194,8 +263,28 @@ static void drive_intent(const char *text, intent_t *intent)
         *intent = (intent_t){.type = INTENT_SUSTAIN_FORWARD, .action = FORWARD, .direct = true, .pace = prefix_pace};
         return;
     }
-    if (approach_request(drive)) {
-        *intent = (intent_t){.type = INTENT_APPROACH, .direct = true};
+    if (side_travel(drive, prefix_pace, intent)) return;
+    // Location alone is descriptive. Require a complete invitation as well.
+    static const struct { const char *prefix; action_t side; } locations[] = {
+        {"我在你左边", LEFT}, {"我在你的左边", LEFT}, {"我在你左手边", LEFT},
+        {"我在你右边", RIGHT}, {"我在你的右边", RIGHT}, {"我在你右手边", RIGHT},
+        {"我在你前面", FORWARD}, {"我在你正前方", FORWARD}, {"我在车头前面", FORWARD},
+    };
+    for (size_t i = 0; i < sizeof(locations) / sizeof(locations[0]); ++i) {
+        const char *request = consume(drive, locations[i].prefix);
+        if (!request) continue;
+        request += pause_separator(request);
+        const char *you = consume(request, "你");
+        static const char *const invitations[] = {"过来", "过来吧", "开过来", "走过来", "往我这边走", NULL};
+        if (in(you ? you : request, invitations)) {
+            action_t side = locations[i].side;
+            *intent = (intent_t){.type = side == FORWARD ? INTENT_SUSTAIN_FORWARD : INTENT_TRAVEL,
+                .action = side, .direct = true, .pace = prefix_pace};
+        }
+        return;
+    }
+    if (unspecified_travel(drive)) {
+        *intent = (intent_t){.feedback = MOTION_FEEDBACK_DIRECTION, .direct = true};
         return;
     }
     const char *heading = consume(drive, "沿着车头");
@@ -260,8 +349,7 @@ static intent_t direct_drive(const char *text)
 
 static motion_feedback_t incomplete_or_negated_drive(const char *text, bool question, action_t *refused)
 {
-    // Match complete short utterances only. A missing subject/bearing in an ASR
-    // fragment cannot establish that the speaker requested an approach.
+    // Match complete short utterances only. An incomplete direction needs clarification.
     static const char *const fragments[] = {
         "走", "这边来", "那边来", "往我这边", "向我这边", "朝我这边",
         "这边走", "那边走", "我这边走", "往这边走", "向这边走", "朝这边走",
@@ -277,7 +365,7 @@ static motion_feedback_t incomplete_or_negated_drive(const char *text, bool ques
     if (question || (length >= 3 && (!strcmp(text + length - 3, "吗") ||
                                     !strcmp(text + length - 3, "么")))) return MOTION_FEEDBACK_NONE;
     static const char *const prefixes[] = {
-        "我不想让你", "我没有让你", "我没让你", "不许你", "先不要", "先别", "不要",
+        "我不想让你", "千万别", "千万不要", "我没有让你", "我没让你", "不许你", "先不要", "先别", "不要",
         "不用", "不许", "不准", "不必", "不能", "请勿", "别", NULL,
     };
     for (size_t i = 0; prefixes[i]; ++i) {
@@ -286,7 +374,7 @@ static motion_feedback_t incomplete_or_negated_drive(const char *text, bool ques
         intent_t motion = direct_drive(rest);
         if (!motion.direct) drive_intent(rest, &motion);
         if (motion.direct) {
-            if (motion.type == INTENT_DRIVE || motion.type == INTENT_SUSTAIN_FORWARD) *refused = motion.action;
+            if (motion.type == INTENT_DRIVE || motion.type == INTENT_SUSTAIN_FORWARD || motion.type == INTENT_TRAVEL) *refused = motion.action;
             return MOTION_FEEDBACK_DECLINED;
         }
         break;
@@ -451,7 +539,7 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
 
     const char *const end_dialog[] = {"不聊了", "先不聊了", "退出对话", "结束对话", NULL};
     if (in(text, end_dialog)) { result.type = INTENT_END_DIALOG; return result; }
-    const char *const stop[] = {"停", "停下", "停下来", "停止", "停止巡游", "停止导航",
+    const char *const stop[] = {"停", "停下", "停住", "快停", "停一停", "等一下", "别走", "先停下", "停下来", "停止", "停止巡游", "停止导航",
                                 "别动", "不要动", "停车", "停下吧", "停一下", "先停一下", "快停下",
                                 "停止探索", "结束探索", "停止自由探索", "别走了", "不要走了", "别再开了", "不要再开了",
                                 "别再走了", "不要再走了", "别再往前走", "不要再往前走", "别再往前走了",
@@ -479,7 +567,7 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
     }
 
     const char *const face[] = {"朝我转", "朝我转一下", "转向我", "面向我", "听声转向", NULL};
-    if (in(text, face)) return (intent_t){.type = INTENT_FACE_SOUND, .direct = true};
+    if (in(text, face)) return (intent_t){.feedback = MOTION_FEEDBACK_TURN, .direct = true};
 
     const char *pace_text = consume(text, "开");
     if (!pace_text) pace_text = consume(text, "走");
@@ -495,9 +583,15 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
         return result;
     }
     intent_t direct = direct_drive(text);
-    if (direct.direct) return direct;
+    if (direct.direct) {
+        if (question && direct.type == INTENT_SUSTAIN_FORWARD) return (intent_t){.conflicting = true};
+        return direct;
+    }
     drive_intent(text, &result);
-    if (result.type != INTENT_CHAT) return result;
+    if ((result.type == INTENT_TRAVEL || result.type == INTENT_SUSTAIN_FORWARD) &&
+        (question || strstr(text, "吗")) && !strstr(text, "能不能") && !strstr(text, "可以") &&
+        !strstr(text, "好吗") && !strstr(text, "行吗")) return (intent_t){.conflicting = true};
+    if (result.type != INTENT_CHAT || result.feedback) return result;
 
     result.feedback = incomplete_or_negated_drive(text, question, &result.action);
     if (result.feedback) return result;
@@ -530,11 +624,6 @@ static bool contains_any(const char *text, const char *const *words)
     }
     return false;
 }
-
-static const char *const approach_words[] = {
-    "过来", "过來", "过莱", "到我", "来我", "来这", "到这", "靠近", "靠过来", "向我开", "朝我开",
-    "往我这边", "朝我这边", "向我这边", NULL,
-};
 
 static intent_t intent_after_heard_wake(const char *text)
 {
@@ -618,7 +707,7 @@ static const char *const roam_words[] = {"自由探索", "自己走", "自己去
 static bool definitely_not_action(const char *text)
 {
     static const char *const reported_or_composite[] = {
-        "说过", "说了", "刚才说", "他说", "她说", "我没说", "说一遍", "命令是", "比如", "例如",
+        "刚才让", "如果", "假如", "能说", "学我说", "你说", "说过", "说了", "刚才说", "他说", "她说", "我没说", "说一遍", "命令是", "比如", "例如",
         "然后", "接着再", "之后再", "同时", "还是", "先前进再", "先往前再", "先右转再", "先左转再",
         "怎么", "为什么", "什么", "是不是", "会不会", "多远", "多近", "多快", "有没有",
         "“", "”", "‘", "’", "\"", NULL,
@@ -629,7 +718,7 @@ static bool definitely_not_action(const char *text)
 static bool negates_action(const char *transcript)
 {
     static const char *const negative[] = {
-        "不要", "别", "不用", "不许", "没让", "并非", "不准", "不想", NULL,
+        "不可以", "不要", "别", "不用", "不许", "没让", "并非", "不准", "不想", NULL,
     };
     if (contains_any(transcript, negative)) return true;
     const char *unable = transcript;
@@ -660,6 +749,7 @@ bool intent_story_followup(const char *text)
 bool intent_model_candidate(const char *transcript, intent_t parsed)
 {
     if (!transcript || !*transcript || parsed.conflicting || parsed.feedback ||
+        (strstr(transcript, "左") && strstr(transcript, "右")) ||
         definitely_not_action(transcript) || negates_action(transcript)) return false;
     // A character moving in a story is not a command to the chassis.
     if (parsed.type == INTENT_CHAT && (intent_story_topic(transcript) || intent_story_followup(transcript))) return false;
@@ -671,7 +761,7 @@ bool intent_model_candidate(const char *transcript, intent_t parsed)
         "面向", "对着", "看向", "避障", "地图", "建图", "巡游", "导航", "记住", "标记", NULL,
     };
     return parsed.type != INTENT_CHAT || contains_any(transcript, actions) ||
-           contains_any(transcript, approach_words) || contains_any(transcript, roam_words);
+           contains_any(transcript, roam_words);
 }
 
 static bool supports_model_motion(const char *text, action_t action)
@@ -760,25 +850,9 @@ intent_t intent_from_model(const char *transcript, intent_t parsed, const char *
         }
         return (intent_t){.type = INTENT_DRIVE, .action = motion, .pace = speed, .move = move};
     }
-    if (!strcmp(action, "approach") && (parsed.type == INTENT_CHAT || parsed.type == INTENT_GOTO ||
-        parsed.type == INTENT_APPROACH) &&
-        contains_any(transcript, approach_words)) {
-        return (intent_t){.type = INTENT_APPROACH};
-    }
-    static const char *const face_words[] = {"朝我转", "向我转", "对着我", "面向我", "看向我", NULL};
-    if (!strcmp(action, "face_sound") && (parsed.type == INTENT_FACE_SOUND ||
-        (parsed.type == INTENT_CHAT && contains_any(transcript, face_words)))) {
-        return (intent_t){.type = INTENT_FACE_SOUND};
-    }
     if ((!strcmp(action, "explore") && parsed.type == INTENT_EXPLORE) ||
         (!strcmp(action, "navigate") && parsed.type == INTENT_GOTO) ||
         (!strcmp(action, "mark") && parsed.type == INTENT_MARK) ||
         (!strcmp(action, "remember") && parsed.type == INTENT_REMEMBER)) return parsed;
     return no_action;
-}
-
-direction_t intent_approach_direction(const char *transcript, direction_t direction)
-{
-    if (direction != DIR_UNKNOWN) return direction;
-    return transcript && contains_any(transcript, in_front) ? DIR_CENTER : DIR_UNKNOWN;
 }
