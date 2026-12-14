@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 set(IDF_TARGET esp32s3)
-set(PROJECT_VER "1.2.4")
+set(PROJECT_VER "1.2.5")
 if(NOT PROJECT_VER MATCHES "^(0|[1-9][0-9]*)[.][0-9][.][0-9]$")
     message(FATAL_ERROR "Invalid firmware version ${PROJECT_VER}. Use python3 cmake/bump_version.py to carry at 10.")
 endif()

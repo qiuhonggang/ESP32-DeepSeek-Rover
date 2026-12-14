@@ -2,6 +2,8 @@
 #include "cues.h"
 #include "rover_control.h"
 #include <stdio.h>
+#include <stdlib.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <string.h>
 #include "esp_err.h"
@@ -71,6 +73,19 @@ static struct {
 
 static const char *const MODE_NAMES[] = {"idle", "explore", "route", "recheck", "forward", "roam"};
 
+// A single forward echo says nothing about the front corners. On entering
+// a new corridor, look to each side and return to the calibrated heading.
+// These are relative pivots, never full grid turns or observations of a cell.
+typedef struct {
+    unsigned stage;
+    uint32_t ticket;
+    int left_cm, right_cm;
+    int previous_left, previous_right;
+    bool checked;
+    int remaining_cm;
+} flank_scan_t;
+static flank_scan_t flank;
+
 static bool unmapped_motion(void)
 {
     return nav.mode >= NAV_FORWARD;
@@ -117,6 +132,8 @@ static cue_t navigation_cue(const char *message)
 
 static void end(const char *message, bool disarm)
 {
+    if (flank.stage) nav.pose = false;
+    flank = (flank_scan_t){0};
     bool unmapped = unmapped_motion();
     if (nav.ticket && nav.pose && (!unmapped || nav.mode == NAV_ROAM)) {
         finish_mapped_motion(motion_status());
@@ -277,6 +294,7 @@ static bool roam_locked(int speed, uint32_t turn)
                     !chassis.braking && chassis.result != MOTION_RUNNING;
     if (accepted) {
         nav.mode = NAV_ROAM;
+        flank = (flank_scan_t){0};
         nav.voice_turn = turn;
         nav.short_ticket = 0;
         nav.ticket = 0;
@@ -759,6 +777,114 @@ static void continuous_tick(int64_t now, motion_status_t chassis)
 
 static bool mapped_roam_backtrack(int64_t now);
 
+static bool flank_pivot(unsigned stage, int64_t now)
+{
+    // Match the two left pulses to the actual rounded right sweep so an
+    // odd millisecond doesn't accumulate as a heading error on every scan.
+    int left = robot_config.turn_left_ms, right = robot_config.turn_right_ms;
+    int right_ms = (right + 1) / 2;
+    int left_ms = (left * right_ms + right / 2) / right;
+    int duration = stage == 2 ? right_ms : (left_ms + (stage == 1)) / 2;
+    uint32_t ticket = motion_submit(stage == 2 ? RIGHT : LEFT, robot_config.nav_speed, duration, SRC_ROAM, -1);
+    if (!ticket) return false;
+    flank.stage = stage;
+    flank.ticket = ticket;
+    nav.deadline = now + (duration + 1200) * 1000LL;
+    nav.message = "roam_measuring";
+    return true;
+}
+
+static bool start_flank_scan(int64_t now)
+{
+    if (flank.checked || robot_config.turn_left_ms < 4 * MOTION_MIN_MS ||
+        robot_config.turn_right_ms < 4 * MOTION_MIN_MS) return false;
+    if (!flank_pivot(1, now)) {
+        nav.settle = now + ROAM_SETTLE_US;
+        nav.count = 0;
+    }
+    return true;
+}
+
+static void abandon_flank_scan(int64_t now)
+{
+    // An interrupted pivot leaves the true grid heading unknown.
+    motion_stop(false);
+    nav.pose = false;
+    flank = (flank_scan_t){0};
+    nav.phase = DECIDE;
+    nav.roam_detour = true;
+    nav.settle = now + ROAM_SETTLE_US;
+}
+
+static void flank_tick(int64_t now, motion_status_t chassis)
+{
+    if (now >= nav.deadline || (flank.ticket && chassis.ticket != flank.ticket) || chassis.result == MOTION_ABORTED) {
+        abandon_flank_scan(now);
+        return;
+    }
+    if (chassis.result != MOTION_DONE || chassis.moving || chassis.braking) return;
+    if (flank.ticket) {
+        nav.measure_seq = chassis.measurement;
+        nav.settle = now + ROAM_SETTLE_US;
+        flank.ticket = 0;
+        return;
+    }
+    if (now < nav.settle || chassis.measurement == nav.measure_seq || chassis.sample_age_ms < 0 ||
+        chassis.sample_age_ms * 1000LL > now - nav.settle) return;
+    int distance = chassis.valid ? chassis.cm : 0;
+    if (flank.stage == 1) flank.left_cm = distance;
+    if (flank.stage == 2) flank.right_cm = distance;
+    if (flank.stage < 3) {
+        if (!sonar_roam_can_turn(chassis.sonar, chassis.cm) || !flank_pivot(flank.stage + 1, now))
+            abandon_flank_scan(now);
+        return;
+    }
+    flank.stage = 0;
+    int left = flank.left_cm, right = flank.right_cm;
+    // A nearly constant side range after advancing indicates a parallel
+    // wall. Avoid stopping for another sweep every few centimetres.
+    if (left && flank.previous_left && abs(left - flank.previous_left) <= 2) left = 0;
+    if (right && flank.previous_right && abs(right - flank.previous_right) <= 2) right = 0;
+    flank.previous_left = flank.left_cm;
+    flank.previous_right = flank.right_cm;
+    int side = left;
+    if (!side || (right && right < side)) side = right;
+    // Project a 22.5 degree echo onto the travel axis. The sonar is 11 cm
+    // ahead of center. Reserve the 16 cm swept radius and a braking margin.
+    flank.remaining_cm = side ? (side + 11) * 923 / 1000 - 21 : INT_MAX;
+    flank.checked = true;
+    if (nav.pose) start_measure(now, chassis.measurement);
+    else nav.settle = 0;
+}
+
+// A corner can hide both grid exits from the front wheels while leaving a
+// clear diagonal. Only take it after failing the normal four-way search.
+static bool escape_diagonally(int clearance)
+{
+    if (!flank.checked || flank.left_cm == flank.right_cm) return false;
+    int left = flank.left_cm ? flank.left_cm : INT_MAX;
+    int right = flank.right_cm ? flank.right_cm : INT_MAX;
+    if (left < clearance && right < clearance) return false;
+    action_t side = left > right ? LEFT : RIGHT;
+    if (nav.pose) {
+        heading_t bearing = (nav.heading + (side == LEFT ? 3 : 1)) % GRID_HEADINGS;
+        cell_pos_t adjacent = grid_offset(nav.pos, bearing);
+        if (grid_get(&saved_map.grid, adjacent) == CELL_BLOCKED ||
+            grid_get(&saved_map.grid, grid_offset(adjacent, nav.heading)) == CELL_BLOCKED) return false;
+    }
+    int quarter = side == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
+    uint32_t ticket = motion_submit(side, robot_config.nav_speed, (quarter + 2) / 4, SRC_ROAM, -1);
+    if (!ticket) return false;
+    nav.pose = false;
+    nav.phase = DECIDE;
+    nav.ticket = ticket;
+    nav.issued = side;
+    nav.roam_turns = 0;
+    nav.message = "roam_turning";
+    flank = (flank_scan_t){0};
+    return true;
+}
+
 static bool mapped_roam_choose_heading(int64_t now, bool forward_clear)
 {
     uint8_t forward = 1u << nav.heading;
@@ -827,6 +953,8 @@ static bool roam_ready(int64_t now, motion_status_t chassis)
         return false;
     }
     if (!sonar_can_guard(chassis.sonar)) {
+        if (flank.stage) abandon_flank_scan(now);
+        flank = (flank_scan_t){0};
         if (nav.phase != WAIT_SONAR) {
             if (nav.ticket && nav.pose) finish_mapped_motion(chassis);
             nav.ticket = 0;
@@ -838,6 +966,21 @@ static bool roam_ready(int64_t now, motion_status_t chassis)
         nav.message = chassis.sonar == SONAR_PENDING || chassis.sonar == SONAR_STALE ?
             "roam_sonar_stale" : "roam_sonar_fault";
         return false;
+    }
+    if (flank.stage) {
+        flank_tick(now, chassis);
+        return false;
+    }
+    // A clear centre alone cannot update a blocked shoulder. Re-sample
+    // it periodically, or immediately when the front echo disappears.
+    if (nav.phase == WAIT_CLEAR && flank.checked) {
+        if (chassis.valid && now < nav.roam_probe_at) return false;
+        flank = (flank_scan_t){0};
+        nav.phase = nav.pose ? ORIENT : DECIDE;
+        nav.desired = nav.heading;
+        nav.roam_waiting = false;
+        nav.roam_turns = 0;
+        nav.deadline = now + ORIENT_TIMEOUT_US;
     }
     if (nav.phase != WAIT_SONAR) return true;
     if (chassis.braking || chassis.moving || chassis.sample_age_ms < 0 ||
@@ -865,6 +1008,7 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
         if (chassis.ticket == nav.ticket && chassis.result == MOTION_ABORTED &&
             chassis.stop_reason && !strcmp(chassis.stop_reason, "obstacle")) {
             // The partial step can't update the grid. Continue using live sonar.
+            flank = (flank_scan_t){0};
             nav.pose = false;
             nav.ticket = 0;
             nav.phase = DECIDE;
@@ -881,6 +1025,10 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
         }
         finish_mapped_motion(chassis);
         nav.ticket = 0;
+        if (nav.issued == FORWARD && flank.checked) {
+            flank.remaining_cm -= robot_config.cell_cm;
+            if (flank.remaining_cm < robot_config.cell_cm) flank.checked = false;
+        } else flank = (flank_scan_t){0};
         if (nav.issued == FORWARD || nav.issued == BACK) {
             if (nav.issued == FORWARD) nav.roam_waiting = false;
             nav.roam_tried = 0;
@@ -933,7 +1081,9 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
     if (cm == SCAN_WAITING && now < nav.deadline) return;
     if (cm > 0 && chassis.valid && chassis.cm < cm) cm = chassis.cm;
     bool open = cm == SCAN_OPEN;
-    if ((candidate && open) || ((candidate || recheck_blocked) && cm >= required_cm)) {
+    bool passable = (candidate && open) || ((candidate || recheck_blocked) && cm >= required_cm);
+    if (passable && !open && !nav.roam_waiting && start_flank_scan(now)) return;
+    if (passable && (!flank.checked || flank.remaining_cm >= robot_config.cell_cm)) {
         nav.skipped_scans[map_index(nav.pos)] &= ~(1u << nav.heading);
         if (cm > 0) {
             // Only a real distance can reopen an adjacent obstacle while waiting.
@@ -949,6 +1099,7 @@ static void mapped_roam_tick(int64_t now, motion_status_t chassis)
     if (!sonar_roam_can_turn(chassis.sonar, chassis.cm)) {
         if (!mapped_roam_backtrack(now)) roam_wait(now);
     } else if (!mapped_roam_choose_heading(now, false)) {
+        if (passable && escape_diagonally(required_cm)) return;
         roam_wait(now);
     }
 }
@@ -972,6 +1123,17 @@ static void roam_tick(int64_t now, motion_status_t chassis)
             return;
         }
         if (chassis.result == MOTION_RUNNING) {
+            int pwm = chassis.pwm > robot_config.nav_speed ? chassis.pwm : robot_config.nav_speed;
+            if (nav.issued == FORWARD && flank.checked && flank.remaining_cm != INT_MAX &&
+                (int64_t)chassis.elapsed_ms * robot_config.cell_cm * pwm >=
+                (int64_t)flank.remaining_cm * robot_config.step_ms * robot_config.nav_speed) {
+                motion_stop(false);
+                nav.ticket = 0;
+                nav.measure_seq = chassis.measurement;
+                nav.settle = now + ROAM_SETTLE_US;
+                flank.checked = false;
+                return;
+            }
             if (!chassis.duration_ms && motion_renew(nav.ticket) && chassis.elapsed_ms >= robot_config.step_ms) {
                 nav.roam_reverse_ms = nav.roam_reverse_stalls = 0;
                 nav.roam_turns = 0;
@@ -993,6 +1155,7 @@ static void roam_tick(int64_t now, motion_status_t chassis)
             nav.roam_turns = 0;
         }
         nav.ticket = 0;
+        flank = (flank_scan_t){0};
         nav.target = nav.pos;
         nav.measure_seq = chassis.measurement;
         nav.settle = now + ROAM_SETTLE_US;
@@ -1027,7 +1190,9 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         nav.phase = DECIDE;
     }
     int speed = nav.travel_speed, duration = 0;
-    if (clear && (!nav.roam_detour || chassis.valid)) {
+    bool passable = clear && (!nav.roam_detour || chassis.valid);
+    if (passable && chassis.valid && start_flank_scan(now)) return;
+    if (passable && (!flank.checked || flank.remaining_cm >= 10)) {
         nav.issued = FORWARD;
         nav.roam_detour = false;
         nav.message = "roam_moving";
@@ -1036,7 +1201,6 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         if (nav.roam_turns == 0) nav.issued = nav.roam_turn == LEFT ? RIGHT : LEFT;
         duration = nav.issued == LEFT ? robot_config.turn_left_ms : robot_config.turn_right_ms;
         speed = robot_config.nav_speed;
-        if (speed < ROAM_MAX_PWM) speed = ROAM_MAX_PWM;
         nav.message = "roam_turning";
     } else if (reverse_ms) {
         nav.issued = BACK;
@@ -1044,6 +1208,7 @@ static void roam_tick(int64_t now, motion_status_t chassis)
         duration = reverse_ms;
         nav.message = "roam_backing";
     } else {
+        if (passable && escape_diagonally(clearance + robot_config.cell_cm)) return;
         roam_wait(now);
         return;
     }

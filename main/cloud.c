@@ -1888,15 +1888,17 @@ static void handle(utterance_t *job, char *reply)
         return;
     }
     static uint32_t clarify_turn; // Owned exclusively by the cloud worker.
+    static motion_feedback_t clarify_prompt;
     intent_t parsed = parse_command(text, job->wake_detected);
     if (!job->wake_detected &&
         !job->stop_only && parsed.type == INTENT_CHAT && !parsed.feedback && !parsed.conflicting) {
         // Scheduling the question is not evidence the child heard it.
         bool asked = clarify_turn && atomic_load(&playback_done) == clarify_turn;
-        intent_t direction = intent_direction_reply(text, asked ? clarify_turn : 0, id, job->followup);
+        intent_t direction = intent_direction_reply(text, asked ? clarify_turn : 0, id, job->followup, clarify_prompt);
         if (direction.direct) parsed = direction;
     }
     clarify_turn = 0;
+    clarify_prompt = MOTION_FEEDBACK_NONE;
     if (job->stop_only) {
         if (parsed.type == INTENT_STOP || parsed.type == INTENT_MOTOR_LOCK) finish_motion(parsed, job, text, true);
         audio_end_dialog(id);
@@ -1948,7 +1950,10 @@ static void handle(utterance_t *job, char *reply)
     hardware_context_t hardware = snapshot_hardware();
     if (local) {
         status("idle", 200, text, local);
-        if (audio_reply(id, cue) && cue == CUE_DIRECTION) clarify_turn = id;
+        if (audio_reply(id, cue) && (cue == CUE_DIRECTION || cue == CUE_TURN)) {
+            clarify_turn = id;
+            clarify_prompt = parsed.feedback;
+        }
         close_api_connection();
         return;
     }

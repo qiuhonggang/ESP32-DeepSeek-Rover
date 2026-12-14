@@ -31,4 +31,5 @@ bool intent_story_topic(const char *text);
 bool intent_story_followup(const char *text);
 bool intent_model_candidate(const char *transcript, intent_t parsed);
 intent_t intent_from_model(const char *transcript, intent_t parsed, const char *action, const char *pace);
-intent_t intent_direction_reply(const char *text, uint32_t asked, uint32_t turn, bool followup);
+intent_t intent_direction_reply(const char *text, uint32_t asked, uint32_t turn, bool followup,
+                                motion_feedback_t prompt);

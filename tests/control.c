@@ -1101,6 +1101,35 @@ static void closed_loop_navigation(void)
 
 }
 
+static void interrupt_roam_scan(void)
+{
+    assert(nav_set_origin(true, NORTH) && nav_roam_for_turn(130, 0));
+    for (int i = 0; i < 24 && !chassis.moving; ++i) sonar_step(SONAR_DISTANCE, 120, 0);
+    assert(chassis.moving && chassis.last_action == LEFT && chassis.duration_ms < robot_config.turn_left_ms);
+    control_stop(SRC_VOICE, false);
+    for (int i = 0; i < 20; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(!chassis.moving && !nav_continuous_active() && chassis.armed);
+    cJSON *state = nav_json(NULL);
+    assert(cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(state, "pose")));
+    cJSON_Delete(state);
+
+    assert(nav_roam_for_turn(130, 0));
+    sonar_step(SONAR_DISTANCE, 120, 0);
+    assert(chassis.moving && chassis.last_action == LEFT);
+    sonar_step(SONAR_FAULT, -1, 0);
+    assert(!chassis.moving && nav_continuous_active());
+    for (int i = 0; i < 3; ++i) {
+        sonar_step(SONAR_OPEN, -1, 0);
+        assert(!chassis.moving);
+    }
+    sonar_step(SONAR_OPEN, -1, 0);
+    if (chassis.moving && chassis.last_action != FORWARD) finish_test_move();
+    for (int i = 0; i < 12 && !chassis.moving; ++i) sonar_step(SONAR_OPEN, -1, 0);
+    assert(chassis.moving && chassis.last_action == FORWARD);
+    control_stop(SRC_VOICE, false);
+    puts("PASS side scan cancels on stop, drops interrupted pose and recovers after fresh no-echo samples");
+}
+
 static void web_command_order(void)
 {
     assert(nav_set_origin(true, NORTH));
@@ -1224,6 +1253,7 @@ int main(int argc, char **argv)
     roam_retries_headings();
     voice_drive_room();
     closed_loop_navigation();
+    interrupt_roam_scan();
     web_command_order();
     provisioning_and_restart();
 }

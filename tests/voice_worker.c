@@ -99,6 +99,11 @@ static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
         {VOICE_CMD_NON_MOTION, "bie you zhuan"}, {VOICE_CMD_LEFT, "zuo zhuan"},
         {VOICE_CMD_EMERGENCY, "ji ting"}, {VOICE_CMD_SUSTAIN, "yi zhi wang qian zou"},
         {VOICE_CMD_TRAVEL_RIGHT, "wang you bian zou"}, {VOICE_CMD_FORWARD, "qian jin"},
+        {VOICE_CMD_STOP, "kuai ting xia lai"}, {VOICE_CMD_STOP, "ting ting ting"},
+        {VOICE_CMD_STOP, "ting che ting che"}, {VOICE_CMD_STOP, "bie zou la"},
+        {VOICE_CMD_NON_MOTION, "qian jin ma"}, {VOICE_CMD_NON_MOTION, "wang qian zou ma"},
+        {VOICE_CMD_NON_MOTION, "hou tui ma"}, {VOICE_CMD_NON_MOTION, "dao che ma"},
+        {VOICE_CMD_NON_MOTION, "zuo zhuan ma"}, {VOICE_CMD_NON_MOTION, "you zhuan ma"},
     };
     int index = pcm[0] - 30;
     if (index < 0 || index >= (int)(sizeof(script) / sizeof(*script))) return ESP_MN_STATE_DETECTING;
@@ -187,6 +192,12 @@ static void check_local_routing(void)
         voice_match_t match = read_phrase(refuse[i]);
         assert(!voice_commands_local(match, 480, true));
         assert(!voice_commands_local(match, 480, false));
+    }
+    for (int i = 61; i <= 70; ++i) {
+        voice_match_t match = read_phrase(i);
+        assert(match.command == (i <= 64 ? VOICE_CMD_STOP : VOICE_CMD_NON_MOTION));
+        assert(voice_commands_local(match, 800, true) == (i <= 64));
+        assert(voice_commands_local(match, 800, false) == (i <= 64));
     }
     assert(read_phrase(48).refused_action == FORWARD);
     assert(read_phrase(53).refused_action == BACK);

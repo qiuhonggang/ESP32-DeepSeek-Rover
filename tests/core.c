@@ -263,6 +263,13 @@ static void test_intent(void)
     assert(intent_from_heard_wake("止，停止。", xiaozhi).type == INTENT_STOP);
     assert(intent_from_heard_wake("止，前进。", xiaozhi).type == INTENT_CHAT);
     assert(intent_from_heard_wake("智停车。", xiaozhi).type == INTENT_STOP);
+    assert(intent_from_heard_wake("智急停。", xiaozhi).type == INTENT_MOTOR_LOCK);
+    assert(intent_from_heard_wake("小智，急停。等一下。", xiaozhi).type == INTENT_MOTOR_LOCK);
+    assert(intent_from_heard_wake("你好小智，小智，急停！", xiaozhi).type == INTENT_MOTOR_LOCK);
+    assert(intent_from_heard_wake("小智，\"左转\"", xiaozhi).type == INTENT_CHAT);
+    assert(intent_from_heard_wake("小智，不要急停。", xiaozhi).type == INTENT_CHAT);
+    assert(intent_from_model("往前走吗？", unparsed, "move_forward", NULL).type == INTENT_CHAT);
+    assert(intent_from_model("往前走吗", unparsed, "move_forward", NULL).type == INTENT_CHAT);
     assert(intent_from_heard_wake("智前进。", xiaozhi).type == INTENT_CHAT);
     assert(intent_from_heard_wake("智不要停车。", xiaozhi).type == INTENT_CHAT);
     assert(intent_from_heard_wake("智停车场在哪儿？", xiaozhi).type == INTENT_CHAT);
@@ -305,6 +312,29 @@ static void test_intent(void)
     assert(intent_from_model("你自己到处转转吧", unparsed, "roam", NULL).type == INTENT_ROAM);
     assert(intent_from_model("自由探索然后右转", unparsed, "roam", NULL).type == INTENT_CHAT);
     assert(intent_from_transcript("停止自由探索", xiaozhi).type == INTENT_STOP);
+    const char *const parking[] = {
+        "快停下来", "快停下呀", "停一下吧", "停车呀", "停车停车", "停车，停车", "停停停",
+        "停！停！停！", "别走啦", "停车。等我一下。", "你好小智，停下来，继续讲故事", "别往前走了",
+    };
+    for (size_t i = 0; i < sizeof(parking)/sizeof(*parking); ++i) {
+        assert(intent_from_transcript(parking[i], xiaozhi).type == INTENT_STOP);
+        assert(intent_from_heard_wake(parking[i], xiaozhi).type == INTENT_STOP);
+    }
+    assert(intent_from_transcript("急停。等我一下。", NULL).type == INTENT_MOTOR_LOCK);
+    assert(intent_from_transcript("急停，等我一下", NULL).type == INTENT_MOTOR_LOCK);
+    const char *const no_stop[] = {"不要停车", "停车场在哪儿", "小兔子停车了", "停电了", "急停按钮在哪儿", "别停止"};
+    for (size_t i = 0; i < sizeof(no_stop)/sizeof(*no_stop); ++i) {
+        assert(intent_from_transcript(no_stop[i], NULL).type == INTENT_CHAT);
+    }
+    const char *const questions[] = {"前进吗？", "后退吗", "倒车吗？", "左转吗？", "右转吗？", "往前走吗？",
+        "左转？", "后退?", "右转吗。", "往左边走吗？", "一直向前走吗", "你好小智，前进吗？",
+        "你好小智，自己走走？", "你好小智，左转？你好小智，左转？", "你在往前走吗？"};
+    for (size_t i = 0; i < sizeof(questions)/sizeof(*questions); ++i) {
+        intent_t q = intent_from_heard_wake(questions[i], xiaozhi);
+        assert(q.type == INTENT_CHAT && !q.direct && !intent_model_candidate(questions[i], q));
+        assert(intent_from_model(questions[i], q, "move_forward", NULL).type == INTENT_CHAT);
+    }
+    puts("PASS children's parking phrases, emergency stops and no action on short questions");
     const char *sides[] = {"往左边走", "请先左转，然后往前走", "你好小智，慢慢往左边走。",
                            "向左走，遇到障碍停车为止", "一直往左边走", "左转再直走"};
     for (unsigned i = 0; i < sizeof(sides)/sizeof(*sides); ++i) {
@@ -316,12 +346,21 @@ static void test_intent(void)
     assert(side.type == INTENT_TRAVEL && side.action == RIGHT && side.pace == PACE_SLOW);
     side = intent_from_transcript("往右边挪一点", NULL);
     assert(side.type == INTENT_DRIVE && side.action == RIGHT && side.move == VOICE_MOVE_FINE);
-    assert(intent_direction_reply("左边吧。", 4, 5, true).action == LEFT);
-    assert(intent_direction_reply("右边", 4, 5, true).action == RIGHT);
-    assert(intent_direction_reply("前面", 4, 5, true).type == INTENT_SUSTAIN_FORWARD);
-    assert(!intent_direction_reply("左边", 0, 1, true).direct);
-    assert(!intent_direction_reply("左边", 4, 6, true).direct);
-    assert(!intent_direction_reply("左边", 4, 5, false).direct);
+    const motion_feedback_t travel_prompt = MOTION_FEEDBACK_DIRECTION, turn_prompt = MOTION_FEEDBACK_TURN;
+    assert(intent_direction_reply("左边吧。", 4, 5, true, travel_prompt).action == LEFT);
+    assert(intent_direction_reply("右边", 4, 5, true, travel_prompt).action == RIGHT);
+    assert(intent_direction_reply("前面", 4, 5, true, travel_prompt).type == INTENT_SUSTAIN_FORWARD);
+    assert(!intent_direction_reply("左边", 0, 1, true, travel_prompt).direct);
+    assert(!intent_direction_reply("左边", 4, 6, true, travel_prompt).direct);
+    assert(!intent_direction_reply("左边", 4, 5, false, travel_prompt).direct);
+    assert(intent_direction_reply("左边，", 4, 5, true, travel_prompt).type == INTENT_TRAVEL);
+    assert(intent_direction_reply("左边呀", 4, 5, true, travel_prompt).type == INTENT_TRAVEL);
+    intent_t rotation = intent_direction_reply("右边呀！", 4, 5, true, turn_prompt);
+    assert(rotation.direct && rotation.type == INTENT_DRIVE && rotation.action == RIGHT);
+    assert(!intent_direction_reply("前面", 4, 5, true, turn_prompt).direct);
+    assert(!intent_direction_reply("左边？", 4, 5, true, turn_prompt).direct);
+    assert(!intent_direction_reply("左边", 4, 5, true, MOTION_FEEDBACK_NONE).direct);
+    assert(!intent_direction_reply("右边", 4, 6, true, turn_prompt).direct);
     assert(intent_from_transcript("我在你左手边，你过来", NULL).action == LEFT);
     assert(intent_from_transcript("我在你右边，开过来", NULL).action == RIGHT);
     assert(intent_from_transcript("朝我转", NULL).feedback == MOTION_FEEDBACK_TURN);
@@ -332,7 +371,10 @@ static void test_intent(void)
     for (unsigned i = 0; i < sizeof(reject)/sizeof(*reject); ++i) {
         assert(intent_from_transcript(reject[i], NULL).type == INTENT_CHAT);
         assert(intent_from_model(reject[i], (intent_t){0}, "turn_left", NULL).type == INTENT_CHAT);
-        if (i) assert(!intent_direction_reply(reject[i], 4, 5, true).direct);
+        if (i) {
+            assert(!intent_direction_reply(reject[i], 4, 5, true, travel_prompt).direct);
+            assert(!intent_direction_reply(reject[i], 4, 5, true, turn_prompt).direct);
+        }
     }
     intent_t quieter = intent_from_transcript("你好小智，小声一点。", xiaozhi);
     assert(quieter.type == INTENT_VOLUME_CHANGE && quieter.volume == -8);

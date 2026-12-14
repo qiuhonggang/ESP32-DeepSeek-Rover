@@ -225,19 +225,25 @@ static bool side_travel(const char *text, voice_pace_t pace, intent_t *out)
 }
 
 // A bare direction is actionable only in the immediately following dialogue turn.
-intent_t intent_direction_reply(const char *text, uint32_t asked, uint32_t turn, bool followup)
+intent_t intent_direction_reply(const char *text, uint32_t asked, uint32_t turn, bool followup,
+                                motion_feedback_t prompt)
 {
     static const struct { const char *word; action_t side; } options[] = {
         {"左边", LEFT}, {"右边", RIGHT}, {"前面", FORWARD}, {"前边", FORWARD},
         {"左", LEFT}, {"右", RIGHT}, {"前方", FORWARD},
     };
-    if (!followup || !asked || !turn || turn != asked + 1 || !text) return (intent_t){0};
+    if (!followup || !asked || !turn || turn != asked + 1 || !text ||
+        (prompt != MOTION_FEEDBACK_DIRECTION && prompt != MOTION_FEEDBACK_TURN)) return (intent_t){0};
     for (size_t i = 0; i < sizeof(options) / sizeof(options[0]); i++) {
         const char *p = consume(text, options[i].word);
         if (!p) continue;
-        const char *suffix = consume(p, "吧");
-        if (suffix) p = suffix;
-        if (*p && strcmp(p, "。") && strcmp(p, "！") && strcmp(p, "!") && strcmp(p, ".")) continue;
+        if (consume(p, "吧") || consume(p, "呀") || consume(p, "啊") || consume(p, "啦")) p += 3;
+        static const char *const endings[] = {"", "。", "！", "!", ".", "，", ",", NULL};
+        if (!in(p, endings)) continue;
+        if (prompt == MOTION_FEEDBACK_TURN) {
+            if (options[i].side == FORWARD) return (intent_t){0};
+            return (intent_t){.type = INTENT_DRIVE, .action = options[i].side, .direct = true};
+        }
         return (intent_t){.type = options[i].side == FORWARD ? INTENT_SUSTAIN_FORWARD : INTENT_TRAVEL,
                           .action = options[i].side, .direct = true};
     }
@@ -495,6 +501,44 @@ static void volume_intent(const char *text, intent_t *intent)
     }
 }
 
+// Accept only a complete initial stop clause. A trailing voice in the room
+// must not cancel a stop, and a noun such as 停车场 is not a stop command.
+static intent_type_t parking_command(const char *text)
+{
+    static const char *const lock[] = {"急停", "紧急停车", "马上急停", "锁定电机", "关闭电机",
+        "关掉电机", "停止电机", "关闭马达", NULL};
+    static const char *const stop[] = {"停", "停车", "停下", "停住", "快停", "快停下", "快停下来",
+        "停一停", "停一下", "停下来", "先停下", "先停一下", "停止", "停止巡游", "停止导航",
+        "停止探索", "结束探索", "停止自由探索", "别动", "不要动", "别走", "别走了",
+        "不要走了", "别再开了", "不要再开了", "别再走了", "不要再走了", "别往前走了",
+        "别再往前走", "不要再往前走", "别再往前走了", "不要再往前走了", "别再前进了", "不要再前进了", NULL};
+    if (!strcmp(text, "等一下")) return INTENT_STOP; // Also a lead-in for volume requests.
+    for (int group = 0; group < 2; ++group) {
+        const char *const *words = group ? stop : lock;
+        for (int i = 0; words[i]; ++i) {
+            const char *p = consume(text, words[i]);
+            if (!p) continue;
+            const char *next;
+            while ((next = consume(p, words[i]))) p = next;
+            if (consume(p, "吧") || consume(p, "呀") || consume(p, "啦") || consume(p, "啊")) p += 3;
+            if (!*p || pause_separator(p) || consume(p, "。") || consume(p, "！") || *p == '.' || *p == '!')
+                return group ? INTENT_STOP : INTENT_MOTOR_LOCK;
+        }
+    }
+    return INTENT_CHAT;
+}
+
+static bool motion_question(const char *text, bool question_mark)
+{
+    size_t n = strlen(text);
+    if (!question_mark && !strstr(text, "吗") && (n < 3 ||
+        (strcmp(text + n - 3, "么") && strcmp(text + n - 3, "呢")))) return false;
+    // Retain explicit requests such as 可以再往前挪一点儿吗. Bare questions
+    // must not fall through to either short movement or model classification.
+    return !strstr(text, "能不能") && !strstr(text, "可以") && !strstr(text, "好吗") &&
+           !strstr(text, "行吗") && !strstr(text, "能把");
+}
+
 intent_t intent_from_transcript(const char *transcript, const wake_option_t *wake_word)
 {
     intent_t result = {.type = INTENT_CHAT, .action = STOP};
@@ -511,8 +555,7 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
     }
     if (*transcript) return result;
     normalized[count] = 0;
-    bool question = count && (normalized[count - 1] == '?' ||
-                              (count >= 3 && !strcmp(normalized + count - 3, "？")));
+    bool question = strchr(normalized, '?') || strstr(normalized, "？");
     while (count && normalized[count - 1] != '%' && punctuation(normalized + count - 1) == 1) {
         normalized[--count] = 0;
     }
@@ -523,7 +566,7 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
 
     const char *text = drop_wake_prefix(normalized, wake_word);
     if (text != normalized && !*text) return (intent_t){.type = INTENT_REPEAT_WAKE};
-    if (text != normalized) {
+    if (text != normalized && !question) {
         intent_t repeated = repeated_wake_drive(text, wake_word);
         if (repeated.direct || repeated.conflicting) return repeated;
     }
@@ -539,14 +582,9 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
 
     const char *const end_dialog[] = {"不聊了", "先不聊了", "退出对话", "结束对话", NULL};
     if (in(text, end_dialog)) { result.type = INTENT_END_DIALOG; return result; }
-    const char *const stop[] = {"停", "停下", "停住", "快停", "停一停", "等一下", "别走", "先停下", "停下来", "停止", "停止巡游", "停止导航",
-                                "别动", "不要动", "停车", "停下吧", "停一下", "先停一下", "快停下",
-                                "停止探索", "结束探索", "停止自由探索", "别走了", "不要走了", "别再开了", "不要再开了",
-                                "别再走了", "不要再走了", "别再往前走", "不要再往前走", "别再往前走了",
-                                "不要再往前走了", "别再前进了", "不要再前进了", NULL};
-    if (in(text, stop)) { result.type = INTENT_STOP; return result; }
-    const char *const lock[] = {"急停", "紧急停车", "马上急停", "急停急停", "急停，急停", "急停,急停", "急停！急停", "锁定电机", "关闭电机", "关掉电机", "停止电机", "关闭马达", NULL};
-    if (in(text, lock)) { result.type = INTENT_MOTOR_LOCK; return result; }
+    result.type = parking_command(text);
+    if (result.type != INTENT_CHAT) return result;
+    if (motion_question(text, question)) return (intent_t){.conflicting = true};
     const char *const enable[] = {"启动电机", "开启电机", "打开电机", "启用电机", "解锁电机", "打开马达", NULL};
     if (in(text, enable)) { result.type = INTENT_MOTOR_ENABLE; return result; }
     volume_intent(text, &result);
@@ -583,14 +621,8 @@ intent_t intent_from_transcript(const char *transcript, const wake_option_t *wak
         return result;
     }
     intent_t direct = direct_drive(text);
-    if (direct.direct) {
-        if (question && direct.type == INTENT_SUSTAIN_FORWARD) return (intent_t){.conflicting = true};
-        return direct;
-    }
+    if (direct.direct) return direct;
     drive_intent(text, &result);
-    if ((result.type == INTENT_TRAVEL || result.type == INTENT_SUSTAIN_FORWARD) &&
-        (question || strstr(text, "吗")) && !strstr(text, "能不能") && !strstr(text, "可以") &&
-        !strstr(text, "好吗") && !strstr(text, "行吗")) return (intent_t){.conflicting = true};
     if (result.type != INTENT_CHAT || result.feedback) return result;
 
     result.feedback = incomplete_or_negated_drive(text, question, &result.action);
@@ -625,24 +657,23 @@ static bool contains_any(const char *text, const char *const *words)
     return false;
 }
 
-static intent_t intent_after_heard_wake(const char *text)
+// Skip pauses only. Discarding quotation marks here would turn quoted
+// commands into actual moves after a clipped wake word.
+static const char *skip_wake_pause(const char *p)
 {
-    intent_t result = intent_from_transcript(text, NULL);
-    if (result.type != INTENT_CHAT || result.conflicting || result.feedback) return result;
-    // A completed parking command can be followed by unrelated room speech
-    // in the same ASR result. Never apply this shortcut to motion commands.
-    const char *end = strstr(text, "。");
-    const char *ascii_end = strchr(text, '.');
-    if (ascii_end && (!end || ascii_end < end)) end = ascii_end;
-    char first[32];
-    if (end && (size_t)(end - text) < sizeof(first)) {
-        size_t length = (size_t)(end - text);
-        memcpy(first, text, length);
-        first[length] = 0;
-        intent_t stop = intent_from_transcript(first, NULL);
-        if (stop.type == INTENT_STOP) return stop;
+    while (*p) {
+        size_t n = pause_separator(p);
+        if (n) p += n;
+        else if (consume(p, "。") || consume(p, "！")) p += 3;
+        else if (*p == '.' || *p == '!' || isspace((unsigned char)*p)) ++p;
+        else break;
     }
-    return result;
+    return p;
+}
+
+static bool is_parking(intent_t command)
+{
+    return command.type == INTENT_STOP || command.type == INTENT_MOTOR_LOCK;
 }
 
 intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wake_word)
@@ -659,15 +690,12 @@ intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wak
             if (short_name) repeated = short_name;
         }
         bool second_wake = repeated != after_wake;
-        size_t punctuation_bytes;
-        while ((punctuation_bytes = punctuation(repeated)) != 0) repeated += punctuation_bytes;
+        repeated = skip_wake_pause(repeated);
         if (!*repeated) return (intent_t){.type = INTENT_REPEAT_WAKE};
         if (second_wake) {
-            intent_t command = intent_after_heard_wake(repeated);
-            if (command.direct || command.type == INTENT_STOP || command.feedback) return command;
+            intent_t command = intent_from_transcript(repeated, NULL);
+            if (command.direct || is_parking(command) || command.feedback) return command;
         }
-        intent_t stop = intent_after_heard_wake(after_wake);
-        if (stop.type == INTENT_STOP) return stop;
     }
     if (!xiaozhi) return result;
     // WakeNet already confirmed 小智 in the audio. Handle the observed
@@ -679,11 +707,10 @@ intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wak
     for (size_t i = 0; names[i]; ++i) {
         const char *after = match_phrase(transcript, names[i]);
         if (!after) continue;
-        size_t skip;
-        while ((skip = punctuation(after)) != 0) after += skip;
+        after = skip_wake_pause(after);
         if (!*after) return (intent_t){.type = INTENT_REPEAT_WAKE};
-        intent_t command = intent_after_heard_wake(after);
-        if (command.direct || command.type == INTENT_STOP || command.feedback) return command;
+        intent_t command = intent_from_transcript(after, NULL);
+        if (command.direct || is_parking(command) || command.feedback) return command;
     }
     // A trailing wake or stop syllable can survive in the ASR text. Accept
     // only a complete stop command after that fragment.
@@ -693,10 +720,8 @@ intent_t intent_from_heard_wake(const char *transcript, const wake_option_t *wak
         if (tail && punctuation(tail)) clipped_stop = tail;
     }
     if (clipped_stop) {
-        size_t skip;
-        while ((skip = punctuation(clipped_stop)) != 0) clipped_stop += skip;
-        intent_t command = intent_from_transcript(clipped_stop, NULL);
-        if (command.type == INTENT_STOP) return command;
+        intent_t command = intent_from_transcript(skip_wake_pause(clipped_stop), NULL);
+        if (is_parking(command)) return command;
     }
     return result;
 }
@@ -750,7 +775,8 @@ bool intent_model_candidate(const char *transcript, intent_t parsed)
 {
     if (!transcript || !*transcript || parsed.conflicting || parsed.feedback ||
         (strstr(transcript, "左") && strstr(transcript, "右")) ||
-        definitely_not_action(transcript) || negates_action(transcript)) return false;
+        definitely_not_action(transcript) || negates_action(transcript) ||
+        motion_question(transcript, strchr(transcript, '?') || strstr(transcript, "？"))) return false;
     // A character moving in a story is not a command to the chassis.
     if (parsed.type == INTENT_CHAT && (intent_story_topic(transcript) || intent_story_followup(transcript))) return false;
     // Free conversation can start streaming immediately. Only pay for a

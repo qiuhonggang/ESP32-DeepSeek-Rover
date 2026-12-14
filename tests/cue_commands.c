@@ -6,23 +6,44 @@
 #include <stdio.h>
 #include <string.h>
 
-typedef struct { uint32_t id; int64_t captured_at; voice_command_t command; } utterance_t;
+typedef struct {
+    uint32_t id;
+    int64_t captured_at;
+    voice_command_t command;
+    bool wake_detected, stop_only, followup, acoustic_forward;
+} utterance_t;
 robot_config_t robot_config = {.cell_cm = 25, .step_ms = 500, .stop_cm = 10};
 static motion_status_t chassis = {.armed = true, .sonar = SONAR_OPEN};
 static atomic_int voice_pace = PACE_NORMAL;
 static bool saved = true, ended, mock_started = true;
 static int volume = 28, reports;
 static cue_t spoken;
+static uint32_t live_turn = 9;
+static atomic_uint playback_done;
+static action_t issued;
+static bool continuous;
+static bool drive(action_t action, bool sustained)
+{
+    issued = action;
+    continuous = sustained;
+    return mock_started;
+}
 #define ESP_LOGI(...) ((void)0)
 #define vTaskDelay(...) assert(false)
-#define snapshot_hardware() ((void)0)
+typedef int hardware_context_t;
+static hardware_context_t snapshot_hardware(void) { return 0; }
+#define audio_selected_wake() wake_options
+#define audio_rewake_for_turn(id) true
+#define audio_offer_followup(id) ((void)0)
+#define close_api_connection() ((void)0)
+#define chat(...) false
 #define report_intent(intent, local) ((void)(local))
 #define status(phase, code, text, answer) do { (void)(phase); (void)(text); (void)(answer); } while (0)
 #define current(turn) audio_turn_is_current(turn)
 #define nav_prepare_voice_motion(turn, keep) ((void)(turn), (void)(keep), false)
-#define nav_voice_drive(...) (mock_started ? 1u : 0u)
-#define nav_forward_for_turn(...) mock_started
-#define nav_travel_for_turn(...) mock_started
+#define nav_voice_drive(action, ...) drive(action, false)
+#define nav_forward_for_turn(...) drive(FORWARD, true)
+#define nav_travel_for_turn(action, ...) drive(action, true)
 #define nav_roam_for_turn(speed, turn) ((void)(speed), mock_started)
 #define nav_explore_for_turn(...) mock_started
 #define nav_go_name_for_turn(...) mock_started
@@ -32,11 +53,12 @@ static cue_t spoken;
 static int64_t esp_timer_get_time(void) { return 1000000; }
 int audio_volume(void) { return volume; }
 motion_status_t motion_status(void) { return chassis; }
-bool audio_turn_is_current(uint32_t id) { return id == 9; }
-void audio_end_dialog(uint32_t id) { assert(id == 9); ended = true; }
+bool audio_turn_is_current(uint32_t id) { return id == live_turn; }
+void audio_end_dialog(uint32_t id) { assert(id == live_turn); ended = true; }
 static void control_stop(motion_source_t src, bool lock)
 {
     assert(src == SRC_VOICE);
+    chassis.moving = false;
     if (lock) chassis.armed = false;
 }
 bool network_change_volume(int amount, bool relative, int *applied)
@@ -48,12 +70,73 @@ bool network_change_volume(int amount, bool relative, int *applied)
 }
 bool audio_reply(uint32_t turn, cue_t cue)
 {
-    assert(turn == 9);
+    assert(turn == live_turn);
     ++reports;
     spoken = cue;
     return cue != CUE_NONE;
 }
 #include "cue_commands.inc"
+
+enum capture { WAKE, FOLLOWUP, STOP_ONLY };
+static void transcript(const char *text, enum capture mode)
+{
+    uint32_t id = ++live_turn;
+    utterance_t capture = {.id = id, .captured_at = esp_timer_get_time(), .wake_detected = mode == WAKE,
+        .followup = mode == FOLLOWUP, .stop_only = mode == STOP_ONLY};
+    utterance_t *job = &capture;
+    char action[32] = {0}, pace[8] = {0};
+    issued = STOP;
+    continuous = ended = false;
+    spoken = CUE_NONE;
+#include "cue_transcript.inc"
+    (void)hardware;
+}
+
+static void check_transcripts(void)
+{
+    mock_started = true;
+    chassis = (motion_status_t){.armed = true, .sonar = SONAR_OPEN};
+    transcript("朝我转", WAKE);
+    assert(spoken == CUE_TURN && issued == STOP);
+    atomic_store(&playback_done, live_turn);
+    transcript("右边呀！", FOLLOWUP);
+    assert(issued == RIGHT && !continuous);
+    transcript("你过来", WAKE);
+    assert(spoken == CUE_DIRECTION && issued == STOP);
+    atomic_store(&playback_done, live_turn);
+    transcript("左边，", FOLLOWUP);
+    assert(issued == LEFT && continuous);
+    transcript("左边", FOLLOWUP);
+    assert(issued == STOP); // Consumed once.
+    transcript("朝我转", WAKE);
+    transcript("右边", FOLLOWUP);
+    assert(issued == STOP); // Interrupted before playback completed.
+    transcript("过来", WAKE);
+    atomic_store(&playback_done, live_turn);
+    ++live_turn; // An intervening locally handled command.
+    transcript("左边", FOLLOWUP);
+    assert(issued == STOP);
+
+    const char *const questions[] = {"前进吗？", "后退吗？", "倒车吗？", "左转吗？", "右转吗？", "往前走吗？", NULL};
+    for (int i = 0; questions[i]; ++i) {
+        transcript(questions[i], WAKE);
+        assert(issued == STOP && spoken == CUE_NONE);
+    }
+    const char *const stops[] = {"快停下来", "停停停", "停车，停车", "停一下吧", "别走啦", "停车。等我一下。", NULL};
+    for (int i = 0; stops[i]; ++i) {
+        chassis.moving = true;
+        transcript(stops[i], STOP_ONLY);
+        assert(ended && !chassis.moving && chassis.armed && spoken == CUE_NONE);
+    }
+    chassis.moving = true;
+    transcript("不要停车", STOP_ONLY);
+    assert(ended && chassis.moving);
+    transcript("左转", STOP_ONLY);
+    assert(ended && chassis.moving && issued == STOP);
+    transcript("急停。等我一下。", STOP_ONLY);
+    assert(ended && !chassis.moving && !chassis.armed && spoken == CUE_LOCK);
+    puts("PASS transcript dispatch, turn versus travel, interrupted prompts, questions and stop-only capture");
+}
 
 int main(void)
 {
@@ -106,4 +189,5 @@ int main(void)
     handle_volume_command(&job);
     assert(count == reports && volume == 35);
     puts("PASS offline volume, muted and failed changes, persistence, stale turns, silent moves and lock");
+    check_transcripts();
 }

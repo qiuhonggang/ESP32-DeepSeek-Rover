@@ -103,13 +103,18 @@ def check_commands(directory):
     sections = [('static cue_t motion_feedback_cue(', 'static const char *intent_name('),
                 ('static int voice_pwm(', 'static void finish_dialog('),
                 ('static bool local_motion(', 'void cloud_local_voice_command('),
+                ('static void finish_motion(', 'static bool firmware_intent('),
                 ('static void handle_volume_command(', 'static void handle(')]
     (directory / 'cue_commands.inc').write_text('\n'.join(
         cloud[cloud.index(start):cloud.index(end, cloud.index(start))] for start, end in sections))
+    # Enter handle() with an ASR transcript, stopping at the streaming chat boundary.
+    dispatch = cloud.index('    static uint32_t clarify_turn;', cloud.index('static void handle('))
+    (directory / 'cue_transcript.inc').write_text(cloud[dispatch:cloud.index('    if (stream_chat(', dispatch)])
     (directory / 'model_path.h').write_text('typedef struct models srmodel_list_t;\n')
     binary = directory / 'cue_commands'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(directory),
+    subprocess.run(['cc', '-std=c11', '-D_POSIX_C_SOURCE=200809L', '-Wall', '-Wextra', '-Werror', '-I', str(directory),
                     '-I', str(ROOT / 'main'), str(ROOT / 'tests/cue_commands.c'),
+                    str(ROOT / 'main/intent.c'), str(ROOT / 'main/wake_words.c'),
                     '-o', str(binary)], check=True)
     subprocess.run([binary], check=True)
 
