@@ -20,6 +20,16 @@ declarations = """
 #include <string.h>
 #include "dialog_window.h"
 #include "playback_buffer.h"
+#include "cues.h"
+#define EXPLICIT_WAKE_WAIT_MS 6000
+robot_config_t robot_config;
+static const uint8_t take[1500] = {0, 1};
+static const struct { const uint8_t *start, *end; } clips[CUE_COUNT] = {
+    [CUE_VOLUME] = {take, take + sizeof(take)},
+    [CUE_ARRIVED] = {take, take + sizeof(take)},
+};
+static uint32_t done;
+static int volume = 28;
 #define taskENTER_CRITICAL(lock) ((void)0)
 #define taskEXIT_CRITICAL(lock) ((void)0)
 #define TEST_TONE_ID UINT32_MAX
@@ -60,16 +70,16 @@ static int gpio_set_level(int pin, int level) {
     return ESP_OK;
 }
 static bool speaker_dma_drained(unsigned a, unsigned b, unsigned n) {return a-b >= n;}
-static void open_dialog_window(int64_t at, int delay, bool wake) {(void)at; (void)delay; (void)wake;}
 static bool send_event(uplink_type_t type, unsigned id) {
     if (type == UP_PLAY_ABORT) play_aborted = id;
+    else if (type == UP_PLAY_DONE) done = id;
     else {
         assert(type == UP_ABORT);
         aborted = id;
     }
     return true;
 }
-int audio_volume(void) {return 28;}
+int audio_volume(void) {return volume;}
 void audio_cancel_turn(uint32_t id) {cancelled = id;}
 """
 
@@ -184,7 +194,22 @@ int main(void) {
     assert(fill_output(now).pcm);
     assert(PLAY_DRAIN_US > PLAY_CAPACITY * 1000LL * 1000 / SAMPLE_RATE);
     puts("PASS short reply held until validated, retry discards partial and long reply starts at limit");
+    reset(CLOUD_HOLD_SAMPLES);
+    push(STREAM_PLAY_START_SAMPLES);
+    audio_release_short_hold(turn_id + 1);
+    assert(!fill_output(now).pcm);
+    audio_release_short_hold(turn_id);
+    assert(fill_output(now).pcm);
+    reset(CLOUD_HOLD_SAMPLES);
+    push(SAMPLE_RATE * 3);
+    audio_release_short_hold(turn_id);
+    assert(!audio_play_room(turn_id) && !audio_play_room(turn_id + 1));
+    int16_t extra = 1;
+    assert(!audio_push_play(turn_id, &extra, sizeof(extra)));
+    assert(fill_output(now).pcm);
+    puts("PASS growing answer switches to streaming without discarding or overrunning queued PCM");
     reset(STREAM_PLAY_START_SAMPLES);
+    assert(audio_play_room(turn_id) == 2 * SAMPLE_RATE && !audio_play_room(turn_id + 1));
     clear_play(PLAYBACK_I2S_ERROR);
     assert(!audio_prepare_playback_retry(turn_id) && !play.active);
 
@@ -222,6 +247,41 @@ int main(void) {
     assert(!play.active && !turn_id && interrupted_id == 10 && telemetry.playback_result == PLAYBACK_NETWORK_LOST);
     telemetry.playback_result = PLAYBACK_COMPLETE;
     assert(audio_begin_debug_turn() && telemetry.playback_result == PLAYBACK_NONE);
+    dialog_active = true;
+    assert(!audio_reply(turn_id+1, CUE_VOLUME) && !play.active);
+    volume = 0;
+    assert(!audio_reply(turn_id, CUE_VOLUME) && !play.active && dialog_window.expires_us > now);
+    volume = 28;
+    assert(audio_reply(turn_id, CUE_VOLUME) && !dialog_window.expires_us);
+    assert(play.clip == take && !play.buffering && !play.isolated && play.ended);
+    assert(!audio_reply(turn_id, CUE_VOLUME));
+    speaker_block_t cue = fill_output(now);
+    assert(cue.pcm && cue.first_turn == turn_id && play.length == 238);
+    output_result(cue, true, true);
+    now += 32000;
+    cue = fill_output(now);
+    assert(cue.pcm && !cue.first_turn && !play.length);
+    output_result(cue, true, true);
+    assert(!fill_output(now).pcm && !dialog_window.expires_us && play.active);
+    play.submitted_eof -= tx_dma_depth;
+    assert(!fill_output(now).pcm && !play.active && done == turn_id);
+    assert(dialog_window.opens_us == now + ECHO_TAIL_US);
+    assert(dialog_window.expires_us == dialog_window.opens_us + 20000000 && !response_pending);
+    assert(!telemetry.playback_underruns);
+    dialog_window.voice.voiced_ms = 32;
+    audio_navigation_result(turn_id, CUE_ARRIVED);
+    assert(!play.active);
+    dialog_window.voice.voiced_ms = 0;
+    now = dialog_window.expires_us + 1;
+    audio_navigation_result(turn_id, CUE_ARRIVED);
+    assert(play.active && !dialog_active && !response_pending);
+    clear_play(PLAYBACK_MANUAL);
+    dialog_active = true;
+    robot_config.wake_mode = VOICE_WAKE_EVERY_TURN;
+    assert(audio_reply(turn_id, CUE_VOLUME));
+    output_result(fill_output(now), false, false);
+    assert(!play.active && !response_pending && !dialog_window.expires_us);
+    puts("PASS instant flash cue, no underrun, mute, DMA drain, follow-up, late arrival and TX fault");
     puts("PASS Wi-Fi loss preserves completed and local audio, manual stop and partial stream cancellation still work");
     puts("PASS fast/slow network startup, short tails, burst rejection, cloud/local refill and RX/TX fault isolation");
 }
@@ -230,7 +290,10 @@ play_struct = audio[audio.index("static struct {\n    const uint8_t *clip;"):aud
 block_struct = re.search(r"typedef struct \{\n    uint32_t generation, first_turn;.*?speaker_block_t;", audio, re.S)[0]
 source = declarations + play_struct + "\n" + block_struct + "\n"
 source += "\n".join(function(name) for name in ("release_amplifier", "clear_play", "interrupt_audio", "next_turn_locked", "audio_begin_debug_turn", "audio_prepare_playback_retry",
-                                                 "begin_play", "audio_begin_cloud_play", "audio_begin_local_play", "push_play", "audio_push_play",
+                                                 "open_dialog_window", "audio_offer_followup", "start_cue_locked", "reply_locked",
+                                                 "audio_reply", "audio_navigation_result",
+                                                 "begin_play", "audio_begin_cloud_play", "audio_release_short_hold", "audio_begin_local_play",
+                                                 "play_room_locked", "audio_play_room", "push_play", "audio_push_play",
                                                  "audio_push_local_play", "audio_end_play",
                                                  "fill_output", "capture_io_fault", "output_result")) + checks
 with tempfile.TemporaryDirectory(prefix="rover-playback-") as tmp:

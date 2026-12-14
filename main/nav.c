@@ -1,4 +1,5 @@
 #include "nav.h"
+#include "cues.h"
 #include "rover_control.h"
 #include <stdio.h>
 #include <stdatomic.h>
@@ -50,6 +51,7 @@ static struct {
     nav_phase_t phase;
     action_t issued;
     uint32_t ticket, measure_seq;
+    uint32_t voice_turn, short_ticket;
     int travel_speed;
     int roam_turns, roam_fresh_samples;
     int roam_reverse_ms, roam_reverse_stalls, roam_reverse_cm;
@@ -99,6 +101,20 @@ static void finish_mapped_motion(motion_status_t chassis)
     }
 }
 
+// Only terminal outcomes of a spoken request get a voice. Planner steps,
+// temporary detours, handovers and explicit stops stay quiet.
+static cue_t navigation_cue(const char *message)
+{
+    if (!strcmp(message, "arrived")) return CUE_ARRIVED;
+    if (!strcmp(message, "exploration_done")) return CUE_EXPLORED;
+    if (!strcmp(message, "no_route")) return CUE_NO_ROUTE;
+    if (!strcmp(message, "travel_obstacle") || !strcmp(message, "turn_blocked")) return CUE_BLOCKED;
+    if (!strcmp(message, "travel_sensor_fault") || !strcmp(message, "sonar_stale") ||
+        !strcmp(message, "sonar_fault") || !strcmp(message, "motion_timeout")) return CUE_FAULT;
+    if (!strcmp(message, "travel_refused") || !strcmp(message, "scan_inconclusive")) return CUE_WAIT;
+    return CUE_NONE;
+}
+
 static void end(const char *message, bool disarm)
 {
     bool unmapped = unmapped_motion();
@@ -111,6 +127,11 @@ static void end(const char *message, bool disarm)
     nav.phase = DECIDE;
     nav.message = message;
     motion_stop(disarm);
+    if (nav.voice_turn) {
+        cue_t cue = navigation_cue(message);
+        if (cue) audio_navigation_result(nav.voice_turn, cue);
+    }
+    nav.voice_turn = nav.short_ticket = 0;
 }
 
 static bool writable_name(const char *name)
@@ -165,6 +186,8 @@ static bool begin(nav_mode_t mode, cell_pos_t goal, uint32_t turn)
         chassis.result == MOTION_RUNNING || chassis.moving) return false;
     if (mode == NAV_GOAL && grid_get(&saved_map.grid, goal) != CELL_FREE) return false;
     nav.mode = mode;
+    nav.voice_turn = turn;
+    nav.short_ticket = 0;
     nav.goal = goal;
     nav.target = nav.pos;
     nav.phase = DECIDE;
@@ -202,6 +225,7 @@ bool nav_travel_for_turn(action_t side, int speed, uint32_t turn)
         ticket = motion_submit(side, robot_config.nav_speed, ms, SRC_VOICE, -1);
         if (ticket) {
             nav.mode = NAV_FORWARD;
+            nav.short_ticket = 0;
             nav.issued = side;
             nav.phase = ORIENT;
             nav.travel_speed = speed;
@@ -212,6 +236,7 @@ bool nav_travel_for_turn(action_t side, int speed, uint32_t turn)
             atomic_store(&continuous_active, true);
         }
     }
+    if (ticket) nav.voice_turn = turn;
     control_unlock();
     return ticket != 0;
 }
@@ -230,6 +255,7 @@ bool nav_forward_for_turn(int speed, uint32_t turn)
         ticket = motion_submit(FORWARD, speed, 0, SRC_CONTINUOUS, -1);
         if (ticket) {
             nav.mode = NAV_FORWARD;
+            nav.short_ticket = 0;
             nav.issued = FORWARD;
             nav.phase = DECIDE;
             nav.ticket = ticket;
@@ -238,6 +264,7 @@ bool nav_forward_for_turn(int speed, uint32_t turn)
             atomic_store(&continuous_active, true);
         }
     }
+    if (ticket) nav.voice_turn = turn;
     control_unlock();
     return ticket != 0;
 }
@@ -250,6 +277,8 @@ static bool roam_locked(int speed, uint32_t turn)
                     !chassis.braking && chassis.result != MOTION_RUNNING;
     if (accepted) {
         nav.mode = NAV_ROAM;
+        nav.voice_turn = turn;
+        nav.short_ticket = 0;
         nav.ticket = 0;
         nav.travel_speed = speed;
         nav.roam_turns = 0;
@@ -363,17 +392,18 @@ bool nav_continuous_active(void)
 
 bool nav_roam_active_locked(void) { return nav.mode == NAV_ROAM; }
 
-static bool stop_continuous(bool keep_forward)
+// Switch only after the new intent is known. A previous short action or
+// planned route can still be in progress when the follow-up is decoded.
+bool nav_prepare_voice_motion(uint32_t turn, bool keep_forward)
 {
     control_lock();
-    bool stopped = nav_continuous_active() && (!keep_forward || nav.mode != NAV_FORWARD);
-    if (stopped) end("travel_cancelled", false);
+    bool stopped = control_motion_available_locked() && audio_turn_is_current(turn) &&
+        (!keep_forward || nav.mode != NAV_FORWARD) &&
+        (!nav_idle_locked() || motion_status().result == MOTION_RUNNING);
+    if (stopped) nav_stop_locked(false);
     control_unlock();
     return stopped;
 }
-
-bool nav_stop_continuous(void) { return stop_continuous(false); }
-bool nav_stop_other_continuous(void) { return stop_continuous(true); }
 
 static uint32_t manual_locked(action_t action, int speed, int ms, motion_source_t source, int wheel, uint32_t turn)
 {
@@ -381,6 +411,8 @@ static uint32_t manual_locked(action_t action, int speed, int ms, motion_source_
     if (control_motion_available_locked() && nav_idle_locked() && (!turn || audio_turn_is_current(turn))) {
         ticket = motion_submit(action, speed, ms, source, wheel);
         if (ticket) {
+            nav.voice_turn = turn;
+            nav.short_ticket = turn ? ticket : 0;
             nav.pose = false;
             nav.message = "origin_required";
         }
@@ -1032,8 +1064,19 @@ static void roam_tick(int64_t now, motion_status_t chassis)
 
 static void planner_tick(int64_t now)
 {
-    if (nav.mode == NAV_IDLE) return;
+    if (nav.mode == NAV_IDLE && !nav.short_ticket) return;
     motion_status_t chassis = motion_status();
+    if (nav.mode == NAV_IDLE) {
+        if (chassis.ticket == nav.short_ticket) {
+            if (chassis.result == MOTION_RUNNING) return;
+            if (chassis.result == MOTION_ABORTED) {
+                cue_t cue = chassis.output_fault ? CUE_FAULT : navigation_cue(travel_abort_reason(chassis.stop_reason));
+                if (cue) audio_navigation_result(nav.voice_turn, cue);
+            }
+        }
+        nav.voice_turn = nav.short_ticket = 0;
+        return;
+    }
     if (nav.mode == NAV_FORWARD) {
         continuous_tick(now, chassis);
         return;

@@ -26,11 +26,11 @@ static struct {
     int16_t wake[2048];
 } buffers, *audio_buffers = &buffers;
 static int wake_used, wake_model = 1, wake_frame = 512;
-static const int16_t wake_silence[MAX_FRAME];
-static unsigned wake_calls;
+static unsigned wake_calls, gain_calls;
 void pcm_raise_wake(int16_t *pcm, size_t n, int floor)
 {
     assert(pcm == buffers.wake && n == (size_t)wake_frame && floor == 128);
+    ++gain_calls;
 }
 static int detect(int model, int16_t *pcm)
 {
@@ -47,9 +47,11 @@ int main(void)
     assert(keyword_detected(source, 128));
     for (int i = 0; i < 150; ++i) assert(!keyword_detected(NULL, 128));
     assert(wake_calls == 1 + (SAMPLE_RATE * 3 / 2 + frame - 1) / frame);
+    assert(gain_calls <= 2);
     assert(keyword_detected(source, 128));
     assert(!keyword_detected(NULL, 128));
     assert(wake_calls == 3 + (SAMPLE_RATE * 3 / 2 + frame - 1) / frame);
+    assert(gain_calls <= 4);
     puts("PASS WakeNet flushes stale speech, stops silent inference and resumes on the first live frame");
     for (unsigned step = 16; step <= 32; step *= 2) {
         dialog_voice_t candidate = {0};
@@ -87,4 +89,33 @@ with tempfile.TemporaryDirectory(prefix="rover-mic-") as work:
     subprocess.run([*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
                     *shlex.split(os.getenv("CFLAGS", "")), "-I", str(root / "main"),
                     "-x", "c", "-", "-o", str(program)], input=source, text=True, check=True)
+    subprocess.run([program], check=True)
+
+    # Run the actual capture loop. Only time, the devices, models and
+    # consumers are simulated, so ordering between probes and turns is tested.
+    work = Path(work)
+    (work / "model_path.h").write_text("typedef struct models srmodel_list_t;\n")
+    def section(first, following):
+        start = audio.index(first)
+        return audio[start:audio.index(following, start)]
+
+    (work / "turn_data.inc").write_text(
+        section("#define PREROLL ", "const wake_option_t *audio_selected_wake(")
+        + section("typedef enum { LISTEN_NONE", "static bool initialized;")
+        + section("static uint32_t turn_id;", "static int16_t *play_pcm;")
+        + section("static unsigned preroll_capacity;", "static speaker_output_t speaker_output;"))
+    commands = (root / "main/voice_commands.c").read_text()
+    (work / "turn_loop.inc").write_text(
+        section("static void clear_play(", "static void interrupt_audio(")
+        + section("static uint32_t next_turn_locked(", "uint32_t audio_begin_debug_turn(")
+        + section("void audio_cancel_turn(", "void audio_recover_playback(")
+        + section("static bool send_event(uplink_type_t type, uint32_t id)\n{", "// Called only by the TX ISR")
+        + section("static int16_t mic_sample(", "static bool signal_is_speech(")
+        + section("static voice_command_t current_voice_command(", "static void setup_wake(")
+        + section("static speech_focus_t focus_from_wake(", "static void restore_speaker_tail(")
+        + commands[commands.index("bool voice_commands_local("):]
+        + section("static void audio_task(", "void audio_prepare_pins("))
+    subprocess.run([*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    *shlex.split(os.getenv("CFLAGS", "")), "-I", str(root / "main"), "-I", work,
+                    root / "tests/voice_turns.c", root / "main/acoustics.c", "-lm", "-o", program], check=True)
     subprocess.run([program], check=True)

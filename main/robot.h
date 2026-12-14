@@ -151,6 +151,8 @@ void audio_set_volume(int volume);
 int audio_volume(void);
 bool audio_begin_play(uint32_t id, bool isolated);
 bool audio_begin_cloud_play(uint32_t id, bool websocket, bool brief);
+void audio_release_short_hold(uint32_t id);
+size_t audio_play_room(uint32_t id);
 bool audio_begin_local_play(uint32_t id, const atomic_bool *cancelled);
 bool audio_push_play(uint32_t id, const void *data, size_t size);
 bool audio_push_local_play(uint32_t id, const void *data, size_t size, const atomic_bool *cancelled);

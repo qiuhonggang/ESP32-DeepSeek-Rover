@@ -5,8 +5,7 @@
 
 void nav_start(void);
 bool nav_continuous_active(void);
-bool nav_stop_continuous(void);
-bool nav_stop_other_continuous(void);
+bool nav_prepare_voice_motion(uint32_t turn, bool keep_forward);
 bool nav_set_origin(bool clear, heading_t heading);
 bool nav_explore(void);
 bool nav_explore_for_turn(uint32_t turn);

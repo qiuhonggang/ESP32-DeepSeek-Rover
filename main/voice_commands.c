@@ -360,7 +360,7 @@ uint32_t voice_commands_overruns(void)
 bool voice_commands_local(voice_match_t match, int body_ms, bool online)
 {
     voice_command_t cmd = match.command;
-    if (cmd == VOICE_CMD_STOP || cmd == VOICE_CMD_EMERGENCY) return true;
+    if (voice_command_stops(cmd)) return true;
     if (cmd == VOICE_CMD_NONE || cmd == VOICE_CMD_NON_MOTION) return false;
     if (cmd >= VOICE_CMD_FORWARD && cmd <= VOICE_CMD_RIGHT) {
         return dialog_local_move(match.score, body_ms, match.syllables, match.voiced_after_match_ms,

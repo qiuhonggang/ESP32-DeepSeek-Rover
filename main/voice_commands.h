@@ -21,6 +21,11 @@ typedef enum {
     VOICE_CMD_MAX_VOLUME,
 } voice_command_t;
 
+static inline bool voice_command_stops(voice_command_t command)
+{
+    return command == VOICE_CMD_STOP || command == VOICE_CMD_EMERGENCY;
+}
+
 typedef struct {
     voice_command_t command, graph_command;
     action_t refused_action;

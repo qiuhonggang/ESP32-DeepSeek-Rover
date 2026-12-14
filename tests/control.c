@@ -1,4 +1,5 @@
 #include "nav.h"
+#include "cues.h"
 #include "gamepad_input.h"
 #include "rover_control.h"
 #include "control_sdk.h"
@@ -124,6 +125,14 @@ bool network_wifi_up(void) { return wifi; }
 bool network_config_trusted(void) { return trusted_config; }
 bool network_ready(void) { return wifi && !control_restarting(); }
 bool audio_local_commands_ready(void) { return local_commands; }
+static cue_t spoken_result;
+static int spoken_count;
+void audio_navigation_result(uint32_t turn, cue_t cue)
+{
+    assert(turn == 42 && cue != CUE_NONE);
+    spoken_result = cue;
+    ++spoken_count;
+}
 bool audio_turn_is_current(uint32_t turn) { return turn == 42; }
 void audio_interrupt(void) { assert(mutexes[0]); ++interruptions; }
 void audio_network_lost(void) { assert(mutexes[0]); ++network_interruptions; }
@@ -243,6 +252,7 @@ static void directed_travel(void)
     assert(!nav_travel_for_turn(BACK, 130, 42));
     for (int i = 0; i < 5; ++i) {
         action_t side = i % 2 ? RIGHT : LEFT;
+        spoken_count = 0;
         sonar_step(SONAR_OPEN, -1, 0);
         assert(nav_travel_for_turn(side, 130, 42));
         assert(chassis.moving && chassis.last_action == side);
@@ -276,6 +286,8 @@ static void directed_travel(void)
         }
         sonar_step(SONAR_OPEN, -1, 0);
         assert(!chassis.moving && !nav_continuous_active());
+        assert(spoken_count == (i < 3 ? 1 : 0));
+        if (i < 3) assert(spoken_result == (i == 2 ? CUE_FAULT : CUE_BLOCKED));
     }
     puts("PASS calibrated travel, fresh sonar, 20 s uninterrupted, obstacle, fault and cancellation");
 }
@@ -355,6 +367,7 @@ static void web_and_navigation(void)
     assert(control_web_start(FORWARD, 255, 103, current, now / 1000));
     expect_navigation("remote", "web");
     control_voice_capture();
+    assert(!nav_prepare_voice_motion(42, false));
     assert(chassis.moving);
     assert(!nav_set_origin(false, NORTH) && !nav_roam_for_turn(100, 0));
     assert(!nav_manual(FORWARD, 100, 200, SRC_WEB, -1));
@@ -435,6 +448,7 @@ static void wifi_loss(void)
     assert(ticket);
     expect_navigation("remote", "gamepad");
     control_voice_capture();
+    assert(!nav_prepare_voice_motion(42, false));
     assert(chassis.moving);
     int current = epoch();
     wifi = false;
@@ -483,7 +497,7 @@ static void sustained_and_scans(void)
     now += 1500000;
     planner_step();
     control_voice_capture();
-    assert(!nav_stop_other_continuous());
+    assert(!nav_prepare_voice_motion(42, true));
     assert(nav_forward_for_turn(130, 42) && chassis.ticket == ticket && chassis.moving);
     chassis.sonar = SONAR_STALE;
     planner_step();
@@ -989,6 +1003,7 @@ static void sim_room_tick(sim_room_t *room)
 
 static void voice_drive_room(void)
 {
+    spoken_count = 0;
     robot_config_t saved = robot_config;
     robot_config.speed = MOTOR_MAX_PWM;
     robot_config.nav_speed = 103;
@@ -1030,8 +1045,21 @@ static void voice_drive_room(void)
     robot_config.speed = 100;
     assert(nav_voice_drive(FORWARD, VOICE_NORMAL_PWM, VOICE_MOVE_AUTO, 42));
     assert(chassis.pwm == 100 && chassis.duration_ms == 3 * robot_config.step_ms);
+    assert(!nav_prepare_voice_motion(41, false) && chassis.moving);
+    assert(nav_prepare_voice_motion(42, false) && !chassis.moving);
+    assert(nav_voice_drive(LEFT, VOICE_NORMAL_PWM, VOICE_MOVE_AUTO, 42));
+    assert(chassis.last_action == LEFT && chassis.moving);
     control_stop(SRC_VOICE, false);
     assert(chassis.result == MOTION_ABORTED && !chassis.moving);
+    assert(!spoken_count);
+    assert(nav_voice_drive(FORWARD, VOICE_NORMAL_PWM, VOICE_MOVE_AUTO, 42));
+    chassis.result = MOTION_ABORTED;
+    chassis.stop_reason = "obstacle";
+    chassis.moving = false;
+    planner_step();
+    planner_step();
+    assert(spoken_count == 1 && spoken_result == CUE_BLOCKED);
+    puts("PASS ordinary movements and explicit stops stay silent, obstacle interrupts speak once");
     robot_config = saved;
     puts("PASS voice drive: 75/42/12 cm by clearance, 15/25 cm back, 90 degree turns, nudges");
 }

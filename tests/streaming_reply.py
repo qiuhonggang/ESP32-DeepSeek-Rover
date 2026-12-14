@@ -17,7 +17,7 @@ limits = "\n".join(line for line in cloud.splitlines() if line.startswith((
 posts = cloud[cloud.index("static bool write_parts("):cloud.index("static cJSON *read_json(")]
 reason = cloud[cloud.index("static const char *flash_finish_failure("):cloud.index("static bool chat(")]
 http_tts = cloud[cloud.index("static bool begin_tts_retry("):cloud.index("static local_tts_t *begin_local_tts(")]
-body = cloud[cloud.index("static bool flush_stream_text("):cloud.index("static const char *motion_feedback_reply(")]
+body = cloud[cloud.index("static bool flush_stream_text("):cloud.index("static cue_t motion_feedback_cue(")]
 source = r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -217,8 +217,15 @@ static bool tts_stream_send(tts_stream_t *stream, const char *text)
     }
     return true;
 }
-static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started, size_t *consumed, pcm_resampler_t *resampler)
+static unsigned releases;
+static void audio_release_short_hold(uint32_t id)
 {
+    assert(id == 1 && scenario == STORY && rendered && read_count == 3 && !releases);
+    ++releases;
+}
+static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, size_t text_bytes, bool *started, size_t *consumed, pcm_resampler_t *resampler)
+{
+    assert(text_bytes >= strlen(submitted));
     (void)id; (void)resampler;
     if (submitted[0] && scenario != WS_FAIL_BEFORE_AUDIO) {
         rendered = *started = true;
@@ -273,6 +280,7 @@ static void reset(enum scenario test)
     connects = url_changes = 0;
     stale = lose_headers = http_reused = asr_reused = false;
     first_submit = 0;
+    releases = 0;
     scenario = test;
     rendered = cancelled = false;
     simulated_us = fallbacks = read_count = audio_end = http_requests = recovered = 0;
@@ -294,6 +302,7 @@ int main(void)
     char reply[sizeof(submitted)];
     reset(STORY);
     assert(stream_chat("讲个故事", 1, true, NULL, reply, sizeof(reply)));
+    assert(releases == 1);
     assert(strlen(reply) > 600 && !strcmp(reply, submitted) && strstr(reply, "终于到家了。"));
     assert(first_submit == 1 && read_count == 21 && !api_connection && audio_end && !recovered);
     reset(USAGE_TAIL);

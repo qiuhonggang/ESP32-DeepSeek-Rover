@@ -101,15 +101,19 @@ size_t pcm_resample_24_to_16(pcm_resampler_t *state, const uint8_t *in, size_t b
     size_t needed = available_count(state->input_samples + input_samples) - available_count(state->input_samples);
     if (capacity < needed) return 0;
     size_t written = 0;
-    for (size_t i = 0; i < bytes; ++i) {
-        if (!state->has_partial) {
-            state->partial = in[i];
-            state->has_partial = 1;
-            continue;
-        }
-        int16_t sample = (int16_t)((uint16_t)state->partial | ((uint16_t)in[i] << 8));
+    size_t i = 0;
+    if (state->has_partial && bytes) {
+        int16_t sample = (int16_t)(state->partial | ((uint16_t)in[i++] << 8));
         state->has_partial = 0;
         written += resampler_push(state, sample, out + written);
+    }
+    for (; i + 1 < bytes; i += 2) {
+        int16_t sample = (int16_t)(in[i] | ((uint16_t)in[i + 1] << 8));
+        written += resampler_push(state, sample, out + written);
+    }
+    if (i < bytes) {
+        state->partial = in[i];
+        state->has_partial = 1;
     }
     return written;
 }

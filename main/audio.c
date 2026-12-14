@@ -2,6 +2,7 @@
 #include "crash_trace.h"
 #include "barge_in.h"
 #include "cloud.h"
+#include "cues.h"
 #include "dialog_window.h"
 #include "nav.h"
 #include "rover_control.h"
@@ -56,7 +57,6 @@ static vad_handle_t vad;
 static const esp_wn_iface_t *wake;
 static model_iface_data_t *wake_model;
 static int wake_frame, wake_used;
-static const int16_t wake_silence[MAX_FRAME];
 typedef enum { LISTEN_NONE, LISTEN_CONVERSATION, LISTEN_ASR_ONLY } listen_mode_t;
 static listen_mode_t force_listen;
 static uint32_t interrupted_id;
@@ -351,6 +351,15 @@ bool audio_begin_cloud_play(uint32_t id, bool websocket, bool brief)
     return begin_play(id, false, brief ? CLOUD_HOLD_SAMPLES : threshold, true, NULL);
 }
 
+void audio_release_short_hold(uint32_t id)
+{
+    taskENTER_CRITICAL(&state_lock);
+    if (play.active && play.id == id && play.cloud_stream && !play.started &&
+        play.start_samples == CLOUD_HOLD_SAMPLES)
+        play.start_samples = STREAM_PLAY_START_SAMPLES;
+    taskEXIT_CRITICAL(&state_lock);
+}
+
 bool audio_begin_local_play(uint32_t id, const atomic_bool *cancelled)
 {
     return begin_play(id, false, LOCAL_PLAY_START_SAMPLES, false, cancelled);
@@ -373,14 +382,29 @@ int audio_volume(void)
     return atomic_load(&volume);
 }
 
+static size_t play_room_locked(uint32_t id)
+{
+    if (!play.active || play.id != id || play.ended) return 0;
+    // After switching from a held short answer, more than two seconds
+    // may already be buffered. Drain the excess before accepting new PCM.
+    size_t capacity = play.start_samples == CLOUD_HOLD_SAMPLES ? PLAY_CAPACITY : SAMPLE_RATE * 2;
+    return play.length < capacity ? capacity - play.length : 0;
+}
+
+size_t audio_play_room(uint32_t id)
+{
+    taskENTER_CRITICAL(&state_lock);
+    size_t samples = play_room_locked(id);
+    taskEXIT_CRITICAL(&state_lock);
+    return samples;
+}
+
 static bool push_play(uint32_t id, const void *data, size_t size, const atomic_bool *cancelled)
 {
     if (!size || size % 2 || size > MAX_WIRE_BYTES) return false;
     taskENTER_CRITICAL(&state_lock);
     size_t count = size / sizeof(int16_t);
-    size_t capacity = play.start_samples == CLOUD_HOLD_SAMPLES ? PLAY_CAPACITY : SAMPLE_RATE * 2;
-    bool accepted = (!cancelled || !atomic_load(cancelled)) && play.active && play.id == id && !play.ended &&
-                    count <= capacity - play.length;
+    bool accepted = (!cancelled || !atomic_load(cancelled)) && count <= play_room_locked(id);
     if (accepted) {
         size_t start = (play.read + play.length) % PLAY_CAPACITY;
         size_t first = PLAY_CAPACITY - start;
@@ -420,39 +444,82 @@ void audio_end_play(uint32_t id)
     taskEXIT_CRITICAL(&state_lock);
 }
 
-#define CUE_ASSET(n) \
-    extern const uint8_t cue_##n##_start[] asm("_binary_wake_" #n "_pcm_start"); \
-    extern const uint8_t cue_##n##_end[] asm("_binary_wake_" #n "_pcm_end")
-CUE_ASSET(1);
-CUE_ASSET(2);
-CUE_ASSET(3);
-CUE_ASSET(4);
-#undef CUE_ASSET
+#define CUE(key, file, text) \
+    extern const uint8_t file##_start[] asm("_binary_" #file "_pcm_start"); \
+    extern const uint8_t file##_end[] asm("_binary_" #file "_pcm_end");
+#include "cues.def"
+#undef CUE
+static const struct { const uint8_t *start, *end; } clips[CUE_COUNT] = {
+#define CUE(key, file, text) [CUE_##key] = {file##_start, file##_end},
+#include "cues.def"
+#undef CUE
+};
 
 static bool start_cue_locked(const uint8_t *start, const uint8_t *end)
 {
     size_t bytes = end - start;
-    bool accepted = initialized && !play.active && !telemetry.listening && bytes && bytes % 2 == 0;
+    bool accepted = initialized && !play.active && !telemetry.listening && !force_listen && bytes && bytes % 2 == 0;
     if (accepted) {
         play.clip = start;
         play.id = WAKE_CUE_ID;
         play.wake_dialog_id = 0;
         play.read = 0;
         play.length = bytes / sizeof(int16_t);
-        play.last_rx = esp_timer_get_time();
+        play.first_rx = play.last_rx = esp_timer_get_time();
+        play.cloud_stream = false;
+        telemetry.playback_result = PLAYBACK_NONE;
         play.active = play.ended = play.isolated = true;
         play.started = play.buffering = false;
     }
     return accepted;
 }
 
+static bool reply_locked(uint32_t turn, cue_t cue)
+{
+    if (!turn || turn != turn_id || !audio_volume() || cue <= CUE_NONE || cue >= CUE_COUNT ||
+        !start_cue_locked(clips[cue].start, clips[cue].end)) return false;
+    // Read straight from flash. Use the ordinary turn ID for barge-in, TX
+    // completion and follow-up timing, never the special wake-only window.
+    play.id = turn;
+    play.isolated = false;
+    dialog_window = (dialog_window_t){0};
+    response_pending = dialog_active;
+    return true;
+}
+
+bool audio_reply(uint32_t turn, cue_t cue)
+{
+    taskENTER_CRITICAL(&state_lock);
+    bool played = reply_locked(turn, cue);
+    taskEXIT_CRITICAL(&state_lock);
+    if (!played) audio_offer_followup(turn);
+    return played;
+}
+
+void audio_navigation_result(uint32_t turn, cue_t cue)
+{
+    taskENTER_CRITICAL(&state_lock);
+    // A late arrival must not interrupt a new question or revive a timed-out dialog.
+    bool expired = !response_pending && dialog_window.expires_us <= esp_timer_get_time();
+    if (!dialog_window.voice.voiced_ms && !dialog_window.caller_frames &&
+        reply_locked(turn, cue) && expired) {
+        dialog_active = response_pending = false;
+    }
+    taskEXIT_CRITICAL(&state_lock);
+}
+
+void audio_volume_preview(void)
+{
+    if (!audio_volume() || motion_status().moving || nav_continuous_active()) return;
+    taskENTER_CRITICAL(&state_lock);
+    if (!response_pending && dialog_window.expires_us <= esp_timer_get_time())
+        start_cue_locked(clips[CUE_VOLUME].start, clips[CUE_VOLUME].end);
+    taskEXIT_CRITICAL(&state_lock);
+}
+
 static bool wake_feedback_locked(void)
 {
-    static const struct { const uint8_t *start, *end; } clips[] = {
-        {cue_1_start, cue_1_end}, {cue_2_start, cue_2_end},
-        {cue_3_start, cue_3_end}, {cue_4_start, cue_4_end},
-    };
-    unsigned clip = telemetry.wake_cue % (sizeof(clips) / sizeof(clips[0]));
+    unsigned clip = CUE_WAKE_1 + telemetry.wake_cue % (CUE_WAKE_4 - CUE_WAKE_1 + 1);
     if (!start_cue_locked(clips[clip].start, clips[clip].end)) return false;
     ++telemetry.wake_cue;
     return true;
@@ -678,7 +745,7 @@ static speaker_block_t fill_output(int64_t now)
         } else if (finished || timed_out) {
             completed = play.id;
             drained = finished;
-            if (drained && dialog_active) {
+            if ((drained || play.clip) && dialog_active) {
                 if (completed == WAKE_CUE_ID && play.wake_dialog_id && play.wake_dialog_id == turn_id) {
                     open_dialog_window(now, WAKE_CUE_TAIL_US, true);
                 } else if (!play.isolated && completed && completed == turn_id) {
@@ -806,17 +873,19 @@ static bool keyword_detected(const int16_t *pcm, int gain_floor_rms)
     else {
         if (silence_samples >= SAMPLE_RATE * 3 / 2) return false;
         silence_samples += frame;
-        pcm = wake_silence;
     }
     bool detected = false;
     for (int offset = 0; offset < frame;) {
         int count = wake_frame - wake_used;
         if (count > frame - offset) count = frame - offset;
-        memcpy(audio_buffers->wake + wake_used, pcm + offset, count * sizeof(int16_t));
+        if (pcm) memcpy(audio_buffers->wake + wake_used, pcm + offset, count * sizeof(int16_t));
+        else memset(audio_buffers->wake + wake_used, 0, count * sizeof(int16_t));
         wake_used += count;
         offset += count;
         if (wake_used == wake_frame) {
-            pcm_raise_wake(audio_buffers->wake, wake_frame, gain_floor_rms);
+            // A partial first flush frame can still contain real samples.
+            if (pcm || silence_samples < (unsigned)(wake_frame + frame))
+                pcm_raise_wake(audio_buffers->wake, wake_frame, gain_floor_rms);
             detected |= wake->detect(wake_model, audio_buffers->wake) > 0;
             wake_used = 0;
         }
@@ -914,6 +983,8 @@ static void output_result(speaker_block_t block, bool ok, bool submitted_pcm)
             if (play.id != TEST_TONE_ID && play.id != WAKE_CUE_ID) abort = play.id;
             if (dialog_active && play.wake_dialog_id && play.wake_dialog_id == turn_id)
                 open_dialog_window(esp_timer_get_time(), WAKE_CUE_TAIL_US, true);
+            else if (dialog_active && play.clip && play.id == turn_id)
+                open_dialog_window(esp_timer_get_time(), ECHO_TAIL_US, false);
             clear_play(PLAYBACK_I2S_ERROR);
         }
     }
@@ -960,6 +1031,7 @@ static void audio_task(void *unused)
     speech_focus_t focus = {0};
     pcm_highpass_t mic_filter = {0};
     int block_ms = frame * 1000 / SAMPLE_RATE;
+    const size_t input_bytes = (size_t)frame * 2 * sizeof(int32_t);
     int64_t echo_until = 0, isolated_until = 0, next_wake = 0;
     uint32_t barge_id = 0, wake_reply_turn = 0;
     barge_in_t barge = {0};
@@ -975,11 +1047,11 @@ static void audio_task(void *unused)
     int command_lead_ms = 0;
     int probe_ms = 0, probe_quiet_ms = 0;
     uint32_t seen_overruns = 0;
-    bool input_gap = false;
+    bool input_gap = false, vad_gap = true;
     const bool local_commands = audio_local_commands_ready();
     while (true) {
         size_t bytes = 0;
-        if (i2s_channel_read(rx, audio_buffers->rx, frame * 8, &bytes, 100) != ESP_OK || bytes != frame * 8) {
+        if (i2s_channel_read(rx, audio_buffers->rx, input_bytes, &bytes, 100) != ESP_OK || bytes != input_bytes) {
             read_reference(NULL, 0);
             input_gap = true;
             capture_io_fault(active, false);
@@ -1049,13 +1121,15 @@ static void audio_task(void *unused)
         if (reply_turn) wake_reply_turn = reply_turn;
         bool wake_reply = !active && aec && (reply_turn || (!playing && followup_window &&
             (echo_path || barge.candidate_ms || barge.silence_ms)));
-        bool use_reference = aec && (playing || echo_path || wake_reply);
-        int render_peak = read_reference(use_reference ? audio_buffers->reference : NULL,
-                                         (unsigned)robot_config.ref_delay);
-        if (use_reference) {
-            aec_process(aec, audio_buffers->mono, audio_buffers->reference, audio_buffers->clean);
+        int render_peak = 0;
+        // An unstarted cloud stream has no acoustic output. The TX ISR
+        // keeps reference history current even while capture skips it.
+        if (echo_path || wake_reply) {
+            render_peak = read_reference(aec ? audio_buffers->reference : NULL, (unsigned)robot_config.ref_delay);
+            if (aec) aec_process(aec, audio_buffers->mono, audio_buffers->reference, audio_buffers->clean);
         }
         bool moving = motion_status().moving;
+        bool driving = nav_continuous_active();
         bool ready = network_ready();
         bool can_barge = wake_reply ? ready || local_commands :
             dialog_playing && ready && aec && speaking && !isolated && allow_voice_trigger &&
@@ -1103,8 +1177,13 @@ static void audio_task(void *unused)
         telemetry.noise_rms = voice_noise.rms;
         telemetry.voice_gate_rms = voice_gate;
         taskEXIT_CRITICAL(&state_lock);
-        int vad_floor = !moving && !playing && !echo_path ? voice_wake_gain_floor(&voice_noise) : 0;
-        bool speech_like = signal_is_speech(voice, input_gap, vad_floor);
+        // Idle WakeNet consumes the live PCM independently. VAD has no
+        // consumer until a turn, follow-up, interruption or stop probe.
+        int wake_floor = voice_wake_gain_floor(&voice_noise);
+        int vad_floor = !moving && !playing && !echo_path ? wake_floor : 0;
+        bool need_vad = active || dialog_waiting || can_barge || moving || driving;
+        bool speech_like = need_vad && signal_is_speech(voice, input_gap || vad_gap, vad_floor);
+        vad_gap = !need_vad;
         input_gap = false;
         bool voiced = speech_like && level >= voice_gate;
         if (reset) {
@@ -1133,9 +1212,11 @@ static void audio_task(void *unused)
         if (moving) focus = (speech_focus_t){0};
         if (!active && !playing && echo_path && !wake_reply) {
             ring_size = 0;
-        } else {
+        } else if (!active || (capture_can_rewake && !heard_wake)) {
             preroll_meta[ring] = observation;
-            memcpy(preroll + ring * frame, voice, frame * sizeof(int16_t));
+            // An active capture already owns its PCM. A repeated wake only
+            // needs the rolling level history for focus_from_wake().
+            if (!active) memcpy(preroll + ring * frame, voice, frame * sizeof(int16_t));
             ring = (ring + 1) % preroll_capacity;
             if (ring_size < preroll_capacity) ++ring_size;
         }
@@ -1145,7 +1226,6 @@ static void audio_task(void *unused)
         // Never use playback or its echo tail as keyword input.
         bool check_keyword = allow_voice_trigger && !playing && !echo_path &&
                              (active ? capture_ms < CAPTURE_LIMIT_MS && capture_can_rewake && !heard_wake : now >= next_wake);
-        int wake_floor = voice_wake_gain_floor(&voice_noise);
         const int16_t *wake_input = check_keyword ? audio_buffers->mono : NULL;
         bool detected = keyword_detected(wake_input, wake_floor);
         bool keyword = check_keyword && detected;
@@ -1173,7 +1253,8 @@ static void audio_task(void *unused)
         taskEXIT_CRITICAL(&state_lock);
         if (rejected || quiet_tail) voiced = false;
         int nearby_noise = voice_noise.rms;
-        if (!moving && clean_input && !active && dialog_waiting) {
+        // A silent frame cannot start either of the follow-up paths.
+        if (speech_like && level >= voice_gate && !moving && clean_input && !active && dialog_waiting) {
             nearby_noise = dialog_recent_floor(&room, block_ms, true, nearby_noise);
             int ambient = followup_window ? room_rms : playback_ambient;
             nearby_noise = dialog_onset_noise(nearby_noise, ambient, focus.rms, since_open);
@@ -1234,6 +1315,7 @@ static void audio_task(void *unused)
             }
             voice_match_t match = capture_local ? voice_commands_snapshot() : (voice_match_t){0};
             voice_command_t candidate = current_voice_command(match);
+            bool parking = voice_command_stops(candidate);
             int voiced_after_match_ms = (int)match.voiced_after_match_ms;
             bool short_candidate = candidate != VOICE_CMD_NONE && candidate != VOICE_CMD_NON_MOTION;
             bool standalone_wake = heard_wake && !wake_tail.continued && candidate == VOICE_CMD_NONE;
@@ -1242,7 +1324,7 @@ static void audio_task(void *unused)
             if (candidate == VOICE_CMD_NONE && question_quiet_ms >= silence + 128)
                 ending_quiet_ms = question_quiet_ms;
             bool capped = capture_ms >= CAPTURE_LIMIT_MS;
-            bool ending = capped || (standalone_wake ? dialog_wake_ack_due(&wake_tail) :
+            bool ending = parking || capped || (standalone_wake ? dialog_wake_ack_due(&wake_tail) :
                                                      ending_quiet_ms >= silence);
             if (!ending) {
                 decode_end = 0;
@@ -1267,10 +1349,12 @@ static void audio_task(void *unused)
                 int body_start = heard_wake ? wake_at_ms : command_lead_ms;
                 int body_ms = capture_ms - quiet_ms - (body_start > 0 ? body_start : 0);
                 int syllables = match.syllables;
-                bool confirmed = candidate == VOICE_CMD_STOP || voice_commands_local(match, body_ms, ready);
-                voice_command_t command = short_candidate && confirmed && quiet_ms >= 256 &&
-                    capture_ms - quiet_ms <= max_command_ms && voiced_after_match_ms <= 96 ?
-                    candidate : VOICE_CMD_NONE;
+                // Only starts need the whole utterance. A terminal parking
+                // match must survive continued ambient speech and work offline.
+                bool confirmed = parking || (short_candidate && quiet_ms >= 256 &&
+                    capture_ms - quiet_ms <= max_command_ms && voiced_after_match_ms <= 96 &&
+                    voice_commands_local(match, body_ms, ready));
+                voice_command_t command = confirmed ? candidate : VOICE_CMD_NONE;
                 // For a less certain “前进”, require independent ASR confirmation.
                 bool bare_forward = candidate == VOICE_CMD_FORWARD && syllables == 2;
                 bool acoustic_forward = bare_forward && quiet_ms >= 256 &&
@@ -1284,7 +1368,7 @@ static void audio_task(void *unused)
                 bool same = turn_id == active;
                 bool valid = same && capture_uploaded && speech_ms >= MIN_CAPTURE_VOICE_MS;
                 bool stop_only = capture_only_stop && !heard_wake;
-                if (!same || (stop_only && command != VOICE_CMD_STOP && command != VOICE_CMD_EMERGENCY))
+                if (!same || (stop_only && !parking))
                     command = VOICE_CMD_NONE;
                 telemetry.capture_ms = capture_ms;
                 telemetry.voiced_ms = speech_ms;
@@ -1349,10 +1433,10 @@ static void audio_task(void *unused)
         }
 
         bool stop_probe = local_commands && !forced && !keyword &&
-            (moving || nav_continuous_active()) && allow_voice_trigger &&
+            (moving || driving) && allow_voice_trigger &&
             (!echo_path || (speaking && aec && !isolated));
         bool probe_voice = stop_probe && speech_like && (echo_path ?
-            pcm_rms(audio_buffers->clean, frame) >= robot_config.barge_rms :
+            (near_check ? pcm_rms(audio_buffers->clean, frame) : level) >= robot_config.barge_rms :
             level >= voice_capture_gate(&voice_noise, robot_config.vad_rms, 0));
         if (probe_ms && (!stop_probe || probe_turn != observed_turn)) {
             voice_commands_reset();
@@ -1374,10 +1458,10 @@ static void audio_task(void *unused)
             voice_commands_feed(echo_path ? audio_buffers->clean : voice, false, probe_voice);
             if (probe_voice) decode_end = 0;
             voice_match_t match = voice_commands_snapshot();
-            if ((probe_quiet_ms >= 288 && voice_commands_settled(match, &decode_end)) ||
+            voice_command_t recognized = current_voice_command(match);
+            bool stop = voice_command_stops(recognized);
+            if (stop || (probe_quiet_ms >= 288 && voice_commands_settled(match, &decode_end)) ||
                 (probe_ms >= 3600 && probe_quiet_ms < 288)) {
-                voice_command_t recognized = current_voice_command(match);
-                bool stop = probe_quiet_ms >= 288 && (recognized == VOICE_CMD_STOP || recognized == VOICE_CMD_EMERGENCY);
                 probe_ms = 0;
                 if (stop) {
                     taskENTER_CRITICAL(&state_lock);
@@ -1421,8 +1505,9 @@ static void audio_task(void *unused)
         voice_barge = voice_barge && (wake_reply ? same_reply : same_play);
         // Only an explicit wake can supersede pending ASR/Flash. Ordinary
         // VAD opens another turn when a follow-up window has actually opened.
-        bool driving = nav_continuous_active();
-        bool drive_question = (ready || local_commands) && driving && !response_pending && now >= next_wake &&
+        // Offline the stop probe already has the same samples. Starting a
+        // second recording here would reset that decoder mid-command.
+        bool drive_question = ready && driving && !response_pending && now >= next_wake &&
             !playing && !echo_path && allow_voice_trigger && !forced && !keyword;
         driving_frames = candidate_frame_count(driving_frames, &driving_voice);
         dialog_frames = candidate_frame_count(dialog_frames, &dialog_window.voice);
@@ -1460,7 +1545,8 @@ static void audio_task(void *unused)
                 telemetry.listening = true;
             }
             taskEXIT_CRITICAL(&state_lock);
-            control_voice_capture();
+            // A speculative follow-up is not yet a command to the chassis.
+            if (forced || new_wake) control_voice_capture();
             if (!next_question && (previous || echo_path)) send_event(UP_INTERRUPT, previous);
             if (new_wake && !active && audio_volume()) {
                 audio_wake_feedback();

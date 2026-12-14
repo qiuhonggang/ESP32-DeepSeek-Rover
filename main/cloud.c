@@ -1,4 +1,5 @@
 #include "cloud.h"
+#include "cues.h"
 #include "crash_trace.h"
 #include "audio_wire.h"
 #include "harness.h"
@@ -995,7 +996,6 @@ typedef struct {
     tts_pcm_queue_t pcm;
     SemaphoreHandle_t pcm_lock;
     bool pcm_closed;
-    size_t published_bytes;
     atomic_bool input_finished;
     atomic_uint pcm_bytes;
     atomic_uint first_pcm_at;
@@ -1149,26 +1149,28 @@ static bool tts_stream_send(tts_stream_t *stream, const char *text)
     if (text && !stream->first_text_at) stream->first_text_at = esp_timer_get_time() / 1000;
     int bytes = strlen(encoded);
     bool ok = esp_websocket_client_send_text(stream->client, encoded, bytes, pdMS_TO_TICKS(650)) == bytes;
-    if (ok && text) stream->published_bytes += strlen(text);
     cJSON_free(encoded);
     return ok;
 }
 
-static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started,
+static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, size_t text_bytes, bool *started,
                             size_t *consumed, pcm_resampler_t *resampler)
 {
     if (atomic_load(&stream->failed) || atomic_load(&playback_failed) == id || !current(id)) return false;
     size_t available = atomic_load(&stream->pcm_bytes);
     if (available > 0 && !*started) {
-        if (!audio_begin_cloud_play(id, true, stream->published_bytes <= 3 * TTS_SEGMENT_CHARS)) return false;
+        if (!audio_begin_cloud_play(id, true, text_bytes <= 3 * TTS_SEGMENT_CHARS)) return false;
         *started = true;
         if (stream->first_text_at) {
             atomic_store(&tts_first_ms, (int)(atomic_load(&stream->first_pcm_at) - stream->first_text_at));
         }
         status("speaking", 200, NULL, NULL);
     }
-    enum { CHUNK_BYTES = 1024 };
-    while (*consumed < available && current(id)) {
+    // This worker is the sole PCM producer for this turn. The renderer can
+    // only increase the available room while we drain the current batch.
+    enum { CHUNK_BYTES = 1024, CHUNK_SAMPLES = (CHUNK_BYTES + 2) / 3 };
+    size_t room = *consumed < available ? audio_play_room(id) : 0;
+    while (*consumed < available && room >= CHUNK_SAMPLES && current(id)) {
         const uint8_t *data;
         xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
         size_t bytes = tts_pcm_peek(&stream->pcm, &data);
@@ -1176,15 +1178,13 @@ static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, bool *started,
         if (!bytes) return false;
         if (bytes > available - *consumed) bytes = available - *consumed;
         if (bytes > CHUNK_BYTES) bytes = CHUNK_BYTES;
-        int16_t output[(CHUNK_BYTES + 2) / 3];
-        pcm_resampler_t next = *resampler;
-        size_t count = pcm_resample_24_to_16(&next, data, bytes,
-                                              output, sizeof(output) / sizeof(output[0]));
-        if (count && !audio_push_play(id, output, count * sizeof(int16_t))) break;
+        int16_t output[CHUNK_SAMPLES];
+        size_t count = pcm_resample_24_to_16(resampler, data, bytes, output, CHUNK_SAMPLES);
+        if (count && !audio_push_play(id, output, count * sizeof(int16_t))) return false;
+        room -= count;
         xSemaphoreTake(stream->pcm_lock, portMAX_DELAY);
         tts_pcm_consume(&stream->pcm, bytes);
         xSemaphoreGive(stream->pcm_lock);
-        *resampler = next;
         *consumed += bytes;
     }
     return !atomic_load(&stream->failed) && atomic_load(&playback_failed) != id && current(id);
@@ -1370,10 +1370,14 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
                     if (atomic_load(&local_stream->done)) local_failed = true;
                 }
             } else if (stream) {
+                // PCM can arrive before Flash has finished the first two
+                // sentences. Retire the short-answer hold once we know more.
+                if (started && before <= 3 * TTS_SEGMENT_CHARS && length > 3 * TTS_SEGMENT_CHARS)
+                    audio_release_short_hold(id);
                 if (valid && atomic_load(&stream->connected) && !atomic_load(&stream->failed) &&
                     !flush_stream_text(stream, reply, &sent, length, false)) atomic_store(&stream->failed, true);
                 if (!atomic_load(&stream->failed) &&
-                    !tts_stream_pump(stream, id, &started, &consumed, &resampler)) {
+                    !tts_stream_pump(stream, id, length, &started, &consumed, &resampler)) {
                     atomic_store(&stream->failed, true);
                 }
             }
@@ -1424,7 +1428,7 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
         int64_t deadline = tts_read_deadline(idle_us, start_by, consumed);
         while (esp_timer_get_time() < deadline) {
             size_t before = consumed;
-            if (!tts_stream_pump(stream, id, &started, &consumed, &resampler)) break;
+            if (!tts_stream_pump(stream, id, length, &started, &consumed, &resampler)) break;
             if (consumed != before) deadline = tts_read_deadline(idle_us, start_by, consumed);
             if (atomic_load(&stream->finished) && consumed == atomic_load(&stream->pcm_bytes)) {
                 int16_t tail[PCM_TTS_TAIL_SAMPLES];
@@ -1473,12 +1477,11 @@ static bool stream_chat(const char *text, uint32_t id, bool include_context,
     return false;
 }
 
-static const char *motion_feedback_reply(motion_feedback_t feedback)
+static cue_t motion_feedback_cue(motion_feedback_t feedback)
 {
-    if (feedback == MOTION_FEEDBACK_TURN) return "我听不出你在哪边。请说左转或右转。";
-    if (feedback == MOTION_FEEDBACK_DIRECTION) return "往哪边走呀？左边、右边，还是前面？";
-    if (feedback == MOTION_FEEDBACK_DECLINED) return "好，不做这个动作。";
-    return NULL;
+    if (feedback == MOTION_FEEDBACK_TURN) return CUE_TURN;
+    if (feedback == MOTION_FEEDBACK_DIRECTION) return CUE_DIRECTION;
+    return CUE_NONE; // A negated action needs no extra voice.
 }
 
 static const char *intent_name(intent_t intent)
@@ -1515,146 +1518,63 @@ static int voice_pwm(voice_pace_t pace)
     return VOICE_NORMAL_PWM;
 }
 
-static const char *drive_block_reason(action_t action)
+static cue_t drive_refusal(action_t action, bool short_move)
 {
     motion_status_t chassis = motion_status();
-    if (chassis.output_fault) return "轮子的驱动出了点问题，请大人帮我看看。";
-    if (action != BACK && chassis.blocked && !sonar_can_guard(chassis.sonar))
-        return "车头还没量清前方距离，我先停在这儿。";
-    if (!chassis.armed) {
-        return chassis.blocked ? "前面有东西挡着，轮子还锁着呢。" :
-            "我的轮子还锁着呢，请大人在网页上启用。";
-    }
-    if (action != BACK && chassis.blocked) {
-        return "前面有东西挡着，我先停在这儿。";
-    }
-    return NULL;
+    if (chassis.output_fault) return CUE_FAULT;
+    if (!chassis.armed) return CUE_LOCKED;
+    if (action != BACK && chassis.blocked)
+        return sonar_can_guard(chassis.sonar) ? CUE_BLOCKED : CUE_FAULT;
+    if (short_move && action == FORWARD && chassis.valid && !voice_forward_room_cm(chassis.cm))
+        return CUE_BLOCKED;
+    return CUE_WAIT;
 }
 
-static uint32_t start_voice_drive(intent_t intent, uint32_t turn, const char **reason)
+static cue_t change_volume(intent_t intent)
 {
-    *reason = drive_block_reason(intent.action);
-    if (*reason) return 0;
-    uint32_t ticket = nav_voice_drive(intent.action, voice_pwm(intent.pace), intent.move, turn);
-    if (!ticket) {
-        *reason = drive_block_reason(intent.action);
-        motion_status_t front = motion_status();
-        if (!*reason && intent.action == FORWARD && front.valid && !voice_forward_room_cm(front.cm)) {
-            *reason = "前面离得太近了，我先停在这儿。";
-        }
-        if (!*reason) *reason = "车轮未就绪，动作未启动";
-    }
-    return ticket;
+    int before = audio_volume(), applied;
+    bool relative = intent.type == INTENT_VOLUME_CHANGE;
+    if (!network_change_volume(intent.volume, relative, &applied)) return CUE_WAIT;
+    if (!applied) return CUE_NONE;
+    if (applied == SPEAKER_MAX_VOLUME) return CUE_MAXIMUM;
+    if (!before) return CUE_RESTORED;
+    if (!relative) return CUE_VOLUME;
+    return applied > before ? CUE_LOUD : CUE_SOFT;
 }
 
-static const char *try_drive(intent_t intent, uint32_t turn)
-{
-    const char *reason;
-    uint32_t ticket = start_voice_drive(intent, turn, &reason);
-    if (!ticket) return reason;
-    int duration = motion_status().duration_ms;
-    const int64_t deadline = esp_timer_get_time() + (duration + 360) * 1000;
-    while (current(turn) && esp_timer_get_time() < deadline) {
-        motion_status_t chassis = motion_status();
-        if (chassis.ticket != ticket) break;
-        if (chassis.result == MOTION_DONE) {
-            switch (intent.action) {
-                case FORWARD: return "好，往前走了。";
-                case BACK: return "好，往后退了。";
-                case LEFT: return "好，向左转了。";
-                case RIGHT: return "好，向右转了。";
-                case WIGGLE: return "好，扭一下。";
-                case STOP: break;
-            }
-        }
-        if (chassis.result == MOTION_ABORTED) {
-            if (chassis.stop_reason && !strcmp(chassis.stop_reason, "obstacle")) {
-                return "前面有东西，我先停下啦。";
-            }
-            if (chassis.stop_reason && (!strcmp(chassis.stop_reason, "echo") ||
-                !strcmp(chassis.stop_reason, "echo_range") || !strcmp(chassis.stop_reason, "stale"))) {
-                return "我没量清前面有多远，先停下啦。";
-            }
-            return "轮子刚才停下了，等一下再试吧。";
-        }
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    return "我还没确认轮子转好了，请大人帮我看看。";
-}
-
-typedef struct { const char *text; const uint8_t *start, *end; } local_clip_t;
-#define LOCAL_CLIP(name, phrase) \
-    extern const uint8_t reply_##name##_start[] asm("_binary_reply_" #name "_pcm_start"); \
-    extern const uint8_t reply_##name##_end[] asm("_binary_reply_" #name "_pcm_end"); \
-    static const local_clip_t name##_clip = {phrase, reply_##name##_start, reply_##name##_end}
-LOCAL_CLIP(lock, "轮子锁好了。");
-LOCAL_CLIP(soft, "我小声一点。");
-LOCAL_CLIP(loud, "我大声一点。");
-LOCAL_CLIP(volume, "音量调好啦。");
-LOCAL_CLIP(slow, "下次慢一点。");
-LOCAL_CLIP(fast, "下次快一点。");
-LOCAL_CLIP(normal, "恢复正常速度。");
-LOCAL_CLIP(bye, "好，下次聊。");
-#undef LOCAL_CLIP
-
-static bool speak_clip(const local_clip_t *clip, uint32_t id)
-{
-    atomic_store(&playback_done, 0);
-    atomic_store(&playback_failed, 0);
-    if (!audio_begin_play(id, false)) {
-        if (current(id)) status("tts_error", 0, NULL, NULL);
-        return false;
-    }
-    for (const uint8_t *pcm = clip->start; pcm < clip->end;) {
-        size_t bytes = clip->end - pcm;
-        if (bytes > MAX_WIRE_BYTES) bytes = MAX_WIRE_BYTES;
-        if (!enqueue_pcm(id, (const int16_t *)pcm, bytes / sizeof(int16_t))) break;
-        pcm += bytes;
-        if (pcm == clip->end && finish_playback(id)) return true;
-    }
-    if (current(id)) status("tts_error", 0, NULL, NULL);
-    audio_recover_playback(id);
-    return false;
-}
-
-static const char *perform_local(intent_t intent, uint32_t id, const local_clip_t **clip)
+static const char *perform_local(intent_t intent, uint32_t id, cue_t *cue)
 {
     switch (intent.type) {
-        case INTENT_MOTOR_LOCK:
-            control_stop(SRC_VOICE, true);
-            *clip = &lock_clip;
-            break;
         case INTENT_END_DIALOG:
             audio_end_dialog(id);
-            *clip = &bye_clip;
+            *cue = CUE_BYE;
             break;
         case INTENT_MOTOR_ENABLE:
-            return motion_status().armed ? "我的轮子已经准备好啦。你想让我往哪边走？" :
-                "请大人在我的网页上开启电机。我在这儿等你。";
+            *cue = motion_status().armed ? CUE_READY : CUE_LOCKED;
+            break;
         case INTENT_VOICE_PACE:
             atomic_store(&voice_pace, intent.pace);
-            *clip = intent.pace == PACE_SLOW ? &slow_clip : intent.pace == PACE_FAST ? &fast_clip : &normal_clip;
+            *cue = intent.pace == PACE_SLOW ? CUE_SLOW : intent.pace == PACE_FAST ? CUE_FAST : CUE_NORMAL;
             break;
         case INTENT_VOLUME_SET:
-        case INTENT_VOLUME_CHANGE: {
-            int applied;
-            if (!network_change_volume(intent.volume, intent.type == INTENT_VOLUME_CHANGE, &applied)) {
-                return "我刚才没调好声音，再试一下吧。";
-            }
-            if (applied == 0) return "好，我先安静一会儿。";
-            if (applied == SPEAKER_MAX_VOLUME || intent.type == INTENT_VOLUME_SET) *clip = &volume_clip;
-            else *clip = intent.volume > 0 ? &loud_clip : &soft_clip;
+        case INTENT_VOLUME_CHANGE:
+            *cue = change_volume(intent);
+            if (*cue == CUE_NONE) return "已静音";
             break;
-        }
         default: return NULL;
     }
-    return (*clip)->text;
+    return cue_text(*cue);
 }
 
-static const char *perform(intent_t intent, uint32_t turn)
+static const char *perform(intent_t intent, const utterance_t *job, cue_t *cue)
 {
+    uint32_t turn = job->id;
+    if (esp_timer_get_time() - job->captured_at > 12000000) {
+        *cue = CUE_REPEAT;
+        return cue_text(*cue);
+    }
     if (intent.type != INTENT_REMEMBER && intent.type != INTENT_MARK &&
-        (intent.type == INTENT_SUSTAIN_FORWARD ? nav_stop_other_continuous() : nav_stop_continuous())) {
+        nav_prepare_voice_motion(turn, false)) {
         int64_t deadline = esp_timer_get_time() + 250000;
         while (current(turn) && esp_timer_get_time() < deadline && motion_status().braking) {
             vTaskDelay(pdMS_TO_TICKS(20));
@@ -1662,34 +1582,27 @@ static const char *perform(intent_t intent, uint32_t turn)
     }
     if (!current(turn)) return NULL;
     switch (intent.type) {
-        case INTENT_DRIVE:
-            return try_drive(intent, turn);
-        case INTENT_SUSTAIN_FORWARD: {
-            const char *blocked = drive_block_reason(FORWARD);
-            if (blocked) return blocked;
-            return nav_forward_for_turn(voice_pwm(intent.pace), turn)
-                ? "我沿着车头方向往前走，有障碍就停。"
-                : "我现在还不能往前走，等我停稳再试吧。";
-        }
         case INTENT_ROAM:
-            return nav_roam_for_turn(voice_pwm(intent.pace), turn)
-                ? "我去附近转转。你说停，我就停。"
-                : "轮子还没准备好，等我停稳再试吧。";
-        case INTENT_TRAVEL:
-            return nav_travel_for_turn(intent.action, voice_pwm(intent.pace), turn)
-                ? "我转过去再直走，有障碍就停。" : "暂时走不了，请检查车轮和前方。";
+            if (nav_roam_for_turn(voice_pwm(intent.pace), turn)) return "已开始自由探索";
+            *cue = drive_refusal(FORWARD, false);
+            break;
         case INTENT_EXPLORE:
-            return nav_explore_for_turn(turn) ? "好呀，我慢慢看看周围。" : "我还没准备好。请大人帮我准备一下吧。";
+            if (nav_explore_for_turn(turn)) return "已开始建图";
+            *cue = motion_status().armed ? CUE_FAULT : CUE_LOCKED;
+            break;
         case INTENT_GOTO:
-            return nav_go_name_for_turn(intent.argument, turn) ? "好呀，我试着开过去。" :
-                "我还没找到路。请大人帮我看看吧。";
+            if (nav_go_name_for_turn(intent.argument, turn)) return "已开始导航";
+            *cue = motion_status().armed ? CUE_NO_ROUTE : CUE_LOCKED;
+            break;
         case INTENT_MARK:
-            return nav_mark_for_turn(intent.argument, turn) && nav_save() ? "好呀，我记住这个地方了。" :
-                "我现在还记不下这个地方。我们等一等吧。";
+            *cue = nav_mark_for_turn(intent.argument, turn) && nav_save() ? CUE_MARK : CUE_WAIT;
+            break;
         case INTENT_REMEMBER:
-            return harness_remember(intent.argument) ? "好呀，我记住啦。" : "我现在没记下来。我们等会儿再试吧。";
+            *cue = harness_remember(intent.argument) ? CUE_REMEMBER : CUE_WAIT;
+            break;
         default: return NULL;
     }
+    return cue_text(*cue);
 }
 
 static void finish_dialog(uint32_t id)
@@ -1737,35 +1650,44 @@ static void reset_timing(uint32_t id, uint32_t origin_ms)
 
 static bool local_motion(intent_t intent)
 {
-    return intent.type == INTENT_TRAVEL || intent.type == INTENT_SUSTAIN_FORWARD || intent.type == INTENT_STOP || (intent.type == INTENT_DRIVE &&
-        intent.action >= FORWARD && intent.action <= RIGHT);
+    return intent.type == INTENT_TRAVEL || intent.type == INTENT_SUSTAIN_FORWARD ||
+           intent.type == INTENT_STOP || intent.type == INTENT_MOTOR_LOCK ||
+           (intent.type == INTENT_DRIVE && intent.action >= FORWARD && intent.action <= WIGGLE);
 }
 
-static void execute_silent_motion(intent_t intent, uint32_t id, const char *text,
-                                  bool offline_recognized, bool parsed_locally)
+// Movement itself is the acknowledgement. Only speak a refusal or a lock change.
+static void execute_motion(intent_t intent, uint32_t id, const char *text,
+                           bool offline_recognized, bool parsed_locally)
 {
     if (!audio_turn_is_current(id)) return;
-    const char *result;
+    cue_t cue = CUE_NONE;
+    const char *result = "动作已下发";
     if (intent.type == INTENT_STOP || intent.type == INTENT_MOTOR_LOCK) {
-        control_stop(SRC_VOICE, intent.type == INTENT_MOTOR_LOCK);
-        result = intent.type == INTENT_MOTOR_LOCK ? "已急停并锁定电机" : "已停车";
-    } else if (intent.type == INTENT_SUSTAIN_FORWARD) {
-        nav_stop_other_continuous();
-        result = nav_forward_for_turn(voice_pwm(intent.pace), id) ? "已持续前进" : "车轮未就绪，持续前进未启动";
-    } else if (intent.type == INTENT_TRAVEL) {
-        nav_stop_continuous();
-        result = nav_travel_for_turn(intent.action, voice_pwm(intent.pace), id)
-            ? (intent.action == LEFT ? "左转后直走，遇障停" : "右转后直走，遇障停") : "转向未启动";
+        bool lock = intent.type == INTENT_MOTOR_LOCK;
+        control_stop(SRC_VOICE, lock);
+        if (lock) cue = motion_status().armed ? CUE_FAULT : CUE_LOCK;
+        result = "已停车";
     } else {
-        nav_stop_continuous();
-        if (start_voice_drive(intent, id, &result)) result = "动作已下发";
+        nav_prepare_voice_motion(id, intent.type == INTENT_SUSTAIN_FORWARD);
+        bool started;
+        if (intent.type == INTENT_SUSTAIN_FORWARD) {
+            started = nav_forward_for_turn(voice_pwm(intent.pace), id);
+            result = "已持续前进";
+        } else if (intent.type == INTENT_TRAVEL) {
+            started = nav_travel_for_turn(intent.action, voice_pwm(intent.pace), id);
+            result = intent.action == LEFT ? "左转后直走，遇障停" : "右转后直走，遇障停";
+        } else {
+            started = nav_voice_drive(intent.action, voice_pwm(intent.pace), intent.move, id) != 0;
+        }
+        if (!started) cue = drive_refusal(intent.action, intent.type == INTENT_DRIVE);
     }
     if (audio_turn_is_current(id)) {
+        if (cue) result = cue_text(cue);
         snapshot_hardware();
         report_intent(intent, parsed_locally);
         status(offline_recognized ? "local_command" : "silent_command", offline_recognized ? 0 : 200, text, result);
         if (offline_recognized) ESP_LOGI("voice_cmd", "%s: %s", intent_name(intent), result);
-        audio_offer_followup(id);
+        audio_reply(id, cue);
     }
 }
 
@@ -1805,23 +1727,23 @@ void cloud_local_voice_command(uint32_t id, voice_command_t command, voice_move_
             xSemaphoreGive(jobs_lock);
             if (queued) return;
         }
-        audio_offer_followup(id);
+        audio_reply(id, CUE_WAIT);
         return;
     }
-    execute_silent_motion((intent_t){
+    execute_motion((intent_t){
         .type = basic[command].type,
         .action = basic[command].action, .pace = PACE_CURRENT, .direct = true, .move = move,
     }, id, basic[command].text, true, true);
 }
 
-static void finish_silent_motion(intent_t intent, utterance_t *job, const char *text, bool parsed_locally)
+static void finish_motion(intent_t intent, utterance_t *job, const char *text, bool parsed_locally)
 {
     if (intent.type == INTENT_STOP || intent.type == INTENT_MOTOR_LOCK || esp_timer_get_time() - job->captured_at <= 12000000) {
-        execute_silent_motion(intent, job->id, text, false, parsed_locally);
+        execute_motion(intent, job->id, text, false, parsed_locally);
     } else {
         report_intent(intent, parsed_locally);
         status("silent_command", 200, text, "动作指令已过期");
-        audio_offer_followup(job->id);
+        audio_reply(job->id, CUE_REPEAT);
     }
 }
 
@@ -1856,12 +1778,11 @@ static void handle_volume_command(const utterance_t *job)
     intent_t intent = {.type = commands[index].relative ? INTENT_VOLUME_CHANGE : INTENT_VOLUME_SET,
                         .volume = commands[index].amount};
     if (!audio_turn_is_current(job->id)) return;
-    const local_clip_t *clip = NULL;
-    const char *reply = perform_local(intent, job->id, &clip);
+    cue_t cue = CUE_NONE;
+    const char *reply = perform_local(intent, job->id, &cue);
     report_intent(intent, true);
     status("local_command", 0, text, reply);
-    if (clip && network_ready() && speak_clip(clip, job->id)) finish_dialog(job->id);
-    else audio_offer_followup(job->id);
+    audio_reply(job->id, cue);
 }
 
 static void handle(utterance_t *job, char *reply)
@@ -1900,8 +1821,9 @@ static void handle(utterance_t *job, char *reply)
         const char *prompt = (const char *)job->data;
         report_intent((intent_t){.type = INTENT_CHAT}, true);
         intent_t parsed = parse_command(prompt, false);
-        const char *feedback = motion_feedback_reply(parsed.feedback);
-        if (feedback) {
+        if (parsed.feedback) {
+            cue_t cue = motion_feedback_cue(parsed.feedback);
+            const char *feedback = cue ? cue_text(cue) : "未执行行驶动作";
             report_intent(parsed, true);
             status("intent_done", 200, prompt, feedback);
             return;
@@ -1969,12 +1891,14 @@ static void handle(utterance_t *job, char *reply)
     intent_t parsed = parse_command(text, job->wake_detected);
     if (!job->wake_detected &&
         !job->stop_only && parsed.type == INTENT_CHAT && !parsed.feedback && !parsed.conflicting) {
-        intent_t direction = intent_direction_reply(text, clarify_turn, id, job->followup);
+        // Scheduling the question is not evidence the child heard it.
+        bool asked = clarify_turn && atomic_load(&playback_done) == clarify_turn;
+        intent_t direction = intent_direction_reply(text, asked ? clarify_turn : 0, id, job->followup);
         if (direction.direct) parsed = direction;
     }
     clarify_turn = 0;
     if (job->stop_only) {
-        if (parsed.type == INTENT_STOP || parsed.type == INTENT_MOTOR_LOCK) finish_silent_motion(parsed, job, text, true);
+        if (parsed.type == INTENT_STOP || parsed.type == INTENT_MOTOR_LOCK) finish_motion(parsed, job, text, true);
         audio_end_dialog(id);
         return;
     }
@@ -1984,66 +1908,51 @@ static void handle(utterance_t *job, char *reply)
         if (!audio_rewake_for_turn(id)) audio_offer_followup(id);
         return;
     }
-    if (parsed.feedback && current(id)) nav_stop_continuous();
-    const char *local = motion_feedback_reply(parsed.feedback);
-    if (parsed.needs_acoustic_forward && !job->acoustic_forward) {
+    if (parsed.feedback && current(id)) nav_prepare_voice_motion(id, false);
+    cue_t cue = motion_feedback_cue(parsed.feedback);
+    const char *local = cue ? cue_text(cue) : parsed.feedback ? "未执行行驶动作" : NULL;
+    bool conflicting_direction = job->acoustic_forward && (parsed.type == INTENT_TRAVEL ||
+        (parsed.type == INTENT_DRIVE && parsed.action != FORWARD));
+    if ((parsed.needs_acoustic_forward && !job->acoustic_forward) || conflicting_direction) {
         parsed = (intent_t){.type = INTENT_CHAT};
-        local = robot_config.wake_mode == VOICE_WAKE_EVERY_TURN ? "没听清，请唤醒我后说往前走。" : "没听清，请再说一次往前走。";
-    } else if (job->acoustic_forward && (parsed.type == INTENT_TRAVEL ||
-               (parsed.type == INTENT_DRIVE && parsed.action != FORWARD))) {
-        parsed = (intent_t){.type = INTENT_CHAT};
-        local = "方向没听清，请再说一次。";
+        cue = CUE_REPEAT;
+        local = cue_text(cue);
     }
-    if (!local && local_motion(parsed) && (parsed.direct || parsed.type == INTENT_STOP)) {
-        finish_silent_motion(parsed, job, text, true);
+    if (!local && local_motion(parsed) &&
+        (parsed.direct || parsed.type == INTENT_STOP || parsed.type == INTENT_MOTOR_LOCK)) {
+        finish_motion(parsed, job, text, true);
         return;
     }
     intent_t intent = parsed;
-    const local_clip_t *clip = NULL;
-    if (!local) local = perform_local(parsed, id, &clip);
+    if (!local) local = perform_local(parsed, id, &cue);
     if (local || parsed.direct) report_intent(parsed, true);
-    if (!local && parsed.direct) {
-        local = esp_timer_get_time() - job->captured_at > 12000000 ?
-            "等得有点久，你再叫我一次吧。" : perform(parsed, id);
-    }
+    if (!local && parsed.direct) local = perform(parsed, job, &cue);
     if (!local && intent_model_candidate(text, parsed)) {
         status("flash", 0, text, "");
         bool classified = chat(text, true, id, NULL, reply, ROVER_REPLY_BYTES, action, sizeof(action), pace, sizeof(pace));
         if (!current(id)) return;
         if (!classified) {
-            local = "刚才没听明白。你可以再说一次。";
+            cue = CUE_REPEAT;
+            local = cue_text(cue);
         } else {
             intent = intent_from_model(text, parsed, action, pace);
             report_intent(intent, false);
             if (local_motion(intent)) {
-                finish_silent_motion(intent, job, text, false);
+                finish_motion(intent, job, text, false);
                 return;
             }
-            if (intent.type != INTENT_CHAT) {
-                local = esp_timer_get_time() - job->captured_at > 12000000 ?
-                    "等得有点久，你再叫我一次吧。" : perform(intent, id);
-            }
+            if (intent.type != INTENT_CHAT) local = perform(intent, job, &cue);
         }
     }
-    if (!current(id)) return;
+    if (!audio_turn_is_current(id)) return;
     hardware_context_t hardware = snapshot_hardware();
     if (local) {
+        status("idle", 200, text, local);
+        if (audio_reply(id, cue) && cue == CUE_DIRECTION) clarify_turn = id;
         close_api_connection();
-        if (!audio_volume()) {
-            status("idle", 200, text, local);
-            audio_offer_followup(id);
-        } else if (clip) {
-            status("speaking", 0, text, local);
-            if (speak_clip(clip, id)) finish_dialog(id);
-        } else {
-            status("tts", 0, text, local);
-            bool played = parsed.feedback ? speak_local(local, id) : speak(local, id);
-            if (played && current(id) && parsed.feedback == MOTION_FEEDBACK_DIRECTION) clarify_turn = id;
-            if (played) finish_dialog(id);
-            else audio_recover_playback(id);
-        }
         return;
     }
+    if (!current(id)) return;
     status("flash", 0, text, "");
     if (stream_chat(text, id, true, &hardware, reply, ROVER_REPLY_BYTES)) {
         if (harness_add_turn(text, reply)) finish_dialog(id);

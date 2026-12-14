@@ -1,4 +1,5 @@
 #include "robot.h"
+#include "cues.h"
 #include "crash_trace.h"
 #include "cloud.h"
 #include "harness.h"
@@ -1198,7 +1199,11 @@ static bool control(const cJSON *json)
     if (!strcmp(cmd, "wake_feedback")) return audio_wake_feedback();
     if (!strcmp(cmd, "volume")) {
         int value = get_int(json, "value", -1);
-        return value >= 0 && value <= SPEAKER_MAX_VOLUME && network_change_volume(value, false, NULL);
+        if (value < 0 || value > SPEAKER_MAX_VOLUME) return false;
+        bool changed = value != audio_volume();
+        if (!network_change_volume(value, false, NULL)) return false;
+        if (changed && value) audio_volume_preview();
+        return true;
     }
     if (!strcmp(cmd, "listen") || !strcmp(cmd, "debug_asr")) {
         return audio_listen_once(!strcmp(cmd, "debug_asr"));

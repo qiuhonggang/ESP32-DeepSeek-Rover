@@ -1,4 +1,4 @@
-"""Check the four embedded wake replies, or rebuild them from the original voice takes."""
+"""Check all embedded speech takes and the actual speaker render path."""
 import argparse
 import ctypes
 import math
@@ -9,22 +9,12 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_REV = '633b4e4'
-# Fixed gains measured on the original takes, targeting -13.5 LUFS before the user's volume.
-MAKEUP_DB = (9.2, 12.1, 8.7, 7.6)
 RAW_INPUT = ['ffmpeg', '-nostdin', '-hide_banner', '-nostats',
              '-f', 's16le', '-ar', '16000', '-ac', '1', '-i', 'pipe:0']
 
 
-def master(raw, gain):
-    # A small presence boost for consonants, gentle compression and an oversampled
-    # look-ahead limiter. Compensate its delay to preserve the word and cue length.
-    filters = ('aresample=96000,equalizer=f=2400:t=q:w=0.9:g=2,'
-               'acompressor=threshold=0.12:ratio=2.5:attack=3:release=75:knee=3:detection=rms,'
-               f'volume={gain:.1f}dB,alimiter=limit=0.60:attack=4:release=60:level=0:latency=1,'
-               'aresample=16000')
-    cmd = [*RAW_INPUT, '-v', 'error', '-af', filters, '-f', 's16le', '-ar', '16000', '-ac', '1', 'pipe:1']
-    return subprocess.run(cmd, input=raw, capture_output=True, check=True).stdout
+def phrases():
+    return re.findall(r'CUE\(\w+, (\w+), "([^"]+)"\)', (ROOT / 'main/cues.def').read_text())
 
 
 def analyse(raw):
@@ -92,6 +82,9 @@ esp_err_t i2s_channel_write(i2s_chan_handle_t, const void *, size_t, size_t *, u
 
 
 def check_stream_queue(directory):
+    cloud = (ROOT / 'main/cloud.c').read_text()
+    (directory / 'stream_pump.inc').write_text(
+        cloud[cloud.index('static bool tts_stream_pump('):cloud.index('static bool flush_stream_text(')])
     (directory / 'esp_heap_caps.h').write_text('''#include <stddef.h>
 enum { MALLOC_CAP_SPIRAM = 1, MALLOC_CAP_8BIT = 2 };
 void *heap_caps_malloc(size_t, unsigned);
@@ -105,43 +98,71 @@ void heap_caps_free(void *);
     subprocess.run([binary], check=True)
 
 
+def check_commands(directory):
+    cloud = (ROOT / 'main/cloud.c').read_text()
+    sections = [('static cue_t motion_feedback_cue(', 'static const char *intent_name('),
+                ('static int voice_pwm(', 'static void finish_dialog('),
+                ('static bool local_motion(', 'void cloud_local_voice_command('),
+                ('static void handle_volume_command(', 'static void handle(')]
+    (directory / 'cue_commands.inc').write_text('\n'.join(
+        cloud[cloud.index(start):cloud.index(end, cloud.index(start))] for start, end in sections))
+    (directory / 'model_path.h').write_text('typedef struct models srmodel_list_t;\n')
+    binary = directory / 'cue_commands'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', str(directory),
+                    '-I', str(ROOT / 'main'), str(ROOT / 'tests/cue_commands.c'),
+                    '-o', str(binary)], check=True)
+    subprocess.run([binary], check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--regenerate', action='store_true', help='Write the original takes after mastering')
+    parser.add_argument('--firmware', type=Path, help='Check that the app image contains each PCM take exactly once')
     args = parser.parse_args()
+    if args.firmware:
+        check_firmware(args.firmware.read_bytes())
     with tempfile.TemporaryDirectory() as directory:
         scratch = Path(directory)
         check_i2s_writes(scratch)
         check_stream_queue(scratch)
-        check_files(args.regenerate, build_renderer(scratch))
+        check_commands(scratch)
+        check_files(build_renderer(scratch))
 
 
-def check_files(regenerate, render):
-    loudnesses = []
-    for num, gain in enumerate(MAKEUP_DB, 1):
-        rel = f'main/cues/wake_{num}.pcm'
-        source = subprocess.check_output(['git', '-C', str(ROOT), 'show', f'{SOURCE_REV}:{rel}'])
-        path = ROOT / rel
-        pcm = master(source, gain) if regenerate else path.read_bytes()
-        old_i, old_peak = analyse(source)
-        new_i, peak = analyse(pcm)
+def check_firmware(image):
+    cues = phrases()
+    for name, _ in cues:
+        pcm = (ROOT / 'main/cues' / (name + '.pcm')).read_bytes()
+        copies = image.count(pcm)
+        if copies != 1:
+            raise ValueError(f'{name}: expected one exact copy in the app image, found {copies}')
+    print(f'PASS {len(cues)} embedded voice clips match the source PCM byte for byte')
+
+
+def check_files(render):
+    cues = phrases()
+    names = {name for name, _ in cues}
+    folder = ROOT / 'main/cues'
+    assert len(names) == len(cues) and {p.stem for p in folder.glob('*.pcm')} == names | {'gamepad_paired'}
+    assert {n for n in names if n.startswith('wake_')} == {f'wake_{i}' for i in range(1, 5)}
+    for name, text in cues:
+        pcm = (folder / (name + '.pcm')).read_bytes()
+        level, peak = analyse(pcm)
         samples = [s[0] for s in struct.iter_unpack('<h', pcm)]
-        assert len(pcm) == len(source) and not pcm.startswith(b'RIFF'), rel
-        assert max(map(abs, samples)) < 32767 and abs(sum(samples) / len(samples)) < 16, rel
-        assert math.isclose(new_i, -13.5, abs_tol=0.3) and new_i >= old_i + 2.0, rel
-        assert peak <= -4.2 and peak <= old_peak, rel
-        assert not any(render(pcm, 0)), rel
-        old_out, old_out_peak = analyse(render(source, 41))
-        new_out, new_out_peak = analyse(render(pcm, 41))
-        assert new_out >= old_out + 1.8 and new_out_peak <= old_out_peak + 0.1, rel
-        _, max_out_peak = analyse(render(pcm, 75))
-        assert max_out_peak < -5.0, rel
-        if regenerate:
-            path.write_bytes(pcm)
-        loudnesses.append(new_i)
-        print(f'{path.name}  {len(samples)} samples  {old_i:.1f} -> {new_i:.1f} LUFS, '
-              f'{old_peak:.1f} -> {peak:.1f} dBTP; volume 41: {old_out:.1f} -> {new_out:.1f} LUFS')
-    assert max(loudnesses) - min(loudnesses) <= 0.5
+        wake = name.startswith('wake_')
+        assert not pcm.startswith(b'RIFF') and 0.4 <= len(pcm)/32000 <= (1.05 if wake else 2.0), name
+        assert max(map(abs, samples)) < 32767 and abs(sum(samples)/len(samples)) < 16, name
+        assert max(abs(samples[0]), abs(samples[-1])) < 80, name
+        # Match the level of spoken Stella answers. Allow the limiter to
+        # attenuate transients without forcing a high gain on quieter vowels.
+        target, tolerance = (-17.0, 0.4) if wake else (-18.5, 1.1)
+        assert math.isclose(level, target, abs_tol=tolerance) and peak <= -4.2, name
+        assert not any(render(pcm, 0)), name
+        volume_41, _ = analyse(render(pcm, 41))
+        _, max_out_peak = analyse(render(pcm, 100))
+        assert max_out_peak <= -3.0, (name, max_out_peak)
+        assert abs(volume_41 - level - 20 * math.log10(0.41)) < 1.0, (name, volume_41, level)
+        print(f'{name} {text} {len(pcm)/32000:.3f}s {level} LUFS {peak} dBTP, 41% {volume_41} LUFS 100% {max_out_peak} dBTP')
+    print(f'PASS {len(cues)} mastered Mandarin cues, mute, loudness, true peak and rendered headroom')
 
 
 if __name__ == '__main__':

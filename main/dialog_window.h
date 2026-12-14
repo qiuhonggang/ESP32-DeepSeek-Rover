@@ -45,8 +45,14 @@ static inline void voice_noise_sample(voice_noise_t *noise, int rms)
 {
     unsigned bin = rms / VOICE_NOISE_BIN_RMS;
     if (bin >= VOICE_NOISE_BINS) bin = VOICE_NOISE_BINS - 1;
-    if (noise->count == VOICE_NOISE_FRAMES) --noise->bins[noise->frames[noise->next]];
-    else ++noise->count;
+    if (noise->count == VOICE_NOISE_FRAMES) {
+        unsigned oldest = noise->frames[noise->next];
+        if (oldest == bin) {
+            noise->next = (noise->next + 1) % VOICE_NOISE_FRAMES;
+            return; // Same histogram and percentile.
+        }
+        --noise->bins[oldest];
+    } else ++noise->count;
     noise->frames[noise->next] = bin;
     noise->next = (noise->next + 1) % VOICE_NOISE_FRAMES;
     ++noise->bins[bin];

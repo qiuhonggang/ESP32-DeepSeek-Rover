@@ -1,3 +1,11 @@
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/cues.def")
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/cues.def" cue_lines REGEX "^CUE\\(")
+set(cue_files "cues/gamepad_paired.pcm")
+foreach(line IN LISTS cue_lines)
+    string(REGEX MATCH "^CUE\\([A-Z0-9_]+, ([a-z0-9_]+)," match "${line}")
+    list(APPEND cue_files "cues/${CMAKE_MATCH_1}.pcm")
+endforeach()
+
 idf_component_register(SRCS "main.c" "rover_store.c" "motion.c" "drive.c" "audio.c" "acoustics.c"
                             "wake_words.c" "voice_commands.c" "network.c" "network_config.c" "wifi_order.c" "cloud.c" "harness.c" "audio_wire.c"
                             "rover_control.c" "nav.c" "grid.c" "intent.c" "local_tts.c" "tts_text.c" "tts_pcm_queue.c" "gamepad.c" "gamepad_store.c" "gamepad_input.c"
@@ -5,10 +13,7 @@ idf_component_register(SRCS "main.c" "rover_store.c" "motion.c" "drive.c" "audio
     PRIV_REQUIRES esp_driver_gpio esp_driver_i2s esp_driver_ledc esp_timer esp_wifi
                   esp_event esp_netif esp_http_server esp_http_client nvs_flash lwip
                   esp_hw_support bootloader_support esp_partition mbedtls esp-sr cjson bluepad32 btstack
-    EMBED_FILES "cues/wake_1.pcm" "cues/wake_2.pcm" "cues/wake_3.pcm" "cues/wake_4.pcm"
-                "cues/reply_lock.pcm" "cues/reply_soft.pcm" "cues/reply_loud.pcm"
-                "cues/reply_volume.pcm" "cues/reply_slow.pcm" "cues/reply_fast.pcm"
-                "cues/reply_normal.pcm" "cues/reply_bye.pcm" "cues/gamepad_paired.pcm")
+    EMBED_FILES ${cue_files})
 
 if(ROVER_CRASH_TRACE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ROVER_CRASH_PROBE=1)
