@@ -114,6 +114,18 @@ static inline int voice_capture_gate(const voice_noise_t *noise, int configured,
     return threshold > configured ? threshold : configured;
 }
 
+// A short safety command has less headroom above motor noise than ordinary
+// conversation. Only a VAD-positive stop probe may use this lower threshold.
+static inline int voice_stop_gate(const voice_noise_t *noise, int configured)
+{
+    int margin = noise->rms / 16;
+    if (margin < 40) margin = 40;
+    int gate = noise->rms + margin;
+    int minimum = configured * 3 / 4;
+    if (minimum < 160) minimum = 160;
+    return gate > minimum ? gate : minimum;
+}
+
 typedef struct {
     int voiced_ms, gap_ms;
 } dialog_voice_t;
@@ -283,8 +295,85 @@ static inline int dialog_recent_floor(const dialog_room_t *room, unsigned block_
 static inline bool dialog_extends_question(int rms, int peak, int recent_floor)
 {
     int threshold = recent_floor * 7 / 4 + 16;
+    // Sparse bursts leave the lower room percentile almost unchanged.
+    // Compare them with the current question, bounding the effect of a pop.
+    int relative = peak > 3072 ? 768 : peak / 4;
+    if (threshold < relative) threshold = relative;
     if (threshold > peak / 2) threshold = peak / 2;
     return rms >= threshold;
+}
+
+// A follow-up may get quieter after a pause. A sustained soft syllable
+// extends it too, but isolated 32–64 ms background bursts do not.
+typedef struct {
+    int quiet_ms, run_ms, quiet_room_ms, gap_ms, gaps;
+    int previous_rms, speech_rms;
+    uint16_t recent, prominent;
+    int age_ms, dips;
+    uint64_t near_history, voice_history;
+} question_tail_t;
+
+static inline void dialog_question_step(question_tail_t *tail, bool voice, bool clear,
+                                        int level, int block_ms)
+{
+    tail->recent = (tail->recent << 1) | (unsigned)voice;
+    tail->run_ms = voice ? tail->run_ms + block_ms : 0;
+    // Establish the question's own level from adjacent speech frames.
+    // Neither an isolated pop nor a louder earlier wake sets this reference.
+    int paired = level < tail->previous_rms ? level : tail->previous_rms;
+    if (voice && paired > tail->speech_rms) tail->speech_rms = paired;
+    tail->previous_rms = voice ? level : 0;
+    int near = tail->speech_rms * 3 / 5;
+    if (near > 1600) near = 1600;
+    tail->prominent = (tail->prominent << 1) | (unsigned)(voice && level >= near);
+    // Keep weak words separated by short consonant gaps. Both frame sizes
+    // cover the same 256 ms lookback.
+    unsigned mask = block_ms == 32 ? 0xff : 0xffff;
+    bool sustained = __builtin_popcount(tail->recent & mask) * block_ms >= 128;
+    bool resumed = clear && (tail->quiet_ms < 128 || tail->run_ms >= 64);
+    if (voice && (sustained || resumed)) tail->quiet_ms = 0;
+    else tail->quiet_ms += block_ms;
+
+    // In chatter the VAD can stay active about half the time. Look for
+    // another distinct syllable, or sustained quieter speech. In quiet
+    // rooms retain the more permissive path even for broken-up soft words.
+    // A TV or second talker can alternate loud syllables and pauses.
+    // A single loud pair must not erase an entire second of pause evidence.
+    tail->age_ms += block_ms;
+    bool nearby = voice && level >= near;
+    tail->near_history = (tail->near_history << 1) | (unsigned)nearby;
+    tail->voice_history = (tail->voice_history << 1) | (unsigned)voice;
+    bool distinct = __builtin_popcount(tail->prominent & mask) * block_ms >= 64;
+    bool steady = __builtin_popcount(tail->recent & mask) * block_ms >= 224;
+    tail->gap_ms = voice ? 0 : tail->gap_ms + block_ms;
+    if (tail->gap_ms == 128) ++tail->dips;
+    if (distinct || steady) tail->quiet_room_ms = tail->gaps = 0;
+    else {
+        tail->quiet_room_ms += block_ms;
+        if (tail->gap_ms == 96) ++tail->gaps;
+    }
+}
+
+static inline bool dialog_chatter_endpoint(const question_tail_t *tail, int ambient)
+{
+    // The room can get busy after the wake. Require repeated gaps then,
+    // so a softer continuous word never hits a fixed utterance deadline.
+    return tail->quiet_room_ms >= 800 && tail->gap_ms >= 64 &&
+           (ambient >= 224 || tail->gaps >= 2);
+}
+
+static inline bool dialog_busy_pause(const question_tail_t *tail, int block_ms)
+{
+    // Use only on non-driving cloud questions after a real pause. A
+    // continuous voice or a single pause in softer speech stays open.
+    if (tail->age_ms < 1536 || tail->speech_rms < 480 || tail->dips < 3 ||
+        tail->gap_ms < 128) return false;
+    uint64_t mask = block_ms == 32 ? UINT32_MAX : UINT64_MAX;
+    int near_ms = __builtin_popcountll(tail->near_history & mask) * block_ms;
+    int voice_ms = __builtin_popcountll(tail->voice_history & mask) * block_ms;
+    if (near_ms <= 128 && voice_ms <= 608) return true;
+    return tail->age_ms >= 3008 && tail->gap_ms >= 224 &&
+           near_ms <= 256 && voice_ms <= 576;
 }
 
 static inline int dialog_onset_noise(int recent, int ambient, int caller, int64_t elapsed_us)
@@ -372,7 +461,10 @@ static inline void dialog_wake_step(wake_tail_t *tail, wake_evidence_t evidence,
     }
     tail->run_ms += block_ms;
     if (evidence == WAKE_CLEAR_SPEECH) tail->clear_ms += block_ms;
-    if ((tail->run_ms >= 128 && tail->clear_ms >= 96) || tail->run_ms >= 192)
+    // WakeNet can fire before the final “智” has finished. Require
+    // evidence beyond that tail, without discarding any of its PCM.
+    if (tail->elapsed_ms >= 256 &&
+        ((tail->run_ms >= 160 && tail->clear_ms >= 96) || tail->run_ms >= 192))
         tail->continued = true;
     if (tail->continued && tail->run_ms >= 64) tail->quiet_ms = 0;
 }

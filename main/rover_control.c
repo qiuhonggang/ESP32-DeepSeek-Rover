@@ -1,4 +1,5 @@
 #include "rover_control.h"
+#include "crash_trace.h"
 #include "nav.h"
 #include "network_config.h"
 #include <limits.h>
@@ -76,7 +77,7 @@ static void stop_locked(bool disarm)
 
 static bool arm_locked(motion_source_t source, int64_t received_at)
 {
-    bool allowed = control_motion_available_locked() && nav_idle_locked();
+    bool allowed = !trace_recovery_mode() && control_motion_available_locked() && nav_idle_locked();
     if (source == SRC_GAMEPAD) {
         allowed = allowed && received_at > invalidated_at &&
                   drive_input_fresh(esp_timer_get_time(), received_at + DRIVE_PAD_LEASE_US);
@@ -105,11 +106,19 @@ void control_stop(motion_source_t source, bool disarm)
     control_unlock();
 }
 
-void control_voice_capture(void)
+bool control_voice_capture(bool explicit_wake)
 {
     control_lock();
-    if (control_motion_available_locked() && !nav_continuous_active()) nav_stop_locked(false);
+    // A confirmed wake cancels the plan, even between two turns of a roam.
+    // Do not steal a held manual control or brake on speculative VAD alone.
+    bool stop = control_motion_available_locked() && (explicit_wake || !nav_continuous_active()) &&
+                (!nav_idle_locked() || motion_status().result == MOTION_RUNNING);
+    if (stop) {
+        if (explicit_wake) stop_locked(false);
+        else nav_stop_locked(false);
+    }
     control_unlock();
+    return stop;
 }
 
 void control_wifi_lost(void)
@@ -295,7 +304,8 @@ void control_gamepad_release(uint32_t ticket)
 
 void control_tick_locked(void)
 {
-    if (startup_arm_pending && network_config_trusted() && (network_wifi_up() || audio_local_commands_ready()) && motion_arm(true)) {
+    if (startup_arm_pending && !trace_recovery_mode() && network_config_trusted() &&
+        (network_wifi_up() || audio_local_commands_ready()) && motion_arm(true)) {
         startup_arm_pending = false;
     }
     if (!remote.source) return;

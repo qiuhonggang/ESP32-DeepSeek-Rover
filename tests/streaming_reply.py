@@ -46,21 +46,21 @@ source = r'''
 #define esp_err_to_name(x) "mock"
 #define esp_http_client_get_errno(x) 0
 #define ESP_ERR_HTTP_EAGAIN 37
-#define PCM_TTS_TAIL_SAMPLES 8
-#define PCM_TTS_INPUT_RATE 24000
+#include "audio_wire.h"
+#include "tts_pcm_queue.h"
 #define CLOUD_HOLD_SAMPLES (16000 * 6)
 typedef int BaseType_t;
 typedef int SemaphoreHandle_t;
-typedef struct { bool has_partial; } pcm_resampler_t;
+
 typedef struct { int unused; } hardware_context_t;
 typedef struct { const char *data; size_t length; } part_t;
 typedef struct { void *client; int http_status; bool upload_failed; } post_t;
 typedef struct {
     atomic_bool failed, connected, finished, input_finished;
-    atomic_uint pcm_bytes;
+    atomic_uint pcm_bytes, first_pcm_at, fault;
     SemaphoreHandle_t pcm_lock;
     bool pcm_closed;
-    int pcm;
+    tts_pcm_queue_t pcm;
 } tts_stream_t;
 enum { TTS_DEEPSEEK_WS, TTS_DEEPSEEK_HTTP };
 static struct { bool tts_local; const char *voice; char api_key[12]; } robot_config = { .voice = "stella" };
@@ -72,10 +72,17 @@ static int retired_tts;
 enum scenario {
     SUCCESS, FLASH_SLOW, FLASH_LENGTH, FLASH_FILTER, FLASH_TIMEOUT, FLASH_EOF,
     WS_FAIL_AFTER_AUDIO, WS_FAIL_BEFORE_AUDIO, WS_STALL, WS_PLAYER_FAILED, WS_CANCELLED,
-    HTTP_CUT_ONCE, HTTP_CUT_TWICE, HTTP_STALL, HTTP_TRICKLE, WS_TRICKLE, STORY, USAGE_TAIL,
+    HTTP_CUT_ONCE, HTTP_CUT_TWICE, HTTP_STALL, HTTP_TRICKLE, WS_TRICKLE, STORY, USAGE_TAIL, WS_IDENTICAL, WS_DIFFERENT, WS_WRAP, WS_SHORT,
 };
 static enum scenario scenario;
 static tts_stream_t socket_state;
+enum { WS_IO=1, WS_CLOSE, WS_DISCONNECT, WS_STARVED, WS_STALL_TIMEOUT, WS_SEND };
+static void tts_socket_fail(tts_stream_t *stream, unsigned why)
+{ atomic_store(&stream->fault, why); atomic_store(&stream->failed, true); }
+enum { PREFIX_BYTES = 307088, REPLY_BYTES = 319968 };
+static uint8_t wave[REPLY_BYTES];
+static int16_t actual[REPLY_BYTES/3 + 64], expected[REPLY_BYTES/3 + 64];
+static size_t samples_seen, clears;
 static int64_t simulated_us;
 static unsigned fallbacks;
 static unsigned read_count, http_requests, http_reads, recovered, audio_end;
@@ -160,11 +167,13 @@ static int esp_http_client_read(void *client, char *buffer, size_t capacity)
             return -ESP_ERR_HTTP_EAGAIN;
         }
         bool cut = (scenario == HTTP_CUT_ONCE && http_requests == 1) || scenario == HTTP_CUT_TWICE;
-        unsigned target = cut ? 20097 : 12;
+        unsigned target = cut ? 20097 : scenario == WS_SHORT ? 20000 :
+                          scenario >= WS_IDENTICAL ? REPLY_BYTES : 12;
         if (http_reads < target) {
             unsigned bytes = target - http_reads;
             if (bytes > capacity) bytes = capacity;
-            memset(buffer, 0, bytes);
+            if (scenario >= WS_IDENTICAL) memcpy(buffer, wave + http_reads, bytes);
+            else memset(buffer, 0, bytes);
             http_reads += bytes;
             return (int)bytes;
         }
@@ -248,28 +257,46 @@ static bool tts_stream_pump(tts_stream_t *stream, uint32_t id, size_t text_bytes
             atomic_store(&playback_failed, id);
             return false;
         }
-        if (scenario == WS_FAIL_AFTER_AUDIO || scenario == WS_FAIL_BEFORE_AUDIO) return false;
+        if (scenario >= WS_IDENTICAL) {
+            stream->pcm.capacity = 307200;
+            stream->pcm.data = malloc(stream->pcm.capacity);
+            assert(stream->pcm.data);
+            memcpy(stream->pcm.data, wave, stream->pcm.capacity);
+            if (scenario == WS_DIFFERENT) stream->pcm.data[200001] ^= 67;
+            *consumed = PREFIX_BYTES;
+            samples_seen = pcm_resample_24_to_16(resampler, stream->pcm.data, PREFIX_BYTES,
+                                                actual, sizeof(actual)/sizeof(*actual));
+            atomic_store(&stream->pcm_bytes, scenario == WS_WRAP ? 307202 : 307200);
+            return false;
+        }
+        if (scenario == WS_FAIL_AFTER_AUDIO || scenario == WS_FAIL_BEFORE_AUDIO) {
+            tts_socket_fail(stream, WS_IO);
+            return false;
+        }
         if (scenario != WS_STALL) atomic_store(&stream->finished, true);
     }
     return true;
 }
 static bool enqueue_pcm(uint32_t id, const int16_t *buffer, size_t count)
-{ (void)id; (void)buffer; (void)count; return true; }
-static size_t pcm_resample_24_to_16(pcm_resampler_t *state, const uint8_t *pcm, size_t bytes,
-                                     int16_t *out, size_t capacity)
-{ (void)pcm; assert(bytes / 3 <= capacity); state->has_partial = bytes & 1;
-  memset(out, 0, bytes / 3 * 2); return bytes / 3; }
-static size_t pcm_resampler_finish_16(pcm_resampler_t *state, int16_t *tail) { (void)state; (void)tail; return 0; }
+{
+    assert(current(id));
+    if (scenario >= WS_IDENTICAL) {
+        assert(samples_seen + count <= sizeof(actual)/sizeof(*actual));
+        memcpy(actual + samples_seen, buffer, count * sizeof(*actual));
+        samples_seen += count;
+    }
+    return true;
+}
 static void audio_end_play(uint32_t id) { assert(id == 1); ++audio_end; }
 static bool finish_playback(uint32_t id) { audio_end_play(id); return id == 1; }
 static bool speak_local(const char *reply, uint32_t id)
 { assert(current(id) && *reply); ++fallbacks; return true; }
-static bool audio_prepare_playback_retry(uint32_t id) { return current(id); }
+static bool audio_prepare_playback_retry(uint32_t id) { ++clears; samples_seen = 0; return current(id); }
 static bool audio_begin_cloud_play(uint32_t id, bool websocket, bool brief) { (void)brief; (void)websocket; return current(id); }
 static void audio_recover_playback(uint32_t id) { assert(id == 1); ++recovered; }
 static void xSemaphoreTake(SemaphoreHandle_t mutex, int timeout) { (void)mutex; (void)timeout; }
 static void xSemaphoreGive(SemaphoreHandle_t mutex) { (void)mutex; }
-static void tts_pcm_clear(int *pcm) { (void)pcm; }
+void tts_pcm_clear(tts_pcm_queue_t *pcm) { free(pcm->data); *pcm = (tts_pcm_queue_t){0}; }
 static int xQueueSend(int queue, void *value, int delay) { (void)queue; (void)value; (void)delay; return pdTRUE; }
 '''
 checks = r'''
@@ -280,7 +307,9 @@ static void reset(enum scenario test)
     connects = url_changes = 0;
     stale = lose_headers = http_reused = asr_reused = false;
     first_submit = 0;
+    clears = samples_seen = 0;
     releases = 0;
+    ws_retry_after_us = 0;
     scenario = test;
     rendered = cancelled = false;
     simulated_us = fallbacks = read_count = audio_end = http_requests = recovered = 0;
@@ -300,6 +329,12 @@ static bool run(enum scenario test, char *reply, size_t size)
 int main(void)
 {
     char reply[sizeof(submitted)];
+    assert(!ws_ready_to_release(36, 76800, 1000));
+    assert(!ws_ready_to_release(72, 76799, 1000));
+    assert(!ws_ready_to_release(72, 76800, 1351));
+    assert(!ws_ready_to_release(73, 76800, 1000));
+    assert(ws_ready_to_release(72, 76800, 1350));
+    puts("PASS fast WS release requires final medium text, 1.6s queued and faster than real time");
     reset(STORY);
     assert(stream_chat("讲个故事", 1, true, NULL, reply, sizeof(reply)));
     assert(releases == 1);
@@ -340,6 +375,20 @@ int main(void)
     assert(!run(FLASH_EOF, reply, sizeof(reply)) && !strcmp(last_phase, "flash_stream_incomplete") && !http_requests);
     assert(run(WS_FAIL_AFTER_AUDIO, reply, sizeof(reply)) && rendered && !strcmp(reply, submitted) &&
            http_requests == 1 && atomic_load(&tts_retried));
+    assert(ws_retry_after_us > simulated_us);
+    int64_t resume = ws_retry_after_us;
+    reset(SUCCESS);
+    ws_retry_after_us = resume;
+    assert(stream_chat("test", 1, false, NULL, reply, sizeof(reply)));
+    assert(http_requests == 1 && !first_submit && !atomic_load(&tts_retried) && !clears);
+    reset(SUCCESS);
+    ws_retry_after_us = simulated_us = resume;
+    assert(stream_chat("test", 1, false, NULL, reply, sizeof(reply)));
+    assert(first_submit && !http_requests);
+    assert(ws_starved(84, 96000, 5000) && !ws_starved(72, 96000, 5000));
+    assert(!ws_starved(84, 96000, 4900) && !ws_starved(84, 121000, 5000));
+    assert(!ws_starved(84, 307200, 28000));
+    puts("PASS stream I/O failure uses HTTP first for the next turn, restores WS, protects long stories and trickling startup");
     assert(run(WS_FAIL_BEFORE_AUDIO, reply, sizeof(reply)) && !rendered && http_requests == 1);
     assert(run(WS_STALL, reply, sizeof(reply)) && simulated_us >= TTS_SHORT_IDLE_US &&
            simulated_us < TTS_AUDIO_IDLE_US && !http_requests && fallbacks == 1);
@@ -363,6 +412,18 @@ int main(void)
     assert(!run(WS_PLAYER_FAILED, reply, sizeof(reply)) && !strcmp(last_phase, "tts_playback_error") && !http_requests);
     assert(!run(WS_CANCELLED, reply, sizeof(reply)) && !http_requests);
 
+    for (size_t i = 0; i < sizeof(wave); ++i) wave[i] = (uint8_t)(i * 137u + i/3);
+    pcm_resampler_t state = {0};
+    size_t n = pcm_resample_24_to_16(&state, wave, sizeof(wave), expected, sizeof(expected)/sizeof(*expected));
+    n += pcm_resampler_finish_16(&state, expected+n);
+    assert(n > 100000);
+    for (int mode = WS_IDENTICAL; mode <= WS_WRAP; ++mode) {
+        assert(run(mode, reply, sizeof(reply)) && http_requests == 1 && !fallbacks && audio_end == 1);
+        assert(clears == (mode != WS_IDENTICAL) && samples_seen == n);
+        assert(!memcmp(actual, expected, n*sizeof(*actual)));
+    }
+    assert(run(WS_SHORT, reply, sizeof(reply)) && !audio_end && fallbacks == 1 && clears == 1);
+    puts("PASS socket cut at 307200 B, 307088 B consumed: identical prefix resumes sample-exactly; new voice, ring wrap and incomplete retry handled");
     reset(HTTP_CUT_ONCE);
     assert(speak_http("固定测试文字。", 1, true) && http_requests == 2 && atomic_load(&tts_retried));
     reset(HTTP_CUT_TWICE);
@@ -380,7 +441,7 @@ with tempfile.TemporaryDirectory(prefix="rover-tts-check-") as temporary:
     subprocess.run(
         [*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-D_POSIX_C_SOURCE=200809L", "-Wall", "-Wextra", "-Werror",
          *shlex.split(os.getenv("CFLAGS", "")), "-I", repo / "main", "-I", cjson, "-x", "c", "-", cjson / "cJSON.c",
-         repo / "main/tts_text.c", "-o", binary],
+         repo / "main/tts_text.c", repo / "main/audio_wire.c", "-o", binary],
         input=source + "\n" + limits + "\n" + posts + reason + http_tts + body + checks, text=True, check=True,
     )
     subprocess.run([binary], check=True)

@@ -32,6 +32,8 @@ static atomic_int asr_ms, asr_preprocess_ms, asr_audio_bytes, asr_audio_hz, asr_
 static atomic_int asr_upload_ms, asr_headers_ms, first_play_ms, tts_ws_ms, http_reused;
 static atomic_int endpoint_ms, queue_ms, intent_ms;
 static atomic_bool asr_reused;
+static uint8_t *reserved_pcm;
+static atomic_uint pcm_fallbacks;
 static atomic_int prompt_tokens, completion_tokens, cached_tokens, voice_pace;
 #define uxTaskGetStackHighWaterMark(task) (task)
 const char *voice_pace_name(voice_pace_t pace) { (void)pace; return "normal"; }
@@ -83,7 +85,12 @@ static void esp_netif_get_ip_info(int netif, esp_netif_ip_info_t *ip) {
     (void)netif; *ip = (esp_netif_ip_info_t){.ip.octet = {192, 168, 1, 9}};
 }
 static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) { ++wifi_reads; strcpy(ap->ssid, "test"); return ESP_OK; }
-audio_status_t audio_status(bool full) { ++audio_reads; return (audio_status_t){.speech_rms=full, .command_queue_overruns=7, .boot_reason="brownout", .rx_age_ms=13, .tx_age_ms=17, .soft_followups=2}; }
+audio_status_t audio_status(bool full) {
+    ++audio_reads;
+    return (audio_status_t){.speech_rms=full, .command_queue_overruns=7, .boot_reason="brownout",
+        .rx_age_ms=13, .tx_age_ms=17, .soft_followups=2,
+        .voice_stop={.result="local",.at_ms=14000,.peak_rms=690,.gate_rms=664,.candidate=5,.score=90}};
+}
 void motion_read_wheel_pwm(int pwm[4]) { ++wheel_reads; memset(pwm, 0, 4 * sizeof(*pwm)); }
 const char *gamepad_status(void) { return "waiting"; }
 const char *gamepad_drive_status(void) { return "ready"; }
@@ -203,6 +210,8 @@ int main(int argc, char **argv)
             bool detail = !strcmp(view,"voice_detail");
             assert(cloud && !nav && has(cloud,"reply") && has(s,"mic_rms"));
             assert(has(cloud,"first_play_ms") == detail && has(s,"command_queue_overruns") == detail);
+            assert(has(s,"voice_stop_result") == detail && has(s,"voice_stop_score") == detail);
+            if (detail) assert(item(s,"voice_stop_peak")->valueint == 690 && item(s,"voice_stop_gate")->valueint == 664);
             assert(has(cloud,"endpoint_ms") == detail && has(cloud,"queue_ms") == detail);
             assert(has(cloud,"intent_ms") == detail && has(cloud,"asr_connect_ms") == detail);
             assert(has(cloud,"asr_reused") == detail);

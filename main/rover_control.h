@@ -4,7 +4,7 @@
 void control_start(void);
 bool control_arm(motion_source_t source, int64_t received_at);
 void control_stop(motion_source_t source, bool disarm);
-void control_voice_capture(void);
+bool control_voice_capture(bool explicit_wake);
 void control_wifi_lost(void);
 
 bool control_enter_provisioning(void);

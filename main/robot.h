@@ -66,7 +66,14 @@ typedef struct {
 } motion_status_t;
 
 typedef struct {
+    const char *result;
+    uint32_t turn, at_ms;
+    int peak_rms, gate_rms, candidate, score;
+} voice_stop_status_t;
+
+typedef struct {
     int mic_rms, speech_rms, focus_rms, speaker_pcm_peak;
+    voice_stop_status_t voice_stop;
     const char *boot_reason;
     uint32_t up_ms, rx_age_ms, tx_age_ms, soft_followups;
     uint32_t i2s_rx_errors, i2s_tx_errors, i2s_tx_queue_overruns, i2s_rx_queue_overruns;
@@ -165,6 +172,7 @@ bool audio_prepare_playback_retry(uint32_t id);
 void audio_offer_followup(uint32_t id);
 void audio_recover_playback(uint32_t id);
 void audio_end_dialog(uint32_t id);
+void audio_stop_result(uint32_t id, const char *result);
 bool audio_test_tone(void);
 bool audio_wake_feedback(void);
 void audio_gamepad_paired(void);
@@ -192,8 +200,11 @@ asr_window_t pcm_asr_window(const int16_t *pcm, size_t samples, int room_rms);
 
 enum { PCM_GAIN_DEFAULT_Q8 = 416 };
 void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8);
+void pcm_reduce_floor(int16_t *pcm, size_t count, int level, int noise_rms, unsigned *cut);
 void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms);
+void pcm_raise_keyword(int16_t *pcm, size_t count, int floor_rms, unsigned *recent);
 void network_load_config(void);
+void network_prepare(void);
 void network_start(void);
 bool network_ready(void);
 bool network_wifi_up(void);

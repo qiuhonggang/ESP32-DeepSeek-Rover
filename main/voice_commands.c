@@ -46,7 +46,10 @@ static const struct {
     {VOICE_CMD_STOP, "ting zhi", STOP},
     {VOICE_CMD_STOP, "ting xia", STOP},
     {VOICE_CMD_STOP, "ting xia lai", STOP},
+    {VOICE_CMD_STOP, "ting yi xia", STOP},
+    {VOICE_CMD_STOP, "ting zhu", STOP},
     {VOICE_CMD_STOP, "kuai ting", STOP},
+    {VOICE_CMD_STOP, "kuai ting xia", STOP},
     {VOICE_CMD_STOP, "kuai ting xia lai", STOP},
     {VOICE_CMD_STOP, "kuai ting xia ya", STOP},
     {VOICE_CMD_STOP, "ting yi xia ba", STOP},
@@ -54,6 +57,8 @@ static const struct {
     {VOICE_CMD_STOP, "ting ting ting", STOP},
     {VOICE_CMD_STOP, "ting che ting che", STOP},
     {VOICE_CMD_STOP, "bie zou la", STOP},
+    {VOICE_CMD_STOP, "bie dong", STOP},
+    {VOICE_CMD_STOP, "bu yao dong", STOP},
     {VOICE_CMD_STOP, "ting zhi tan suo", STOP},
     {VOICE_CMD_STOP, "jie shu tan suo", STOP},
     {VOICE_CMD_STOP, "bie zou le", STOP},
@@ -81,6 +86,11 @@ static const struct {
     {VOICE_CMD_MAX_VOLUME, "yin liang zui da", STOP},
     // Let common questions and negations compete with short motor phrases.
     // These hits go through ordinary speech recognition, without moving.
+    {VOICE_CMD_NON_MOTION, "bu yao ting che", STOP},
+    {VOICE_CMD_NON_MOTION, "bie ting che", STOP},
+    {VOICE_CMD_NON_MOTION, "bie ting", STOP},
+    {VOICE_CMD_NON_MOTION, "bu yao ting", STOP},
+    {VOICE_CMD_NON_MOTION, "ting che chang", STOP},
     {VOICE_CMD_NON_MOTION, "qian jing", STOP},
     {VOICE_CMD_NON_MOTION, "qian jin ma", STOP},
     {VOICE_CMD_NON_MOTION, "wang qian zou ma", STOP},
@@ -127,7 +137,7 @@ static int chunk, used;
 static int16_t input[1024] __attribute__((aligned(16)));
 typedef struct {
     unsigned generation, sequence, voiced_ms;
-    bool quiet_focus;
+    bool quiet_focus, background;
     int16_t pcm[MAX_FRAME];
 } command_frame_t;
 
@@ -160,15 +170,17 @@ bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_f
     }
     if (esp_mn_commands_update()) goto fail_commands;
     frame_samples = samples;
-    // Hold a full retained window plus 800 ms of scheduling headroom. The queue
+    // Keep history plus 2 s of headroom for worst-case model stalls. The queue
     // copies each frame, so the microphone can immediately reuse its buffers.
-    unsigned live_frames = (SAMPLE_RATE * 800 / 1000 + samples - 1) / samples;
+    unsigned live_frames = (SAMPLE_RATE * 2 + samples - 1) / samples;
     frames = xQueueCreateWithCaps(history_frames + live_frames,
                                   offsetof(command_frame_t, pcm) + samples * sizeof(int16_t),
                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!frames) goto fail_commands;
+    // During speech, CPU1 is busy with live I2S, WakeNet and VAD. The
+    // queued decoder can run on CPU0 before the ASR upload, below Wi-Fi.
     if (xTaskCreatePinnedToCoreWithCaps(command_worker, "voice_cmd", 12288, NULL, 5, &worker,
-                                        1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                                        0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         vQueueDeleteWithCaps(frames);
         frames = NULL;
         goto fail_commands;
@@ -206,6 +218,29 @@ static bool phrase_matches(const char *recognized, const char *pinyin)
     }
     while (*recognized == ' ') ++recognized;
     return *recognized == 0;
+}
+
+// A strong graph hit for 停车 with just the final syllable obscured.
+// Never accept a prefix, a longer sentence, negation, or a close rival.
+// The capture owner may use this hint only while driving, never for starts.
+static bool stop_variant(const esp_mn_results_t *match)
+{
+    if (match->command_id[0] != VOICE_CMD_STOP || !(match->prob[0] >= 0.85f && match->prob[0] <= 1.0f) ||
+        !phrase_matches(match->string, "ting che")) return false;
+    const char *raw = match->raw_string;
+    while (*raw == ' ') ++raw;
+    if (strncmp(raw, "ting ", 5)) return false;
+    raw += 5;
+    while (*raw == ' ') ++raw;
+    size_t n = strspn(raw, "abcdefghijklmnopqrstuvwxyz");
+    if (n < 2 || n > 6 || phrase_matches(raw, "che")) return false;
+    raw += n;
+    while (*raw == ' ') ++raw;
+    if (*raw) return false;
+    for (int i = 1; i < match->num && (size_t)i < sizeof(match->command_id) / sizeof(*match->command_id); ++i) {
+        if (match->command_id[i] != VOICE_CMD_STOP && match->prob[i] >= match->prob[0] - 0.12f) return false;
+    }
+    return true;
 }
 
 static void decode_frame(const command_frame_t *packet)
@@ -269,6 +304,7 @@ static void decode_frame(const command_frame_t *packet)
                 break;
             }
         }
+        if (!decoding.command && id == VOICE_CMD_STOP) decoding.stop_variant = stop_variant(match);
         ESP_LOGD("voice_cmd", "Result command=%d confidence=%.2f matched=%d",
                  id, confidence, decoding.command != VOICE_CMD_NONE);
     }
@@ -294,6 +330,20 @@ static void process_frame(const command_frame_t *packet, unsigned *decoder_gener
     taskEXIT_CRITICAL(&result_lock);
 }
 
+// Only an online, stationary conversation can spend an extra scheduler
+// tick on other work. Stop probes, driving and offline recognition keep
+// their normal cadence. Frame sequence is local to this utterance.
+static bool decoder_yield_due(const command_frame_t *packet, unsigned pending)
+{
+    unsigned ms = packet->sequence * frame_samples * 1000u / SAMPLE_RATE;
+    // Never add idle time while catching up with an accumulated lead-in.
+    if (!packet->background || ms < 384 || pending * frame_samples >= SAMPLE_RATE * 160 / 1000)
+        return packet->sequence % 8 == 0;
+    unsigned span = ms < 1600 ? 64 : 32;
+    unsigned frames_per_tick = (SAMPLE_RATE * span / 1000 + frame_samples - 1) / frame_samples;
+    return packet->sequence % frames_per_tick == 0;
+}
+
 static void command_worker(void *unused)
 {
     (void)unused;
@@ -304,7 +354,7 @@ static void command_worker(void *unused)
             process_frame(&packet, &decoder_generation);
             // A backlog can keep xQueueReceive ready for seconds. Give the
             // idle task a tick without dropping or reordering any PCM.
-            if (packet.sequence % 8 == 0) vTaskDelay(1);
+            if (decoder_yield_due(&packet, uxQueueMessagesWaiting(frames))) vTaskDelay(1);
         }
     }
 }
@@ -322,7 +372,7 @@ void voice_commands_reset(void)
     submitted = submitted_voiced_ms = 0;
 }
 
-void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced)
+void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced, bool background)
 {
     if (!frames) return;
     if (voiced) submitted_voiced_ms += frame_samples * 1000 / SAMPLE_RATE;
@@ -336,6 +386,7 @@ void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced)
     packet.sequence = submitted + 1;
     packet.voiced_ms = submitted_voiced_ms;
     packet.quiet_focus = quiet_focus;
+    packet.background = background;
     memcpy(packet.pcm, pcm, frame_samples * sizeof(*pcm));
     if (xQueueSend(frames, &packet, 0) == pdTRUE) {
         ++submitted;

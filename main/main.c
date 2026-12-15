@@ -52,6 +52,7 @@ void app_main(void)
     rover_store_set_system_mode(start_system_nvs());
     network_load_config();
     rover_store_start();
+    trace_storage_ready();
     log_heap("storage");
     control_start();
     log_heap("control");
@@ -65,14 +66,20 @@ void app_main(void)
     cloud_start();
     log_heap("cloud");
     trace_stage(3);
-    network_start();
+    // Reserve Wi-Fi and HTTP buffers first, but do not start RF or accept
+    // requests while the speech models build their transient search graphs.
+    network_prepare();
     log_heap("network");
     trace_stage(4);
-    if (!audio_start()) {
+    if (trace_recovery_mode()) {
+        ESP_LOGW("rover", "Repeated abnormal resets: only diagnostics and network are available");
+    } else if (!audio_start()) {
         ESP_LOGE("rover", "Audio device initialization failed; use the chassis console to isolate wiring.");
     }
     log_heap("audio");
     trace_stage(9);
+    network_start();
+    if (trace_recovery_mode()) return;
     // Both Bluetooth libraries retry a failed default-NVS init by erasing it.
     // A read-only mount is valid. An unreadable partition must stay untouched.
     trace_stage(10);

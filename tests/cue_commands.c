@@ -55,6 +55,12 @@ int audio_volume(void) { return volume; }
 motion_status_t motion_status(void) { return chassis; }
 bool audio_turn_is_current(uint32_t id) { return id == live_turn; }
 void audio_end_dialog(uint32_t id) { assert(id == live_turn); ended = true; }
+static const char *stop_result;
+void audio_stop_result(uint32_t id, const char *result)
+{
+    assert(id == live_turn);
+    stop_result = result;
+}
 static void control_stop(motion_source_t src, bool lock)
 {
     assert(src == SRC_VOICE);
@@ -86,6 +92,7 @@ static void transcript(const char *text, enum capture mode)
     utterance_t *job = &capture;
     char action[32] = {0}, pace[8] = {0};
     issued = STOP;
+    stop_result = "";
     continuous = ended = false;
     spoken = CUE_NONE;
 #include "cue_transcript.inc"
@@ -122,18 +129,20 @@ static void check_transcripts(void)
         transcript(questions[i], WAKE);
         assert(issued == STOP && spoken == CUE_NONE);
     }
-    const char *const stops[] = {"快停下来", "停停停", "停车，停车", "停一下吧", "别走啦", "停车。等我一下。", NULL};
+    const char *const stops[] = {"停车", "停下来", "快停下来", "停停停", "停车，停车", "停一下吧", "别走啦", "停车。等我一下。", NULL};
     for (int i = 0; stops[i]; ++i) {
         chassis.moving = true;
         transcript(stops[i], STOP_ONLY);
         assert(ended && !chassis.moving && chassis.armed && spoken == CUE_NONE);
+        assert(!strcmp(stop_result, "asr"));
     }
     chassis.moving = true;
     transcript("不要停车", STOP_ONLY);
-    assert(ended && chassis.moving);
+    assert(ended && chassis.moving && !strcmp(stop_result, "asr_rejected"));
     transcript("左转", STOP_ONLY);
     assert(ended && chassis.moving && issued == STOP);
     transcript("急停。等我一下。", STOP_ONLY);
+    assert(!strcmp(stop_result, "lock"));
     assert(ended && !chassis.moving && !chassis.armed && spoken == CUE_LOCK);
     puts("PASS transcript dispatch, turn versus travel, interrupted prompts, questions and stop-only capture");
 }
@@ -173,6 +182,7 @@ int main(void)
         intent_t i = {.type = action == STOP ? INTENT_STOP : INTENT_DRIVE, .action = action};
         assert(local_motion(i));
         execute_motion(i, 9, "test", true, true);
+        if (action == STOP) assert(!strcmp(stop_result, "local"));
         assert(spoken == CUE_NONE);
     }
     mock_started = false;

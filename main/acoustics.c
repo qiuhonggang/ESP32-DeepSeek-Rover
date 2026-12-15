@@ -100,7 +100,11 @@ asr_window_t pcm_asr_window(const int16_t *pcm, size_t samples, int room_rms)
     int background = floor > room_rms ? floor : room_rms;
     int strong = background * 6;
     if (strong < 200) strong = 200;
-    int quiet = floor + floor / 2 + 8;
+    // A faint first word can occupy the full leading edge while a louder final
+    // word fills the other edge. Never let these raise the trim threshold above
+    // the pre-utterance room estimate ("别 ... 往左走").
+    int quiet_floor = floor < room_rms ? floor : room_rms;
+    int quiet = quiet_floor + quiet_floor / 2 + 8;
     if (quiet > 96) quiet = 96;
     size_t first = samples, end = 0;
     unsigned strong_frames = 0;
@@ -120,6 +124,25 @@ asr_window_t pcm_asr_window(const int16_t *pcm, size_t samples, int room_rms)
     window.first = first > lead ? first - lead : 0;
     window.end = samples - end > tail ? end + tail : samples;
     return window;
+}
+
+// Gentle downward expansion below the wake gain ramp. At most a quarter
+// of a stationary noise floor is removed. Preserve short onsets and avoid
+// a second boost in front of the model-specific, peak-limited gains.
+void pcm_reduce_floor(int16_t *pcm, size_t count, int level, int noise_rms, unsigned *cut)
+{
+    if (noise_rms < 48 || level >= noise_rms + 8) {
+        *cut = 0;
+        return;
+    }
+    unsigned target = level <= noise_rms ? 64 : (unsigned)(noise_rms + 8 - level) * 8;
+    unsigned current = *cut;
+    for (size_t i = 0; i < count; ++i) {
+        if (current < target) ++current;
+        else if (current > target) --current;
+        pcm[i] = (int32_t)pcm[i] * (256 - (int)current) / 256;
+    }
+    *cut = current;
 }
 
 static void raise_pcm_level(int16_t *pcm, size_t count, int level, int max_gain_q8)
@@ -143,10 +166,9 @@ void pcm_raise_quiet(int16_t *pcm, size_t count, int floor_rms, int max_gain_q8)
     raise_pcm_level(pcm, count, level, max_gain_q8);
 }
 
-void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms)
+static void raise_wake_level(int16_t *pcm, size_t count, int floor_rms, int level, bool supported)
 {
     const int onset_gain_q8 = 640;
-    int level = pcm_rms(pcm, count);
     int transition = floor_rms / 4;
     if (transition > 32) transition = 32;
     int start = floor_rms - transition;
@@ -161,5 +183,29 @@ void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms)
         if (excess > floor_rms) excess = floor_rms;
         limit += (6 * 256 - onset_gain_q8) * excess / floor_rms;
     }
+    // Keep the original noise ramp and peak limiter. Lift softer syllables
+    // only when a preceding frame also cleared the learned wake floor.
+    if (supported && level > floor_rms - 16) {
+        int rise = level - (floor_rms - 16);
+        if (rise > 48) rise = 48;
+        limit += (8 * 256 - limit) * rise / 48;
+    }
     raise_pcm_level(pcm, count, level, limit);
+}
+
+// Follow-up VAD retains its original gain, independent of WakeNet context.
+void pcm_raise_wake(int16_t *pcm, size_t count, int floor_rms)
+{
+    raise_wake_level(pcm, count, floor_rms, pcm_rms(pcm, count), false);
+}
+
+void pcm_raise_keyword(int16_t *pcm, size_t count, int floor_rms, unsigned *recent)
+{
+    int level = pcm_rms(pcm, count);
+    bool quiet_room = floor_rms >= 64 && floor_rms <= 168;
+    raise_wake_level(pcm, count, floor_rms, level, quiet_room && *recent);
+    // Bridge short consonant gaps without holding extra gain over long silences.
+    if (!quiet_room) *recent = 0;
+    else if (level >= floor_rms) *recent = 96 * (SAMPLE_RATE / 1000);
+    else *recent = *recent > count ? *recent - count : 0;
 }

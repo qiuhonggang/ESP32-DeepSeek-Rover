@@ -106,6 +106,32 @@ static int simulate_start(size_t threshold, size_t samples_per_tick) {
     }
     return -1;
 }
+// HTTP and WebSocket both use this ring. Model 3x real-time synthesis,
+// a 3.84 s gap after 3.07 s of delivery, then a second burst across wrap.
+static void cloud_gap(size_t threshold) {
+    reset(threshold);
+    enum { total_frames = 350 };
+    int16_t packet[MAX_FRAME];
+    unsigned sent = 0, heard = 0;
+    int first = -1;
+    for (int tick = 0; tick < 600 && heard < total_frames; tick++, now += 32000) {
+        if (tick < 96 || tick >= 216) {
+            for (int j = 0; j < 3 && sent < total_frames && audio_play_room(turn_id) >= (size_t)frame; ++j) {
+                for (int i = 0; i < frame; ++i) packet[i] = (int16_t)(sent + 1);
+                assert(audio_push_play(turn_id, packet, frame * sizeof(int16_t)));
+                if (++sent == total_frames) audio_end_play(turn_id);
+            }
+        }
+        speaker_block_t block = fill_output(now);
+        if (!block.pcm) continue;
+        if (first < 0) first = tick * 32;
+        ++heard;
+        for (int i = 0; i < frame; ++i) assert(audio_buffers->outgoing[i] == (int)heard);
+        output_result(block, true, true);
+    }
+    assert(first == 160 && sent == total_frames && heard == sent && !play.length);
+    assert(!telemetry.playback_underruns);
+}
 int main(void) {
     assert(!release_amplifier(0) && now == 150000 && !enabled_at && !din_released);
     eof_at = now + 16000;
@@ -137,12 +163,41 @@ int main(void) {
     const int16_t sample = 7;
     assert(!audio_push_local_play(turn_id, &sample, sizeof(sample), &tts_cancelled) && !play.length);
 
+    cloud_gap(PLAY_START_SAMPLES);
+    cloud_gap(STREAM_PLAY_START_SAMPLES);
+    puts("PASS 3.84 s network gap after fast start, ordered PCM across ring wrap, no gap or extra startup delay");
+
     // Three times real-time delivery, very slow delivery, and a fast local synth.
     assert(simulate_start(STREAM_PLAY_START_SAMPLES, 1536) == 160);
     assert(simulate_start(STREAM_PLAY_START_SAMPLES, 768) == 576);
     assert(simulate_start(PLAY_START_SAMPLES, 1536) == 160);
     assert(simulate_start(STREAM_PLAY_START_SAMPLES, 256) == 2976);
     assert(simulate_start(LOCAL_PLAY_START_SAMPLES, 1024) == 128);
+
+    // The average bitrate looks healthy, but two bursts spaced 512 ms
+    // apart should carry at least 1024 ms before the first frame plays.
+    reset(STREAM_PLAY_START_SAMPLES);
+    push(14 * frame);
+    assert(!fill_output(now).pcm);
+    now += 512000;
+    push(14 * frame);
+    assert(!fill_output(now).pcm);
+    now += 32000;
+    push(4 * frame);
+    for (int i = 0; i < 32; ++i, now += 32000) assert(fill_output(now).pcm);
+    assert(!fill_output(now).pcm && telemetry.playback_underruns == 1);
+    now += 1250000;
+    push(SAMPLE_RATE * 2 - 1);
+    assert(!fill_output(now).pcm);
+    push(1);
+    assert(fill_output(now).pcm);
+    // An end marker during a refill must release even a tiny final packet.
+    for (int i = 1; i < 62; ++i) { now += 32000; assert(fill_output(now).pcm); }
+    now += 32000;
+    assert(!fill_output(now).pcm && telemetry.playback_underruns == 2 && play.length == 256);
+    audio_end_play(turn_id);
+    assert(fill_output(now).pcm && !play.length);
+    puts("PASS burst spacing raises startup and refill targets, complete tail always released");
 
     reset(STREAM_PLAY_START_SAMPLES);
     push(8000);   // One 500 ms burst followed by a trickle is not a fast stream.

@@ -24,6 +24,7 @@ with tempfile.TemporaryDirectory(prefix="rover-recording-") as directory:
         section("static void release_payload(", "bool cloud_debug_text(")
         + section("bool cloud_uplink(", "static bool current(")
         + section("static int request_transcript(", "static const char *flash_finish_failure(")
+        + section("static intent_t parse_command(", "static bool firmware_intent(")
     )
     (work / "esp_heap_caps.h").write_text("""
 #pragma once

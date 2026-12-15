@@ -27,9 +27,11 @@ static struct {
 } buffers, *audio_buffers = &buffers;
 static int wake_used, wake_model = 1, wake_frame = 512;
 static unsigned wake_calls, gain_calls;
-void pcm_raise_wake(int16_t *pcm, size_t n, int floor)
+static unsigned mic_ready;
+static unsigned uxQueueMessagesWaiting(unsigned queued) { return queued; }
+void pcm_raise_keyword(int16_t *pcm, size_t n, int floor, unsigned *recent)
 {
-    assert(pcm == buffers.wake && n == (size_t)wake_frame && floor == 128);
+    assert(pcm == buffers.wake && n == (size_t)wake_frame && floor == 128 && recent);
     ++gain_calls;
 }
 static int detect(int model, int16_t *pcm)
@@ -52,6 +54,13 @@ int main(void)
     assert(!keyword_detected(NULL, 128));
     assert(wake_calls == 3 + (SAMPLE_RATE * 3 / 2 + frame - 1) / frame);
     assert(gain_calls <= 4);
+    unsigned before = wake_calls;
+    mic_ready = 2;
+    assert(!keyword_detected(NULL, 128) && wake_calls == before);
+    assert(keyword_detected(source, 128) && wake_calls == before + 1);
+    mic_ready = 0;
+    assert(!keyword_detected(NULL, 128) && wake_calls == before + 2);
+    puts("PASS defer only synthetic silence on backlog, never drop live wake input");
     puts("PASS WakeNet flushes stale speech, stops silent inference and resumes on the first live frame");
     for (unsigned step = 16; step <= 32; step *= 2) {
         dialog_voice_t candidate = {0};
@@ -89,6 +98,55 @@ with tempfile.TemporaryDirectory(prefix="rover-mic-") as work:
     subprocess.run([*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
                     *shlex.split(os.getenv("CFLAGS", "")), "-I", str(root / "main"),
                     "-x", "c", "-", "-o", str(program)], input=source, text=True, check=True)
+    subprocess.run([program], check=True)
+
+    # Test the production signal path separately from the mock WakeNet above.
+    signal = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "robot.h"
+#include "dialog_window.h"
+static void signal_frame(int16_t *pcm, int count, int rms)
+{
+    for (int i = 0; i < count; ++i) pcm[i] = (i % 64 < 32) ? rms : -rms;
+}
+int main(void)
+{
+    const int floor = voice_wake_gain_floor(&(voice_noise_t){.rms = 80, .count = 48});
+    assert(floor == 120);
+    for (int n = 256; n <= 1024; n *= 2) {
+        int16_t vad[1024], wake[1024];
+        unsigned recent = 0;
+        int levels[] = {80, 100, 133, 133, 168, 80, 80, 80, 80, 80, 80, 133};
+        for (unsigned j = 0; j < sizeof(levels) / sizeof(*levels); ++j) {
+            signal_frame(vad, n, levels[j]);
+            memcpy(wake, vad, n * sizeof(*wake));
+            pcm_raise_wake(vad, n, floor);
+            pcm_raise_keyword(wake, n, floor, &recent);
+            if (j == 3 || j == 4) {
+                assert(pcm_rms(wake, n) >= 2 * pcm_rms(vad, n));
+                assert(pcm_rms(wake, n) <= 1400);
+            } else assert(!memcmp(vad, wake, n * sizeof(*wake)));
+        }
+        assert(recent);
+        signal_frame(wake, n, 168);
+        wake[3] = INT16_MIN;
+        pcm_raise_keyword(wake, n, floor, &recent);
+        assert(wake[3] == INT16_MIN);
+        signal_frame(vad, n, 345);
+        memcpy(wake, vad, n * sizeof(*wake));
+        pcm_raise_wake(vad, n, 280);
+        pcm_raise_keyword(wake, n, 280, &recent);
+        assert(!recent && !memcmp(wake, vad, n * sizeof(*wake)));
+    }
+    puts("PASS weak wake support after onset, background, expiry, loud rooms and peak limits");
+}
+"""
+    subprocess.run([*shlex.split(os.getenv("CC", "cc")), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    *shlex.split(os.getenv("CFLAGS", "")), "-I", str(root / "main"),
+                    "-x", "c", "-", root / "main/acoustics.c", "-lm", "-o", str(program)],
+                   input=signal, text=True, check=True)
     subprocess.run([program], check=True)
 
     # Run the actual capture loop. Only time, the devices, models and

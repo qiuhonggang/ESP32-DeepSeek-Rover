@@ -12,14 +12,14 @@ idf_component_register(SRCS "main.c" "rover_store.c" "motion.c" "drive.c" "audio
     INCLUDE_DIRS "."
     PRIV_REQUIRES esp_driver_gpio esp_driver_i2s esp_driver_ledc esp_timer esp_wifi
                   esp_event esp_netif esp_http_server esp_http_client nvs_flash lwip
-                  esp_hw_support bootloader_support esp_partition mbedtls esp-sr cjson bluepad32 btstack
+                  esp_hw_support esp_app_format bootloader_support esp_partition mbedtls esp-sr cjson bluepad32 btstack
     EMBED_FILES ${cue_files})
 
 if(ROVER_CRASH_TRACE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ROVER_CRASH_PROBE=1)
 endif()
 if(ROVER_CRASH_TRACE OR ROVER_FAULT_LOG)
-    target_sources(${COMPONENT_LIB} PRIVATE crash_trace.c)
+    target_sources(${COMPONENT_LIB} PRIVATE crash_trace.c fault_log.c)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE ROVER_CRASH_TRACE=1)
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=esp_panic_handler")
 endif()

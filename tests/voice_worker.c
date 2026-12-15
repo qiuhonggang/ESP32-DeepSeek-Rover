@@ -56,12 +56,13 @@ static int xQueueReceive(QueueHandle_t q, void *p, unsigned wait)
     --q->count;
     return 1;
 }
+static unsigned uxQueueMessagesWaiting(QueueHandle_t q) { return q->count; }
 static void xQueueReset(QueueHandle_t q) { q->read = q->count = 0; }
 static void vQueueDeleteWithCaps(QueueHandle_t q) { free(q->slots); free(q); }
 static int xTaskCreatePinnedToCoreWithCaps(void (*task)(void *), const char *name, unsigned stack,
                                            void *arg, int priority, TaskHandle_t *handle, int core, int caps)
 {
-    assert(task && name && stack >= 8192 && !arg && priority < 6 && core == 1 && caps);
+    assert(task && name && stack >= 8192 && !arg && priority == 5 && core == 0 && caps);
     if (fail_task) return 0;
     *handle = &fake_model;
     return pdPASS;
@@ -74,6 +75,8 @@ static int chunk_size(model_iface_data_t *m) { assert(m); return 256; }
 static int sample_rate(model_iface_data_t *m) { assert(m); return SAMPLE_RATE; }
 static void clean(model_iface_data_t *m) { assert(m && owner); ++cleans; }
 static void destroy(model_iface_data_t *m) { assert(m); }
+static const char *stop_raw;
+static float stop_confidence, competitor;
 static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
 {
     assert(m && owner && detections < sizeof(decoded) / sizeof(*decoded));
@@ -109,6 +112,15 @@ static esp_mn_state_t detect(model_iface_data_t *m, int16_t *pcm)
     if (index < 0 || index >= (int)(sizeof(script) / sizeof(*script))) return ESP_MN_STATE_DETECTING;
     recognized = (esp_mn_results_t){.num = 1, .command_id = {script[index].command}, .prob = {0.9f}};
     strcpy(recognized.string, script[index].phrase);
+    if (pcm[0] == 30 && stop_raw) {
+        strcpy(recognized.raw_string, stop_raw);
+        recognized.prob[0] = stop_confidence;
+        if (competitor) {
+            recognized.num = 2;
+            recognized.command_id[1] = VOICE_CMD_NON_MOTION;
+            recognized.prob[1] = competitor;
+        }
+    }
     if (pcm[0] == 36) strcpy(recognized.raw_string, "ni bu yao guo lai");
     if (pcm[0] == 47) strcpy(recognized.raw_string, "qian jing");
     if (pcm[0] == 59 || pcm[0] == 60) strcpy(recognized.raw_string, recognized.string);
@@ -138,7 +150,7 @@ static void push(unsigned value, bool voiced)
 {
     int16_t pcm[MAX_FRAME];
     for (int i = 0; i < frame_samples; ++i) pcm[i] = (int16_t)value;
-    voice_commands_feed(pcm, false, voiced);
+    voice_commands_feed(pcm, false, voiced, false);
 }
 static void work_one(void)
 {
@@ -179,6 +191,24 @@ static voice_match_t read_phrase(int token)
 
 static void check_local_routing(void)
 {
+    static const struct { const char *raw; float score, other; bool variant; } cases[] = {
+        {"ting ge", .90f, 0, true}, {"  ting   ce ", .88f, 0, true},
+        {"ting ge", .84f, 0, false}, {"ting ge", .91f, .82f, false},
+        {"ting che chang", .99f, 0, false}, {"bu yao ting che", .99f, 0, false},
+        {"bie ting", .97f, 0, false}, {"qian jin", .90f, 0, false},
+        {"ting", .96f, 0, false}, {"ting ", .9f, 0, false},
+    };
+    for (size_t i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        stop_raw = cases[i].raw;
+        stop_confidence = cases[i].score;
+        competitor = cases[i].other;
+        voice_match_t m = read_phrase(30);
+        assert(m.done && m.graph_command == VOICE_CMD_STOP && m.command == VOICE_CMD_NONE);
+        assert(m.stop_variant == cases[i].variant);
+        assert(!voice_commands_local(m, 384, true));
+    }
+    stop_raw = NULL;
+    puts("PASS high-confidence stop variant is a separate hint; negation, longer phrases and competitors rejected");
     const int basic[] = {40, 41, 42, 43, 44, 49, 50, 51, 52, 60};
     for (unsigned i = 0; i < sizeof(basic) / sizeof(*basic); ++i) {
         voice_match_t match = read_phrase(basic[i]);
@@ -215,6 +245,19 @@ static void check_local_routing(void)
 
 int main(void)
 {
+    for (frame_samples = 256; frame_samples <= 512; frame_samples *= 2) {
+        unsigned normal = 0, stationary = 0;
+        for (unsigned i = 1; i <= SAMPLE_RATE * 3 / (unsigned)frame_samples; ++i) {
+            command_frame_t pkt = {.sequence = i};
+            normal += decoder_yield_due(&pkt, 0);
+            pkt.background = true;
+            stationary += decoder_yield_due(&pkt, 0);
+            assert(decoder_yield_due(&pkt, SAMPLE_RATE / frame_samples) == (i % 8 == 0));
+            if (i * frame_samples < SAMPLE_RATE / 3) assert(normal == stationary);
+        }
+        assert(stationary > normal && stationary >= 60 && stationary < 70);
+    }
+    puts("PASS stationary online decoding yields more frequently without slowing driving and offline probes");
     fail_task = true;
     assert(!voice_commands_init((srmodel_list_t *)&fake_model, 256, 60));
     assert(!worker && !frames && !data);
@@ -257,6 +300,12 @@ int main(void)
     for (unsigned i = 0; i < 60; ++i) assert(decoded[before + i] == 100 + i);
     assert(decoded[before + 60] == 200);
 
+    voice_commands_reset();
+    // The 1.76 s queue used to overflow here during background speech.
+    for (unsigned i = 0; i < 120; ++i) push(1, false);
+    assert(frames->count == 120 && voice_commands_overruns() == 0);
+    for (unsigned i = 0; i < 120; ++i) work_one();
+    assert(voice_commands_snapshot().processed == 120);
     voice_commands_reset();
     unsigned capacity = frames->capacity;
     for (unsigned i = 0; i <= capacity; ++i) push(i == 0 ? 40 : 1, false);

@@ -15,6 +15,10 @@ static motion_status_t chassis;
 static motion_source_t move_source;
 static bool wifi, local_commands, fail_timer, fail_planner;
 static bool trusted_config = true;
+#ifdef ROVER_CRASH_TRACE
+static bool recovery;
+bool trace_recovery_mode(void) { return recovery; }
+#endif
 static bool planner_error;
 static bool mutexes[2];
 static unsigned mutex_count, interruptions, network_interruptions, restarts;
@@ -366,7 +370,7 @@ static void web_and_navigation(void)
     assert(!control_web_start(FORWARD, 256, 103, current, now / 1000));
     assert(control_web_start(FORWARD, 255, 103, current, now / 1000));
     expect_navigation("remote", "web");
-    control_voice_capture();
+    assert(!control_voice_capture(true));
     assert(!nav_prepare_voice_motion(42, false));
     assert(chassis.moving);
     assert(!nav_set_origin(false, NORTH) && !nav_roam_for_turn(100, 0));
@@ -438,16 +442,33 @@ static void wifi_loss(void)
 {
     wifi = true;
     assert(nav_forward_for_turn(100, 42));
-    control_voice_capture();
+    assert(!control_voice_capture(false));
     assert(nav_continuous_active() && chassis.moving);
-    control_stop(SRC_VOICE, false);
-    assert(!nav_continuous_active() && !chassis.moving);
+    int before = epoch();
+    assert(control_voice_capture(true));
+    assert(!nav_continuous_active() && !chassis.moving && chassis.armed && epoch() != before);
+    assert(!control_voice_capture(true));
+    for (int i = 0; i < 3; ++i) {
+        chassis.sonar = SONAR_OPEN;
+        assert(nav_roam_for_turn(130, 42));
+        if (i != 0) planner_step();
+        assert(chassis.moving == (i != 0));
+        if (i == 2) control_stop(SRC_VOICE, false);
+        else assert(control_voice_capture(true));
+        for (int j = 0; j < 200; ++j) {
+            now += 25000;
+            ++chassis.measurement;
+            planner_step();
+            assert(!chassis.moving && !nav_continuous_active() && chassis.armed);
+        }
+    }
+    puts("PASS confirmed wake cancels sustained travel and moving/waiting roam without auto-resume");
 
     ++now;
     uint32_t ticket = control_gamepad_drive(0, forward, now);
     assert(ticket);
     expect_navigation("remote", "gamepad");
-    control_voice_capture();
+    assert(!control_voice_capture(true));
     assert(!nav_prepare_voice_motion(42, false));
     assert(chassis.moving);
     int current = epoch();
@@ -496,7 +517,7 @@ static void sustained_and_scans(void)
     uint32_t ticket = chassis.ticket;
     now += 1500000;
     planner_step();
-    control_voice_capture();
+    assert(!control_voice_capture(false));
     assert(!nav_prepare_voice_motion(42, true));
     assert(nav_forward_for_turn(130, 42) && chassis.ticket == ticket && chassis.moving);
     chassis.sonar = SONAR_STALE;
@@ -1223,8 +1244,22 @@ int main(int argc, char **argv)
     fail_planner = argc == 2 && !strcmp(argv[1], "no-planner");
     if (argc == 2 && !strcmp(argv[1], "panic")) boot_reason = ESP_RST_PANIC;
     if (argc == 2 && !strcmp(argv[1], "brownout")) boot_reason = ESP_RST_BROWNOUT;
+#ifdef ROVER_CRASH_TRACE
+    recovery = argc == 2 && !strcmp(argv[1], "recovery");
+#endif
     control_start();
     nav_start();
+#ifdef ROVER_CRASH_TRACE
+    if (recovery) {
+        local_commands = wifi = trusted_config = true;
+        for (int i = 0; i < 100; ++i) tick();
+        assert(!chassis.armed && !chassis.moving);
+        assert(!control_arm(SRC_WEB, 0) && !control_arm(SRC_GAMEPAD, now));
+        assert(!chassis.armed && !chassis.moving);
+        puts("PASS boot recovery blocks automatic, web and gamepad arming");
+        return 0;
+    }
+#endif
     if (boot_reason != ESP_RST_POWERON) {
         local_commands = wifi = trusted_config = true;
         for (int i = 0; i < 100; ++i) tick();

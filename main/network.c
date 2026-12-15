@@ -279,6 +279,7 @@ static void connection_task(void *unused)
     int64_t pressed_at = 0;
     while (true) {
         int64_t now = esp_timer_get_time();
+        trace_stable_boot(now);
         update_time_sync(now);
         if (gpio_get_level(PIN_BOOT)) {
             pressed_at = 0;
@@ -631,6 +632,9 @@ static void add_network_status(cJSON *json, bool with_ssid)
     cJSON_AddStringToObject(json, "ip", address);
     bool online = network_wifi_up();
     cJSON_AddBoolToObject(json, "wifi", online);
+#ifdef ROVER_CRASH_TRACE
+    if (trace_recovery_mode()) cJSON_AddBoolToObject(json, "recovery", true);
+#endif
     if (!with_ssid) return;
     wifi_ap_record_t access_point;
     char ssid[WIFI_SSID_BYTES + 1] = {0};
@@ -711,6 +715,14 @@ static void add_voice_status(cJSON *json, bool details, bool full)
     cJSON_AddNumberToObject(json, "voiced_ms", audio.voiced_ms);
     cJSON_AddNumberToObject(json, "capture_peak_rms", audio.capture_peak_rms);
     cJSON_AddStringToObject(json, "capture_result", audio.capture_result ? audio.capture_result : "");
+    if (audio.voice_stop.result) {
+        cJSON_AddStringToObject(json, "voice_stop_result", audio.voice_stop.result);
+        cJSON_AddNumberToObject(json, "voice_stop_ms", audio.voice_stop.at_ms);
+        cJSON_AddNumberToObject(json, "voice_stop_peak", audio.voice_stop.peak_rms);
+        cJSON_AddNumberToObject(json, "voice_stop_gate", audio.voice_stop.gate_rms);
+        cJSON_AddNumberToObject(json, "voice_stop_candidate", audio.voice_stop.candidate);
+        cJSON_AddNumberToObject(json, "voice_stop_score", audio.voice_stop.score);
+    }
     cJSON_AddNumberToObject(json, "i2s_rx_errors", audio.i2s_rx_errors);
     cJSON_AddNumberToObject(json, "command_queue_overruns", audio.command_queue_overruns);
     cJSON_AddNumberToObject(json, "i2s_rx_queue_overruns", audio.i2s_rx_queue_overruns);
@@ -1175,11 +1187,12 @@ static bool control(const cJSON *json)
     }
     if (control_restarting()) return false;
     if (!strcmp(cmd, "set_clock")) return set_browser_clock(json);
-    if (!strcmp(cmd, "gamepad_pair")) return gamepad_open_pairing();
     if (!strcmp(cmd, "stop")) {
         control_stop(SRC_WEB, false);
         return true;
     }
+    if (trace_recovery_mode()) return false;
+    if (!strcmp(cmd, "gamepad_pair")) return gamepad_open_pairing();
     if (!strcmp(cmd, "remote_start")) {
         return control_web_start(action_from_name(get_text(json, "action")), get_int(json, "speed", -1),
                                  get_int(json, "session", 0), get_int(json, "epoch", 0), remote_issued_ms(json));
@@ -1365,7 +1378,7 @@ static esp_err_t console_socket_open(httpd_handle_t server, int socket)
     return ESP_OK;
 }
 
-void network_start(void)
+void network_prepare(void)
 {
     const gpio_config_t button = {
         .pin_bit_mask = 1ULL << PIN_BOOT,
@@ -1429,6 +1442,10 @@ void network_start(void)
     }
     // Register discovery before Wi-Fi starts posting address changes.
     console_mdns_ready = start_console_mdns(config.server_port);
+}
+
+void network_start(void)
+{
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_LOGI(TAG, "Setup AP %s (hold BOOT) / http://192.168.4.1 / AP password: %s",

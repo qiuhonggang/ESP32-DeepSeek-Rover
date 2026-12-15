@@ -1,4 +1,5 @@
 #include "audio_wire.h"
+#include "boot_guard.h"
 #include "barge_in.h"
 #include "dialog_window.h"
 #include "gamepad_input.h"
@@ -486,6 +487,15 @@ static void test_microphone_filter(void)
     pcm_raise_wake(peak, sizeof(peak) / sizeof(peak[0]), wake_floor);
     assert(peak[0] >= 32000);
     puts("PASS microphone high-pass and bounded weak signal gain");
+    unsigned cut = 0;
+    int16_t floor_samples[160];
+    for (int i = 0; i < 160; ++i) floor_samples[i] = i & 1 ? -80 : 80;
+    pcm_reduce_floor(floor_samples, 160, 80, 80, &cut);
+    assert(floor_samples[0] == 79 && floor_samples[158] == 60 && floor_samples[159] == -60);
+    int16_t onset[] = {88, -88, INT16_MIN, INT16_MAX};
+    pcm_reduce_floor(onset, 4, 88, 80, &cut);
+    assert(!cut && onset[0] == 88 && onset[1] == -88 && onset[2] == INT16_MIN && onset[3] == INT16_MAX);
+    puts("PASS stationary floor attenuation releases on the first weak syllable");
 }
 
 static void test_asr_window(void)
@@ -1292,6 +1302,13 @@ static void test_gamepad_control(void)
 
 int main(void)
 {
+    assert(boot_failure_count(0, true) == 1);
+    assert(!boot_streak_expired(1, BOOT_STABLE_US - 1));
+    assert(boot_streak_expired(1, BOOT_STABLE_US));
+    assert(boot_failure_count(1, true) == BOOT_FAILURE_LIMIT);
+    assert(!boot_streak_expired(BOOT_FAILURE_LIMIT, 180000000));
+    assert(boot_failure_count(BOOT_FAILURE_LIMIT, false) == 0);
+    puts("PASS repeated faults latch recovery until deliberate restart");
     test_grid();
     test_intent();
     test_microphone_filter();

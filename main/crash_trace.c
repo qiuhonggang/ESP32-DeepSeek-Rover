@@ -1,6 +1,11 @@
-// Optional ESP32-S3 diagnostic build. Only reset metadata and instruction
-// addresses survive a warm reboot. Never write to flash in the panic path.
+// The panic path only updates RTC memory. A later boot can copy the last
+// fault to NVS once storage is available, before starting audio and Wi-Fi.
 #include "crash_trace.h"
+#include "boot_guard.h"
+#include "fault_log.h"
+#include "network_config.h"
+#include "reset_reason.h"
+#include "esp_app_desc.h"
 #include "esp_attr.h"
 #include "esp_debug_helpers.h"
 #include "esp_memory_utils.h"
@@ -16,7 +21,7 @@
 #include <string.h>
 #include <stdio.h>
 
-enum { RECORDS = 4, CALLERS = 8, MAGIC = 0x52563135 };
+enum { RECORDS = 4, CALLERS = 8, MAGIC = 0x52563138 };
 typedef struct {
     uint32_t ms, path, bytes, flags;
     int32_t result;
@@ -31,20 +36,24 @@ static RTC_NOINIT_ATTR volatile struct {
     uint32_t magic, sequence, failed_checks, total_checks;
     fault_t ring[RECORDS];
     tts_fault_t last_tts;
+    uint32_t failures, at_boot, stage, ms, audio;
+    char phase[32], version[32];
+    uint8_t elf[8];
 } history;
-static volatile uint32_t stage;
-static volatile char cloud_phase[32];
+static bool recovery;
+static rover_fault_t previous;
+static bool persist;
 volatile uint32_t trace_echo_edges;
 
 // Pass only the fixed firmware phase label, never speech or response content.
 void trace_cloud_phase(const char *phase)
 {
     unsigned i = 0;
-    while (i + 1 < sizeof(cloud_phase) && phase[i]) {
-        cloud_phase[i] = phase[i];
+    while (i + 1 < sizeof(history.phase) && phase[i]) {
+        history.phase[i] = phase[i];
         ++i;
     }
-    cloud_phase[i] = 0;
+    history.phase[i] = 0;
 }
 
 static portMUX_TYPE tts_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -92,17 +101,17 @@ void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
         const XtExcFrame *f = info->frame;
         volatile fault_t *p = &history.ring[history.sequence % RECORDS];
         p->sequence = 0;
-        p->stage = stage;
+        p->stage = history.stage;
         p->edges = trace_echo_edges;
-        p->ms = (uint32_t)esp_timer_get_time() / 1000u;
-        for (unsigned i = 0; i < sizeof(p->phase); ++i) p->phase[i] = cloud_phase[i];
+        p->ms = esp_timer_get_time() / 1000u;
+        for (unsigned i = 0; i < sizeof(p->phase); ++i) p->phase[i] = history.phase[i];
         p->core = info->core;
         p->kind = info->exception;
         p->pseudo = info->pseudo_excause;
         p->cause = f->exccause;
         p->vaddr = f->excvaddr;
         for (unsigned i = 0; i < 2; ++i) {
-            const XtExcFrame *other = g_exc_frames[i];
+            const XtExcFrame *other = i == (unsigned)info->core ? f : g_exc_frames[i];
             p->pc[i] = other ? other->pc : 0;
             p->ret[i] = other ? other->a0 : 0;
         }
@@ -126,19 +135,80 @@ void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info)
     __real_esp_panic_handler(info);
 }
 
+// Single writer (RX task). Keep a recent checkpoint for watchdogs or
+// brownouts which bypass the panic handler. No allocation, NVS or lock here.
+void trace_audio(trace_audio_t audio, int64_t now_us)
+{
+    static int64_t next;
+    if (audio == history.audio && now_us < next) return;
+    history.ms = now_us / 1000;
+    history.audio = audio;
+    next = now_us + 500000;
+}
+
 void trace_boot(void)
 {
-    if (esp_reset_reason() == ESP_RST_POWERON || history.magic != MAGIC) {
+    esp_reset_reason_t reason = esp_reset_reason();
+    bool abnormal = abnormal_reset(reason);
+    bool retained = reason != ESP_RST_POWERON && history.magic == MAGIC;
+    if (!retained) {
         memset((void *)&history, 0, sizeof(history));
         history.magic = MAGIC;
     }
-    stage = 1;
+    // Once in recovery mode, avoid writing on every reset in a boot loop.
+    persist = history.failures < BOOT_FAILURE_LIMIT;
+    previous = (rover_fault_t){.reason = reason};
+    if (abnormal && retained) {
+        previous.stage = history.stage;
+        previous.ms = history.ms;
+        previous.audio = history.audio;
+        memcpy(previous.version, (const void *)history.version, sizeof(previous.version)-1);
+        memcpy(previous.elf, (const void *)history.elf, sizeof(previous.elf));
+        memcpy(previous.phase, (const void *)history.phase, sizeof(previous.phase)-1);
+        // Never attach an older panic to a later brownout or watchdog.
+        const volatile fault_t *p = &history.ring[(history.sequence - 1u) % RECORDS];
+        if (history.sequence != history.at_boot && p->sequence == history.sequence &&
+            reason != ESP_RST_BROWNOUT && reason != ESP_RST_PWR_GLITCH) {
+            previous.ms = p->ms;
+            previous.core = p->core;
+            previous.cause = p->cause;
+            memcpy(previous.pc, (const void *)p->pc, sizeof(previous.pc));
+            memcpy(previous.ret, (const void *)p->ret, sizeof(previous.ret));
+            memcpy(previous.callers, (const void *)p->callers, sizeof(previous.callers));
+        }
+    }
+    history.at_boot = history.sequence;
+    history.failures = boot_failure_count(history.failures, abnormal);
+    recovery = history.failures >= BOOT_FAILURE_LIMIT;
+    history.stage = 1;
+    history.ms = 0;
+    history.audio = TRACE_SILENT;
+    const esp_app_desc_t *app = esp_app_get_description();
+    memcpy((void *)history.version, app->version, sizeof(history.version));
+    memcpy((void *)history.elf, app->app_elf_sha256, sizeof(history.elf));
     trace_cloud_phase("boot");
+}
+
+void trace_storage_ready(void)
+{
+    fault_log_start(&previous, persist && network_config_trusted());
+}
+
+bool trace_recovery_mode(void)
+{
+    return recovery;
+}
+
+void trace_stable_boot(int64_t uptime_us)
+{
+    if (boot_streak_expired(history.failures, uptime_us)) history.failures = 0;
 }
 
 void trace_stage(unsigned n)
 {
-    stage = n;
+    history.stage = n;
+    // From stage 9 onwards only the audio task updates its own timestamp.
+    if (n < 9) history.ms = esp_timer_get_time() / 1000;
 #ifdef ROVER_CRASH_PROBE
     if (n == 4) xTaskCreatePinnedToCore(probe, "ram_probe", 2048, NULL, 1, NULL, 0);
     // After a crash, allow Wi-Fi time to report the failing subsystem
@@ -151,9 +221,11 @@ void trace_stage(unsigned n)
 
 void trace_report(cJSON *json)
 {
-    cJSON_AddStringToObject(json, "trace_reset", esp_reset_reason() == ESP_RST_INT_WDT ?
-                            "interrupt_wdt" : esp_reset_reason() == ESP_RST_PANIC ? "panic" : "other");
-    cJSON_AddNumberToObject(json, "trace_stage", stage);
+    cJSON_AddNumberToObject(json, "boot_failures", history.failures);
+    cJSON_AddStringToObject(json, "firmware", esp_app_get_description()->version);
+    fault_log_report(json);
+    cJSON_AddStringToObject(json, "trace_reset", reset_name(esp_reset_reason()));
+    cJSON_AddNumberToObject(json, "trace_stage", history.stage);
     cJSON_AddNumberToObject(json, "trace_edges", trace_echo_edges);
     cJSON_AddNumberToObject(json, "trace_count", history.sequence);
     cJSON_AddNumberToObject(json, "ram_mhz", CONFIG_SPIRAM_SPEED);

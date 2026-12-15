@@ -121,7 +121,22 @@ async def main():
         await expect(page.locator("#cloud")).to_have_text("就绪")
         await page.locator("#voice_details summary").click()
         await expect(page.locator("#audio_io")).to_contain_text("口令队列溢出 7 次")
-        fixtures["voice_detail"].update(wake_ready=True, wake_hits=4, wake_cue=3)
+        await expect(page.locator("#voice_stop")).to_contain_text("本地已下发停车 · 峰值 RMS 690 · 门限 664 · 本地候选 停车 90 分")
+        fixtures["voice_detail"].update(voice_stop_result="wake")
+        await expect(page.locator("#voice_stop")).to_contain_text("唤醒已取消行驶")
+        await expect(page.locator("#voice_stop")).not_to_contain_text("候选")
+        fixtures["voice_detail"].update(wake_ready=True, wake_hits=4, wake_cue=3,
+            firmware="1.2.8", boot_reason="power_on", fault_storage="ok", faults=[
+                dict(reason="panic", version="1.2.7", stage=10, last_ms=13500, audio="wake_cue",
+                     core=1, addresses="00000000 00000000 42000123 42000456"),
+                dict(reason="brownout")])
+        await expect(page.locator("#audio_boot")).to_contain_text("1.2.8 · 上电或复位")
+        await expect(page.locator("#audio_faults")).to_contain_text("唤醒应答 · 核心 1 · 42000123")
+        await expect(page.locator("#audio_faults")).to_contain_text("欠压复位")
+        fixtures["voice_detail"].update(fault_storage="volatile")
+        await expect(page.locator("#audio_faults")).to_contain_text("未确认写入闪存")
+        fixtures["voice_detail"].update(fault_storage="ok", faults=[])
+        await expect(page.locator("#audio_faults")).to_have_text("暂无记录")
         await expect(page.locator("#wake")).to_contain_text("WakeNet 命中 4 次 · 提示音入队 3 次")
         fixtures["voice_detail"]["key_set"] = True
         fixtures["voice_detail"]["cloud"].update(

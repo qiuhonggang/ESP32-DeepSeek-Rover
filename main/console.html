@@ -30,7 +30,7 @@ button,input,select,textarea{min-height:44px;border:1px solid #b5c2b6;border-rad
 input,select,textarea{width:100%;min-width:0;background:#fff}button{background:#f8faf6;font-weight:620;cursor:pointer}
 button:hover:not(:disabled){border-color:#527a60;background:#e9f0e4}button:disabled{opacity:.5;cursor:default}
 .primary{color:#15351c;background:var(--mint);border-color:#a9d671}.primary:hover:not(:disabled){background:#ade16a}
-#config_warning{padding:12px;border:1px solid #cda66a;background:#fcf3df;border-radius:8px;color:#5c451c}
+#config_warning,#recovery_warning{padding:12px;border:1px solid #cda66a;background:#fcf3df;border-radius:8px;color:#5c451c}
 .stop{background:#243b2e;color:#fff;border-color:#243b2e}.stop:hover:not(:disabled){background:#365340;color:#fff}
 .danger{border-color:#d9a79c;background:#fff3ef;color:var(--red)}.danger:hover:not(:disabled){background:#f8ddd5;border-color:#ab4d3e}
 .safety{gap:8px}.safety button{white-space:nowrap}
@@ -84,6 +84,7 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
   <div class="workspace">
     <header class="page-head"><div><div class="link-state"><i id="link_dot"></i><span id="debug_link">正在读取设备</span></div><h1 id="view_title">驾驶台</h1></div><div class="safety"><button data-command="stop" class="stop">停车</button><button data-command="emergency" class="danger">急停并锁定</button></div></header>
 <p id="config_warning" role="alert" hidden>设备未能读取已存配置。本次使用默认底盘参数，自动启用已暂停。手动启用前请核对轮向和测距。</p>
+<p id="recovery_warning" role="alert" hidden>小车连续异常重启，已暂停语音和手柄，电机已锁定。请先检查供电，稳定后重新上电。</p>
 <div id="view-drive" class="view" aria-labelledby="tab-drive">
 
 <div class="drive-layout">
@@ -156,8 +157,10 @@ label{display:grid;gap:5px;color:var(--muted);font-size:14px}label.check{display
 <details id="voice_details"><summary>录音、耗时与故障详情</summary><dl>
   <dt>局域网</dt><dd id="ip">—</dd><dt>唤醒与回声</dt><dd id="wake">—</dd>
   <dt>启动与音频任务</dt><dd id="audio_boot">—</dd>
+  <dt>最近异常复位</dt><dd id="audio_faults" style="white-space:pre-line">—</dd>
   <dt>音频诊断</dt><dd id="audio_io">—</dd><dt>播报结束原因</dt><dd id="playback_result">—</dd>
   <dt>最近一次录音</dt><dd id="capture">—</dd><dt>本轮硬件读数</dt><dd id="turn_hardware">—</dd>
+  <dt>最近语音停车检测</dt><dd id="voice_stop">暂无记录</dd>
   <dt>本轮耗时</dt><dd id="stream_timings">—</dd><dt>Flash Token</dt><dd id="token_usage">—</dd>
 </dl></details>
 <section><h2>麦克风与扬声器</h2>      <div class="mic-test test-group">
@@ -656,7 +659,7 @@ function renderMotor(s, scope) {
   const motor = s.motor;
   const available = s.armed && !motor.braking && motor.result !== 'running' && !s.moving && s.nav.mode === 'idle';
   if (scope === 'drive') {
-    buttons('[data-command=arm]', motor.output_fault || s.armed || motor.result === 'running' || s.nav.mode !== 'idle');
+    buttons('[data-command=arm]', s.recovery || motor.output_fault || s.armed || motor.result === 'running' || s.nav.mode !== 'idle');
     buttons('[data-command=roam]', !available);
   } else if (scope === 'diag') {
     byId('test_direction').dataset.forwardBlocked = String(s.blocked);
@@ -743,9 +746,23 @@ function renderVoiceDetails(s, cloud) {
     (s.local_commands_ready ? ' · 本地指令就绪' : '') +
     (s.listening ? ' · 收音中' : s.speaking ? ' · 播报中' :
       s.followup_ms > 0 ? ' · 可以追问 ' + Math.ceil(s.followup_ms / 1000) + ' 秒' : ''));
-  const bootReason = ({power_on:'上电或复位',external:'外部复位',software:'软件重启',panic:'程序异常',
-    interrupt_wdt:'中断看门狗',task_wdt:'任务看门狗',watchdog:'看门狗',brownout:'欠压复位'})[s.boot_reason];
-  show('audio_boot', s.boot_reason ? (bootReason || '其他原因') + ' · 运行 ' + Math.floor(s.up_ms / 1000) +
+  const resetNames = {power_on:'上电或复位',external:'外部复位',software:'软件重启',panic:'程序异常',
+    interrupt_wdt:'中断看门狗',task_wdt:'任务看门狗',watchdog:'看门狗',brownout:'欠压复位',
+    power_glitch:'电源波动复位',cpu_lockup:'处理器锁死'};
+  const audioNames = {idle:'空闲',wake:'检测到唤醒词',record:'正在录音',wake_cue:'唤醒应答',
+    followup:'等待追问',playback:'正在播放'};
+  const faults = (s.faults || []).map(f => [
+    resetNames[f.reason] || '其他异常', f.version,
+    f.stage && ('上次采样在运行 ' + (f.last_ms / 1000).toFixed(1) + ' 秒时'),
+    f.stage && f.stage < 9 ? '启动阶段 ' + f.stage : audioNames[f.audio],
+    f.phase && f.phase !== 'boot' && f.phase !== 'idle' && (cloudLabels[f.phase] || f.phase),
+    f.addresses && ('核心 ' + f.core + ' · ' + f.addresses.split(' ')[f.core === 1 ? 2 : 0])
+  ].filter(Boolean).join(' · '));
+  if (s.fault_storage === 'volatile') faults.unshift('最新一条仅本次可见，未确认写入闪存');
+  if (s.fault_storage === 'unavailable') faults.unshift('无法读取历史记录');
+  show('audio_faults', faults.join('\n') || (s.fault_storage === 'ok' ? '暂无记录' : '—'));
+  show('audio_boot', s.boot_reason ? (s.firmware ? s.firmware + ' · ' : '') +
+    (resetNames[s.boot_reason] || '其他原因') + ' · 运行 ' + Math.floor(s.up_ms / 1000) +
     ' 秒 · 距上次采集 / 输出 ' + s.rx_age_ms + ' / ' + s.tx_age_ms + ' ms · 轻声接话 ' + s.soft_followups + ' 次' : '—');
   show('audio_io', 'I²S 读写错误 ' + s.i2s_rx_errors + ' / ' + s.i2s_tx_errors +
        ' · 口令队列溢出 ' + (s.command_queue_overruns || 0) + ' 次 · 麦克风 RX 队列溢出 ' + (s.i2s_rx_queue_overruns || 0) + ' 次 · 扬声器数字峰值 ' + s.speaker_pcm_peak + ' · I²S 供数延迟 ' + (s.i2s_tx_queue_overruns || 0) + ' 次 · 缓冲耗尽 ' + s.playback_underruns + ' 次 · 插话核验暂停 ' + s.barge_checks +
@@ -757,6 +774,16 @@ function renderVoiceDetails(s, cloud) {
     audio_init_failed:'音频初始化失败',capture_io_error:'麦克风读取失败，本次录音已丢弃',capture_overrun:'麦克风丢帧，本次录音已丢弃',capture_interrupted:'录音中断',capture_command:'本地指令',capture_offline:'离线，未命中本地指令'})[s.capture_result];
   show('capture', capture ? capture + ' · ' + s.capture_ms + ' ms · 有声 ' + s.voiced_ms + ' ms · 峰值 RMS ' +
     s.capture_peak_rms + ' · 底噪 ' + s.noise_rms + ' · 收音门限 ' + s.voice_gate_rms : '—');
+  const parking = ({wake:'唤醒已取消行驶',dispatch:'正在下发停车',local:'本地已下发停车',lock:'已下发急停锁定',
+    asr:'转写确认，已下发停车',asr_pending:'本地未确认，正在核对转写',asr_failed:'转写失败',
+    asr_unavailable:'录音未送达转写服务',asr_rejected:'转写未确认停车',mismatch:'停车候选未通过校验',
+    quiet:'检测到疑似人声，未达到停车收音门限',no_match:'未识别到停车口令'})[s.voice_stop_result];
+  const candidate = ['无','前进','后退','左转','右转','停车','非动作','向左行驶','向右行驶','急停','持续前进'];
+  show('voice_stop', parking ? '开机后 ' + (s.voice_stop_ms / 1000).toFixed(1) + ' 秒 · ' + parking +
+    (s.voice_stop_result === 'wake' ? ' · 唤醒时 RMS ' + s.voice_stop_peak :
+      ' · 峰值 RMS ' + s.voice_stop_peak + ' · 门限 ' + s.voice_stop_gate +
+      ' · 本地候选 ' + (candidate[s.voice_stop_candidate] || '音量') +
+      (s.voice_stop_candidate ? ' ' + s.voice_stop_score + ' 分' : '')) : '暂无记录');
 }
 function syncVolume(s) {
   if (!volumePending && field('volume') !== document.activeElement &&
@@ -836,6 +863,7 @@ function statusScope() {
   return activeView;
 }
 function render(s, scope) {
+  byId('recovery_warning').hidden = !s.recovery;
   show('debug_link', s.wifi ? '设备在线 · ' + s.ip : '设备在线 · 配网热点');
   byId('link_dot').setAttribute('data-online','');
   if (scope === 'settings') {

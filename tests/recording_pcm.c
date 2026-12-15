@@ -2,6 +2,7 @@
 #include "intent.h"
 #include <assert.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -41,7 +42,11 @@ static bool queued_valid, online = true, has_hardware;
 static bool refuse_queue;
 static unsigned visible, errors;
 static atomic_bool initialized = true, text_debug_busy;
-static atomic_uint timing_id, timing_origin_ms, first_play_ms, playback_done, playback_failed, asr_failures;
+static atomic_uint timing_id, timing_origin_ms, playback_done, playback_failed, asr_failures;
+static uint8_t *reserved_pcm;
+static atomic_uint pcm_fallbacks;
+static atomic_bool reserved_busy;
+static atomic_int first_play_ms;
 static atomic_int asr_audio_hz, asr_audio_bytes, asr_preprocess_ms;
 enum { jobs, jobs_lock, status_lock, pdTRUE = 1, portMAX_DELAY = -1 };
 static bool locks[3];
@@ -71,7 +76,21 @@ static void status(const char *phase, int http, const char *s, const char *a)
 static void memory_error(const char *s) { assert(!strcmp(s, "recording")); ++errors; }
 bool network_ready(void) { return online; }
 bool audio_turn_is_current(uint32_t id) { return visible == id; }
-void audio_end_dialog(uint32_t id) { (void)id; }
+static uint32_t ended, rejected;
+static intent_type_t executed;
+void audio_end_dialog(uint32_t id) { ended = id; }
+void audio_stop_result(uint32_t id, const char *result)
+{
+    assert(!strcmp(result, "asr_rejected"));
+    rejected = id;
+}
+motion_status_t motion_status(void) { return (motion_status_t){.action=FORWARD,.moving=true}; }
+static void finish_motion(intent_t command, utterance_t *job, const char *text, bool local)
+{
+    assert(local && job->stop_only && job->id == visible && *text);
+    assert(command.type == INTENT_STOP || command.type == INTENT_MOTOR_LOCK);
+    executed = command.type;
+}
 audio_status_t audio_status(bool stacks) { (void)stacks; return (audio_status_t){.noise_rms=32}; }
 const wake_option_t *audio_selected_wake(void) { return &wake_options[0]; }
 static int64_t esp_timer_get_time(void) { return 0; }
@@ -108,13 +127,21 @@ static struct request {
 static post_t open_post(const char *url, const char *mime, const part_t *parts, size_t count, uint32_t id)
 {
     (void)url; (void)mime;
-    assert(current(id) && requests < expected_count && count == 4);
+    assert(current(id) && requests < expected_count);
     const struct request *r = &expected[requests++];
+    static const char pre[] = "--" BOUNDARY "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\n"
+                              "Content-Type: audio/wav\r\n\r\n";
+    static const char end[] = "\r\n--" BOUNDARY "--\r\n";
     uint8_t header[44];
     pcm_wav_header(header, r->samples * sizeof(int16_t), r->rate);
-    assert(parts[1].length == sizeof(header) && !memcmp(header, parts[1].data, sizeof(header)));
-    assert(parts[2].length == r->samples * sizeof(int16_t));
-    assert(!memcmp(parts[2].data, r->pcm, parts[2].length));
+    const uint8_t *start = parts[0].data;
+    size_t prefix = sizeof(pre) - 1 + sizeof(header), bytes = r->samples * sizeof(int16_t);
+    assert(count == (r->rate == SAMPLE_RATE ? 3 : 1));
+    assert(parts[0].length == (count == 1 ? prefix + bytes + sizeof(end) - 1 : prefix));
+    assert(!memcmp(start, pre, sizeof(pre)-1) && !memcmp(start + sizeof(pre)-1, header, sizeof(header)));
+    if (count == 3) assert(parts[1].length == bytes && parts[2].length == sizeof(end)-1);
+    assert(!memcmp(count == 1 ? start + prefix : parts[1].data, r->pcm, bytes));
+    assert(!memcmp(count == 1 ? start + prefix + bytes : parts[2].data, end, sizeof(end)-1));
     return (post_t){.client = r->http == 200 ? (void *)1 : NULL,
                     .http_status = r->http, .upload_failed = r->http == 0};
 }
@@ -166,7 +193,8 @@ static void fill(size_t n)
 static void expect_gain(int16_t *out, const int16_t *source, size_t count, size_t start)
 {
     memcpy(out, source, count * sizeof(int16_t));
-    apply_asr_gain(out, count, asr_gain(out, count, start));
+    bool clear;
+    apply_asr_gain(out, count, asr_gain(out, count, start, 32, &clear));
 }
 static void test_capacity(void)
 {
@@ -204,6 +232,35 @@ static void test_window(void)
     assert(event(UP_ABORT, visible));
     reset();
     puts("PASS ASR window preserves joined wake pre-roll");
+}
+
+static void test_parking_transcripts(void)
+{
+    static const struct { const char *text; intent_type_t expected; } cases[] = {
+        {"停车", INTENT_STOP}, {"停下来。", INTENT_STOP}, {"急停", INTENT_MOTOR_LOCK},
+        {"不要停车", INTENT_CHAT}, {"停车场在哪儿", INTENT_CHAT}, {"前进", INTENT_CHAT},
+        {"一直往前走", INTENT_CHAT}, {"往左边走", INTENT_CHAT}, {"自由探索", INTENT_CHAT},
+    };
+    for (size_t i=0; i<sizeof(cases)/sizeof(cases[0]); ++i) {
+        fill(N);
+        assert(wake());
+        feed(N);
+        assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.stop_only=true}));
+        utterance_t job;
+        assert(xQueueReceive(jobs, &job, 0) && job.stop_only && !job.wake_detected);
+        expect_gain(wanted, processed, N, 0);
+        expect(wanted, N, SAMPLE_RATE, 200, cases[i].text);
+        char text[96];
+        assert(transcribe(&job, text, sizeof(text)));
+        executed = INTENT_CHAT;
+        ended = rejected = 0;
+        finish_stop_only(&job, parse_command(text, job.wake_detected), text);
+        assert(executed == cases[i].expected && ended == visible);
+        assert((rejected == visible) == (executed == INTENT_CHAT));
+        release_job(&job);
+        reset();
+    }
+    puts("PASS stop-only ASR allows stop/lock and discards negation, conversation, drive, travel and roam");
 }
 
 static void test_uploads(void)
@@ -267,6 +324,80 @@ static void test_uploads(void)
     reset();
     puts("PASS ASR WAV upload, 8 kHz retry, joined wake, denoising and trimming");
 }
+static void test_asr_lowpass(void)
+{
+    enum { LEN = 32000 };
+    for (int hz = 1000; hz <= 6000; hz += 5000) {
+        for (int i = 0; i < LEN; ++i)
+            processed[i] = (int16_t)(12000 * sin(6.283185307179586 * hz * i / SAMPLE_RATE));
+        assert(pcm_decimate_by_two(processed,LEN,resend) == LEN / 2);
+        int level = pcm_rms(resend + 16, LEN / 2 - 32);
+        if (hz == 1000) assert(level > 8300 && level < 8650);
+        else assert(level < 20);
+    }
+    for (int i = 0; i < LEN; ++i) processed[i] = INT16_MIN;
+    assert(pcm_decimate_by_two(processed,LEN,resend) == LEN / 2);
+    for (int i = 0; i < LEN / 2; ++i) assert(resend[i] == INT16_MIN);
+    puts("PASS 8 kHz ASR filter preserves speech band, rejects 6 kHz alias and handles full scale");
+}
+
+static void test_long_followup(void)
+{
+    enum { LEN = SAMPLE_RATE * 6 + 1 };
+    // A faint prefix and a pause before the main phrase must survive the fallback unchanged.
+    for (int i = 0; i < LEN; ++i) {
+        int rms = i < SAMPLE_RATE / 8 ? 85 : i < SAMPLE_RATE ? 16 : 800;
+        processed[i] = i % 16 < 8 ? rms : -rms;
+    }
+    expect_gain(wanted, processed, LEN, 0);
+    size_t half = pcm_decimate_by_two(wanted, LEN, resend);
+    char text[64];
+    const char *first[] = {"彩虹有几种颜色", "", "往左走", "左边", "急停", "后退", ""};
+    for (unsigned i = 0; i < sizeof(first) / sizeof(*first); ++i) {
+        denoise = true;  // A clear phrase should not pay for another whole-recording NS pass.
+        assert(wake()); feed(LEN);
+        assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.followup=true}));
+        utterance_t job;
+        assert(xQueueReceive(jobs,&job,0));
+        expect(resend,half,SAMPLE_RATE / 2,i == 6 ? 400 : 200,first[i]);
+        bool retry = i != 0 && i != 4;
+        if (retry) expect(wanted,LEN,SAMPLE_RATE,i == 5 ? 503 : 200,i == 5 ? "" : "别往左走");
+        assert(transcribe(&job,text,sizeof(text)) == (i != 5));
+        assert(!strcmp(text, i == 5 ? "" : retry ? "别往左走" : first[i]));
+        assert(asr_audio_hz == (retry ? SAMPLE_RATE : SAMPLE_RATE / 2));
+        assert(allocations == 1 && peak_bytes == RECORDING_MAX_BYTES);
+        release_job(&job); reset();
+    }
+    // The same signal still goes at full rate for driving, explicit wake and high noise.
+    for (int i = 0; i < 4; ++i) {
+        assert(wake()); feed(LEN);
+        assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.followup=true,
+                                          .wake_detected=i==0,.stop_only=i==1,.acoustic_forward=i==2}));
+        utterance_t job;
+        assert(xQueueReceive(jobs,&job,0));
+        if (i==3) job.noise_rms = 180;
+        expect(wanted,LEN,SAMPLE_RATE,200,"ok");
+        assert(transcribe(&job,text,sizeof(text)));
+        release_job(&job); reset();
+    }
+    for (int i = 0; i < MAX_SAMPLES; ++i) processed[i] = i % 16 < 8 ? 800 : -800;
+    expect_gain(wanted, processed, MAX_SAMPLES, 0);
+    assert(wake()); feed(MAX_SAMPLES);
+    assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.followup=true}));
+    utterance_t job;
+    assert(xQueueReceive(jobs,&job,0));
+    expect(resend,pcm_decimate_by_two(wanted, MAX_SAMPLES, resend),SAMPLE_RATE/2,200,"彩虹");
+    assert(transcribe(&job,text,sizeof(text)) && allocations==2);
+    release_job(&job); reset();
+    assert(wake()); feed(MAX_SAMPLES);
+    assert(cloud_uplink(&(uplink_t){.type=UP_END,.id=visible,.followup=true}));
+    assert(xQueueReceive(jobs,&job,0));
+    fail_at=2;  // Insufficient space for an extra 8 kHz buffer on a full 12 s recording.
+    expect(wanted,MAX_SAMPLES,SAMPLE_RATE,200,"ok");
+    assert(transcribe(&job,text,sizeof(text)) && allocations==2);
+    release_job(&job); reset();
+    puts("PASS long clear follow-up halves upload; confirm directions, keep stops, restore 16 kHz on failure");
+}
 static void test_failures(void)
 {
     fail_at = 1;
@@ -281,11 +412,62 @@ static void test_failures(void)
     assert(wake()); feed(N); assert(event(UP_LOCAL_REWAKE,visible)); reset();
     puts("PASS failures release all recordings");
 }
+static void test_reserved(void)
+{
+    fail_at = 1;
+    cloud_prepare_capture();
+    assert(!reserved_pcm && wake());
+    assert(event(UP_ABORT, visible) && !live_bytes);
+    reset();
+
+    cloud_prepare_capture();
+    assert(reserved_pcm && allocations == 1);
+    atomic_store(&pcm_fallbacks, 0);
+    for (int i = 0; i < 200; ++i) {
+        assert(wake() && recording.data == reserved_pcm);
+        feed(N);
+        assert(event(i % 2 ? UP_LOCAL_REWAKE : UP_ABORT, visible));
+        assert(!atomic_load(&reserved_busy));
+    }
+    assert(allocations == 1 && !atomic_load(&pcm_fallbacks));
+    utterance_t worker;
+    assert(wake()); feed(N);
+    assert(event(UP_END, visible) && xQueueReceive(jobs, &worker, 0));
+    assert(worker.data == reserved_pcm);
+    fail_at = 2;
+    assert(!wake() && errors == 1 && atomic_load(&reserved_busy));
+    assert(wake() && recording.data != worker.data);
+    memset(recording.data, 0, RECORDING_MAX_BYTES);
+    assert(!memcmp(worker.data, processed, N * sizeof(int16_t)));
+    release_job(&worker);
+    assert(!atomic_load(&reserved_busy));
+    assert(event(UP_ABORT, visible) && live_bytes == RECORDING_MAX_BYTES);
+    assert(wake() && recording.data == reserved_pcm);
+    feed(N); refuse_queue = true;
+    assert(!event(UP_END, visible) && !atomic_load(&reserved_busy));
+    assert(atomic_load(&pcm_fallbacks) == 2);
+    free(reserved_pcm);
+    reserved_pcm = NULL;
+    reset();
+    puts("PASS 200 wake/abort cycles without allocations, overlapping ASR, OOM and queue rejection");
+}
 int main(void)
 {
+    atomic_store(&timing_id, 23);
+    atomic_store(&timing_origin_ms, 6000);
+    assert(cloud_uplink(&(uplink_t){.type=UP_PLAY_BEGIN, .id=22, .at_ms=6100}));
+    assert(!atomic_load(&first_play_ms));
+    assert(cloud_uplink(&(uplink_t){.type=UP_PLAY_BEGIN, .id=23, .at_ms=7200}));
+    assert(cloud_uplink(&(uplink_t){.type=UP_PLAY_BEGIN, .id=23, .at_ms=15800}));
+    assert(atomic_load(&first_play_ms) == 1200);
+    puts("PASS a playback retry preserves the first I2S submission time");
     test_capacity();
     test_window();
     test_uploads();
+    test_parking_transcripts();
+    test_asr_lowpass();
+    test_long_followup();
     test_failures();
+    test_reserved();
     assert(!live_bytes);
 }

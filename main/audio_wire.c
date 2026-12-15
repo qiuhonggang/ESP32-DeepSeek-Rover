@@ -30,11 +30,27 @@ void pcm_wav_header(uint8_t header[44], uint32_t pcm_bytes, uint32_t rate)
 
 size_t pcm_decimate_by_two(const int16_t *input, size_t samples, int16_t *output)
 {
-    // Low-pass filter before keeping one sample from each pair.
+    // Symmetric 32-tap 3.7 kHz Hamming-windowed low-pass, unit DC gain in Q15.
+    // The sum of absolute coefficients is 54868, so signed 16-bit input fits
+    // a 32-bit accumulator. Keep the original short kernel at the boundaries.
+    static const int16_t taps[] = {
+        -27, 51, 63, -86, -170, 129, 394, -124, -779, -21, 1394, 481, -2466, -1852, 5581, 13816,
+    };
+    enum { HALF = sizeof(taps) / sizeof(taps[0]) };
     for (size_t i = 0; i + 1 < samples; i += 2) {
-        int previous = input[i ? i - 1 : 0];
-        int next = input[i + 2 < samples ? i + 2 : i + 1];
-        output[i / 2] = (previous + 3 * (int)input[i] + 3 * (int)input[i + 1] + next) / 8;
+        if (i < HALF - 1 || i + HALF >= samples) {
+            int previous = input[i ? i - 1 : 0];
+            int next = input[i + 2 < samples ? i + 2 : i + 1];
+            output[i / 2] = (previous + 3 * (int)input[i] + 3 * (int)input[i + 1] + next) / 8;
+            continue;
+        }
+        const int16_t *p = input + i - (HALF - 1);
+        int32_t sum = 0;
+        for (size_t j = 0; j < HALF; ++j) sum += (p[j] + p[2 * HALF - 1 - j]) * taps[j];
+        int sample = (sum + (sum < 0 ? -16384 : 16384)) / 32768;
+        if (sample > INT16_MAX) sample = INT16_MAX;
+        if (sample < INT16_MIN) sample = INT16_MIN;
+        output[i / 2] = sample;
     }
     return samples / 2;
 }

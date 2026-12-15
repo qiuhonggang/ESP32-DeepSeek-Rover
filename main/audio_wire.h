@@ -18,6 +18,7 @@ typedef struct {
 } pcm_resampler_t;
 
 void pcm_wav_header(uint8_t header[44], uint32_t pcm_bytes, uint32_t rate);
+// Input and output must be disjoint. Output has space for samples / 2 values.
 size_t pcm_decimate_by_two(const int16_t *input, size_t samples, int16_t *output);
 // Start with zeroed state. An undersized output buffer leaves the state untouched.
 size_t pcm_resample_24_to_16(pcm_resampler_t *state, const uint8_t *in, size_t bytes,

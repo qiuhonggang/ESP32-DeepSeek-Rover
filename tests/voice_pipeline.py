@@ -9,7 +9,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 cloud = (root / "main/cloud.c").read_text()
 reason = cloud[cloud.index("static const char *flash_finish_failure("):cloud.index("static bool chat(")]
-parser = reason + cloud[cloud.index("static bool flash_stream_event("):cloud.index("static bool stream_chat(")]
+parser = reason + cloud[cloud.index("static bool flash_stream_event("):cloud.index("static bool ws_ready_to_release(")]
 sdk = r"""
 #pragma once
 #include "control_sdk.h"

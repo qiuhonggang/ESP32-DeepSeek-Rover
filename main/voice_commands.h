@@ -31,14 +31,14 @@ typedef struct {
     action_t refused_action;
     voice_move_t move;
     int score, graph_score, syllables;
-    bool raw_match, done;
+    bool raw_match, done, stop_variant;
     unsigned processed, submitted, voiced_at_match_ms, voiced_after_match_ms;
 } voice_match_t;
 
 bool voice_commands_init(srmodel_list_t *models, int samples, unsigned history_frames);
 void voice_commands_reset(void);
 void voice_commands_deinit(void);
-void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced);
+void voice_commands_feed(const int16_t *pcm, bool quiet_focus, bool voiced, bool background);
 voice_match_t voice_commands_snapshot(void);
 uint32_t voice_commands_overruns(void);
 bool voice_commands_local(voice_match_t match, int body_ms, bool online);

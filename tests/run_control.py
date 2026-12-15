@@ -22,14 +22,14 @@ with tempfile.TemporaryDirectory(prefix="rover-control-") as directory:
     program = sdk / "rover-control"
     subprocess.run([
         *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra",
-        "-Werror", "-Wno-deprecated-declarations",
+        "-Werror", "-Wno-deprecated-declarations", "-DROVER_CRASH_TRACE=1",
         *shlex.split(os.environ.get("CFLAGS", "")), "-I", sdk, "-I", "tests", "-I", "main", "-I", CJSON,
         "tests/control.c", "main/rover_control.c", "main/gamepad_input.c", "main/nav.c", "main/grid.c",
         "main/drive.c", "main/acoustics.c", CJSON / "cJSON.c",
         "-lm", "-o", program,
     ], cwd=REPO, check=True)
     subprocess.run([program], check=True)
-    for boot in ["no-planner", "panic", "brownout"]:
+    for boot in ["no-planner", "panic", "brownout", "recovery"]:
         subprocess.run([program, boot], check=True)
     store = sdk / "rover-store"
     subprocess.run([
